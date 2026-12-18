@@ -399,3 +399,100 @@ async fn newly_started_shell_can_be_terminated_before_it_renders() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whole_tab_moves_preserve_split_and_detach_both_panes_on_close() {
+    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = runtime.path().join("control.sock");
+    serve(&socket, move |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let workspace = workspace(&mut client, socket.parent().unwrap());
+        let Response::Launched(first) = client
+            .request(Request::EnsureMainTab { workspace })
+            .unwrap()
+        else {
+            panic!("expected first shell");
+        };
+        assert!(matches!(
+            client
+                .request(Request::EnsureMainTab { workspace })
+                .unwrap(),
+            Response::Unchanged
+        ));
+        let tab = tree(&mut client)
+            .tree
+            .active_workspace()
+            .unwrap()
+            .active_tab
+            .unwrap();
+        let second = launch(&mut client, workspace, Placement::Right { tab });
+        let other = launch(&mut client, workspace, Placement::Overlay);
+        let anchor = tree(&mut client)
+            .tree
+            .active_workspace()
+            .unwrap()
+            .overlay_tab
+            .unwrap();
+        action(&mut client, LayoutAction::Resize { tab, ratio: 640 });
+
+        let move_tab = |from_overlay, to_overlay, anchor, after| LayoutAction::MoveTab {
+            workspace,
+            tab,
+            from_overlay,
+            to_overlay,
+            anchor,
+            after,
+        };
+        let moved = action(&mut client, move_tab(false, true, Some(anchor), false));
+        let project = moved.tree.active_workspace().unwrap();
+        assert_eq!(
+            project.overlay.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [tab, anchor]
+        );
+        assert!(project.tabs.is_empty());
+        assert!(matches!(
+            client
+                .request(Request::EnsureMainTab { workspace })
+                .unwrap(),
+            Response::Unchanged
+        ));
+        let split = project.visible_tab().unwrap();
+        assert_eq!(
+            (split.left, split.right, split.focus, split.ratio),
+            (first.surface, Some(second.surface), second.surface, 640)
+        );
+        assert_eq!(live_surface(&moved, first.surface), first.session.id);
+        assert_eq!(live_surface(&moved, second.surface), second.session.id);
+        let reordered = action(&mut client, move_tab(true, true, Some(anchor), true));
+        let project = reordered.tree.active_workspace().unwrap();
+        assert_eq!(
+            project.overlay.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [anchor, tab]
+        );
+        assert_eq!(project.visible_tab().unwrap().id, tab);
+        assert!(
+            client
+                .request(Request::Layout(move_tab(false, true, None, false)))
+                .is_err()
+        );
+
+        let returned = action(&mut client, move_tab(true, false, None, false));
+        assert_eq!(
+            returned.tree.active_workspace().unwrap().focused(),
+            Some(second.surface)
+        );
+        let closed = action(&mut client, LayoutAction::CloseTab { workspace, tab });
+        assert!(closed.surface(first.surface).is_none());
+        assert!(closed.surface(second.surface).is_none());
+        assert_eq!(live_surface(&closed, other.surface), other.session.id);
+        let Response::Sessions(live) = client.request(Request::List).unwrap() else {
+            panic!("expected live sessions");
+        };
+        for saved in [first.session, second.session] {
+            assert!(live.iter().any(|session| session.id == saved.id
+                && session.pid == saved.pid
+                && session.status == Status::Running));
+        }
+    })
+    .await;
+}

@@ -98,6 +98,8 @@ args = [{json.dumps(str(hook))}]
         event = json.loads(hooked.read_text())
         assert event["kind"] == "exited" and event["session"] == headless and event["workspace"] == alpha
 
+        cli("terminal", "run", "true", "--workspace", beta)
+        cli("workspace", "select", alpha)
         window = Window(root, None)
         until(lambda: window.command('find label:"Commands  cmd-shift-l"')["elements"])
         old = sessions()

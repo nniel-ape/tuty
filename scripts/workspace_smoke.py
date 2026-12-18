@@ -123,6 +123,64 @@ def main():
         window.command("screenshot " + str(root / "split-dark.png"))
         checked.append("mouse split resize")
 
+        def start_tab_drag(tab):
+            until(lambda: not shown("switching-terminal"))
+            bounds = until(lambda: shown(f"tab-{tab}"))[0]["bounds"]
+            x = round(bounds["x"] + bounds["width"] / 2)
+            y = round(bounds["y"] + bounds["height"] / 2)
+            window.command(f"down {x} {y}")
+            window.command(f"move {x + 12} {y}")
+
+        def transfer(tab):
+            start_tab_drag(tab)
+            until(lambda: shown("transfer-tab"))
+            window.command("move id:transfer-tab")
+            window.command("up id:transfer-tab")
+            until(lambda: not shown("switching-terminal"))
+
+        start_tab_drag(tab_a)
+        until(lambda: shown("transfer-tab"))
+        window.command("key escape")
+        until(lambda: not shown("transfer-tab"))
+        window.command("up 500 300")
+        assert workspace(a)["active_tab"] == tab_a
+        transfer(tab_a)
+        moved = until(lambda: next((tab for tab in workspace(a)["overlay"] if tab["id"] == tab_a), None))
+        assert (moved["left"], moved["right"], moved["ratio"]) == (split["left"], split["right"], resized)
+        assert not shown(f"workspace-{a}")
+        assert until(lambda: pane(surface))[0]["bounds"]["x"] < 10
+        window.command("key cmd-alt-up")
+        mark("split-overlay-left", "Alpha", session)
+        transfer(tab_a)
+        until(lambda: workspace(a)["active_tab"] == tab_a and not workspace(a)["overlay_visible"])
+        checked.append("dragging a split to the overlay and back preserves the tab, panes and shell")
+
+        def reorder_before(tab, anchor, overlay):
+            start_tab_drag(tab)
+            bounds = until(lambda: shown(f"tab-{anchor}"))[0]["bounds"]
+            x = round(bounds["x"] + bounds["width"] * (.25 if overlay else .5))
+            y = round(bounds["y"] + bounds["height"] * (.5 if overlay else .25))
+            window.command(f"move {x} {y}")
+            window.command(f"up {x} {y}")
+
+        window.command("key cmd-t")
+        main_extra = until(lambda: next((tab for tab in workspace(a)["tabs"] if tab["id"] != tab_a), None))
+        reorder_before(main_extra["id"], tab_a, False)
+        until(lambda: workspace(a)["tabs"][0]["id"] == main_extra["id"])
+        layout("close_tab", workspace=a, tab=main_extra["id"])
+        until(lambda: pane(surface))
+        transfer(tab_a)
+        until(lambda: shown("new-overlay-tab"))
+        window.command("click id:new-overlay-tab")
+        extra = until(lambda: next((tab for tab in workspace(a)["overlay"] if tab["id"] != tab_a), None))
+        reorder_before(extra["id"], tab_a, True)
+        until(lambda: workspace(a)["overlay"][0]["id"] == extra["id"])
+        window.command(f"click id:close-tab-{extra['id']}")
+        until(lambda: len(workspace(a)["overlay"]) == 1)
+        transfer(tab_a)
+        until(lambda: not workspace(a)["overlay_visible"])
+        checked.append("drag reorders both tab strips and the overlay close button selects its remaining tab")
+
         window.command("key cmd-shift-p")
         until(lambda: palette())
         window.command("type delay=2 Build")
@@ -144,7 +202,7 @@ def main():
             window.command("key enter")
             until(action)
         dispatch("Move terminal to overlay", lambda: workspace(a)["overlay_visible"])
-        until(lambda: shown("hide-overlay"))
+        until(lambda: shown("new-overlay-tab"))
         def terminal_size(name):
             path = root / name
             window.type("stty size > " + shlex.quote(str(path)))
@@ -155,8 +213,8 @@ def main():
         mark("before-settings", "Alpha", session)
         initial_geometry = terminal_size("initial-size")
         window.command("key cmd-,")
-        until(lambda: any(w["title"] == "Settings" for w in window.command("windows")["windows"]))
-        window.command("target Settings")
+        until(lambda: shown("appearance-settings"))
+        assert len(window.command("windows")["windows"]) == 1
         assert all(not w["visible"] for w in window.command("windows")["windows"])
         until(lambda: shown("appearance-settings"))
         for page in ("General", "Interface", "Appearance"):
@@ -205,8 +263,7 @@ def main():
             window.command("click id:" + page)
             window.command("screenshot " + str(root / (page + "-light.png")))
         window.command("key escape")
-        until(lambda: all(w["title"] != "Settings" for w in window.command("windows")["windows"]))
-        window.command("target Tuty")
+        until(lambda: not shown("appearance-settings"))
         mark("after-settings-escape", "Alpha", session)
         changed_geometry = terminal_size("changed-size")
         assert changed_geometry[0] < initial_geometry[0], (initial_geometry, changed_geometry)
@@ -236,8 +293,8 @@ def main():
         window.command("type delay=2 Settings")
         until(lambda: palette("Settings"))
         window.command("key enter")
-        until(lambda: any(w["title"] == "Settings" for w in window.command("windows")["windows"]))
-        window.command("target Settings")
+        until(lambda: shown("appearance-settings"))
+        assert len(window.command("windows")["windows"]) == 1
         until(lambda: shown("appearance-settings"))
         assert appearance()["theme"] == "light"
         window.command("click id:reset-appearance")
@@ -249,12 +306,9 @@ def main():
         assert other_surface != surface
         other_session = next(item["session"] for item in tree()["surfaces"] if item["id"] == other_surface)
         layout("focus", surface=other_surface)
-        window.command("target Tuty")
         until(lambda: any(element["label"] == "Focused terminal pane" for element in shown(f"pane-{other_surface}")))
-        window.command("target Settings")
         window.command("click id:done-appearance")
-        until(lambda: all(w["title"] != "Settings" for w in window.command("windows")["windows"]))
-        window.command("target Tuty")
+        until(lambda: not shown("appearance-settings"))
         mark("focus-changed-during-settings", "Alpha", other_session)
         assert workspace(a)["tabs"][0]["focus"] == other_surface
         checked.append("closing Settings preserves an external focus change")
@@ -266,9 +320,15 @@ def main():
         assert reset_geometry[0] > reopened_geometry[0], (reopened_geometry, reset_geometry)
         checked.append("persisted settings reload and reset without replacing the session")
 
+        saved = root / "Alpha" / "saved"
+        saved.mkdir()
+        changed_dir = root / "changed-dir"
+        window.type(f"cd {shlex.quote(str(saved))} && pwd > {shlex.quote(str(changed_dir))}")
+        until(changed_dir.exists)
+
         window.command("key cmd-,")
-        until(lambda: any(w["title"] == "Settings" for w in window.command("windows")["windows"]))
-        window.command("target Settings")
+        until(lambda: shown("appearance-settings"))
+        assert len(window.command("windows")["windows"]) == 1
         until(lambda: shown("appearance-settings"))
         window.command("click id:theme-light")
         window.command("click id:terminal-size-increase")
@@ -281,6 +341,32 @@ def main():
         live = next(item for item in wire.request("list")["value"] if item["id"] == session)
         assert live["pid"] == pid
         checked.append("window restart preserves pane focus and shell PID")
+
+        window.close()
+        window = None
+        wire.close()
+        wire = None
+        server.terminate()
+        server.wait(timeout=8)
+        server = subprocess.Popen([BIN / "tuty-server", "--socket", root / "control.sock"])
+        until((root / "control.sock").exists)
+        wire = Wire(root / "control.sock")
+        window = Window(root, None)
+
+        def session_for(id):
+            return next(item["session"] for item in tree()["surfaces"] if item["id"] == id)
+
+        replacement = until(lambda: session_for(surface))
+        assert replacement != session
+        assert session_for(second["surface"]) is None
+        until(lambda: any(element["label"] == "Terminal ready" for element in pane(surface)))
+        restored_dir = root / "restored-dir"
+        window.type(f"pwd > {shlex.quote(str(restored_dir))}")
+        until(lambda: restored_dir.exists() and restored_dir.read_text().strip())
+        assert Path(restored_dir.read_text().strip()).resolve() == saved.resolve()
+        layout("activate_tab", workspace=b, tab=tab_b)
+        assert until(lambda: session_for(second["surface"])) != second["session"]["id"]
+        checked.append("server restart restores visible shells and saved folders when their tabs are shown")
         print(json.dumps({"passed": True, "artifacts": str(root), "split_ratio": resized,
                           "session": session, "same_pid": pid, "checks": checked}, indent=2))
     except Exception:

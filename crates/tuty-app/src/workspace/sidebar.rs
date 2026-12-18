@@ -1,4 +1,4 @@
-use super::{Builtin, LayoutAction, Request, WorkspaceView};
+use super::{Builtin, LayoutAction, Request, TabDrag, WorkspaceView};
 use crate::settings;
 use gpui_kit::assets::IconName;
 use gpui_kit::{
@@ -10,7 +10,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use tuty_protocol::{Tab, Workspace};
+use tuty_protocol::{Placement, Tab, Workspace};
 
 impl WorkspaceView {
     pub(super) fn sidebar(&self, viewport: Pixels, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -136,6 +136,7 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .rounded_md()
+                    .group(format!("workspace-row-{workspace}"))
                     .min_w_0()
                     .child(
                         crate::hint(
@@ -221,14 +222,22 @@ impl WorkspaceView {
                                 })),
                         ),
                     )
-                    .children((active && opts.new_tab).then(|| {
-                        self.tool(
-                            "new-terminal-tab",
-                            IconName::Plus,
-                            "New terminal tab  ⌘T",
-                            Builtin::NewTab,
-                            cx,
-                        )
+                    .children(opts.new_tab.then(|| {
+                        crate::hint(format!("hint-new-tab-{workspace}"), "New terminal tab")
+                            .invisible()
+                            .group_hover(format!("workspace-row-{workspace}"), |this| {
+                                this.visible()
+                            })
+                            .child(
+                                Button::new(format!("new-tab-{workspace}"))
+                                    .small()
+                                    .ghost()
+                                    .icon(Icon::new(IconName::Plus))
+                                    .accessibility_label("New terminal tab")
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.launch_in(workspace, Placement::Tab, window, cx);
+                                    })),
+                            )
                     })),
             )
             .child(div().pl_7().pr_2().when(opts.activity, |d| {
@@ -249,52 +258,63 @@ impl WorkspaceView {
                         let selected =
                             active && !item.overlay_visible && item.active_tab == Some(id);
                         let title = self.tab_title(tab, cx);
-                        crate::hint(format!("hint-tab-{id}"), title.clone())
-                            .w_full()
-                            .child(
-                                Button::new(format!("tab-{id}"))
-                                    .small()
-                                    .h(height)
-                                    .w_full()
-                                    .justify_start()
-                                    .ghost()
-                                    .selected(selected)
-                                    .aria_selected(selected)
-                                    .accessibility_label(title.clone())
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .w_full()
-                                            .gap_2()
-                                            .items_center()
-                                            .min_w_0()
-                                            .children(opts.session_icons.then(|| {
-                                                Icon::new(if tab.right.is_some() {
-                                                    IconName::Columns2
-                                                } else {
-                                                    IconName::SquareTerminal
-                                                })
-                                                .flex_shrink_0()
-                                            }))
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(font)
-                                                    .child(title.clone()),
-                                            ),
-                                    )
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.navigate(
-                                            Request::Layout(LayoutAction::ActivateTab {
-                                                workspace,
-                                                tab: id,
-                                            }),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
+                        self.tab_drag_source(
+                            TabDrag {
+                                workspace,
+                                tab: id,
+                                overlay: false,
+                            },
+                            title.clone(),
+                            cx,
+                        )
+                        .child(
+                            crate::hint(format!("hint-tab-{id}"), title.clone())
+                                .w_full()
+                                .child(
+                                    Button::new(format!("tab-{id}"))
+                                        .small()
+                                        .h(height)
+                                        .w_full()
+                                        .justify_start()
+                                        .ghost()
+                                        .selected(selected)
+                                        .aria_selected(selected)
+                                        .accessibility_label(title.clone())
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .w_full()
+                                                .gap_2()
+                                                .items_center()
+                                                .min_w_0()
+                                                .children(opts.session_icons.then(|| {
+                                                    Icon::new(if tab.right.is_some() {
+                                                        IconName::Columns2
+                                                    } else {
+                                                        IconName::SquareTerminal
+                                                    })
+                                                    .flex_shrink_0()
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(font)
+                                                        .child(title.clone()),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.navigate(
+                                                Request::Layout(LayoutAction::ActivateTab {
+                                                    workspace,
+                                                    tab: id,
+                                                }),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
                     }))
             }))
     }

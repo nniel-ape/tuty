@@ -1,4 +1,4 @@
-//! User-wide presentation settings and the settings window.
+//! User-wide presentation settings and their dialog.
 use crate::terminal::colors::TerminalColors;
 mod storage;
 mod themes;
@@ -356,60 +356,34 @@ pub(super) fn is_open(window: &mut Window, cx: &mut App) -> bool {
     window.has_active_dialog(cx)
 }
 
-#[derive(Default)]
-struct SettingsWindow {
-    handle: Option<AnyWindowHandle>,
-    opening: bool,
-}
-impl Global for SettingsWindow {}
-pub(super) fn show(cx: &mut App) {
-    let state = cx.default_global::<SettingsWindow>();
-    if state.opening {
-        return;
-    }
-    if let Some(handle) = state.handle
-        && handle
-            .update(cx, |_, window, _| {
-                if !crate::background_test() {
-                    window.activate_window()
-                }
-            })
-            .is_ok()
-    {
-        return;
-    }
-    cx.global_mut::<SettingsWindow>().opening = true;
+pub(super) fn show(
+    workspace: Option<WeakEntity<crate::workspace::WorkspaceView>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let store = cx.global::<Settings>().0.clone();
-    let pending = open_window(
-        WindowOptions {
-            show: !crate::background_test(),
-            focus: !crate::background_test(),
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(620.), px(760.)),
-                cx,
-            ))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Settings".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        cx,
-        move |window, cx| cx.new(|cx| Panel::new(store, window, cx)),
-    );
-    cx.spawn(async move |cx| {
-        let result = pending.await;
-        cx.update(|cx| {
-            let state = cx.global_mut::<SettingsWindow>();
-            state.opening = false;
-            match result {
-                Ok((handle, _)) => state.handle = Some(handle),
-                Err(err) => eprintln!("Cannot open settings: {err}"),
-            }
-        });
-    })
-    .detach();
+    let panel = cx.new(|cx| Panel::new(store, window, cx));
+    window.open_dialog(cx, move |dialog, window, _| {
+        let workspace = workspace.clone();
+        let height = (window.viewport_size().height - px(100.)).clamp(px(140.), px(680.));
+        dialog
+            .title("Settings")
+            .width(px(640.))
+            .margin_top(px(24.))
+            .overlay_closable(false)
+            .entrance(gpui_kit::component::dialog::DialogEntrance::None)
+            .on_close(move |_, window, cx| {
+                let workspace = workspace.clone();
+                window.defer(cx, move |window, cx| {
+                    if !is_open(window, cx)
+                        && let Some(view) = workspace.and_then(|view| view.upgrade())
+                    {
+                        view.update(cx, |view, cx| view.restore_focus(window, cx));
+                    }
+                });
+            })
+            .child(div().h(height).child(panel.clone()))
+    });
 }
 
 type FontSelect = SelectState<SearchableVec<SharedString>>;
@@ -492,7 +466,6 @@ impl Panel {
         )
         .detach();
         let focus = cx.focus_handle();
-        focus.focus(window, cx);
         cx.observe_global_in::<Catalog>(window, |panel, window, cx| {
             let prefs = panel.store.read(cx).appearance.clone();
             let selected = [
@@ -750,7 +723,7 @@ impl Render for Panel {
                     }))
             }),
         );
-        const SESSION_HELP: &str = "Closing the window keeps sessions running. After a server restart, start a new shell in the saved folder.";
+        const SESSION_HELP: &str = "Closing the window keeps sessions running. After a server restart, visible terminals start new shells in their saved folders.";
         let body = match self.page {
             0 => body
                 .child(
@@ -910,16 +883,8 @@ impl Render for Panel {
             .role(Role::Group)
             .aria_label("Settings")
             .track_focus(&self.focus)
-            .on_action(|_: &crate::CloseWindow, w, _| w.remove_window())
-            .on_action(|_: &OpenSettings, w, _| {
-                if !crate::background_test() {
-                    w.activate_window()
-                }
-            })
-            .on_key_down(|e, w, _| {
-                if e.keystroke.key == "escape" {
-                    w.remove_window()
-                }
+            .on_action(|_: &crate::CloseWindow, window, cx| {
+                window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
             })
             .size_full()
             .flex()
@@ -986,7 +951,9 @@ impl Render for Panel {
                         Button::new("done-appearance")
                             .label("Done")
                             .primary()
-                            .on_click(|_, w, _| w.remove_window()),
+                            .on_click(|_, w, cx| {
+                                w.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx)
+                            }),
                     ),
             )
     }

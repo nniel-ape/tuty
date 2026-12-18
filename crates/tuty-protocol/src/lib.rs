@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT: usize = 64 * 1024;
 
@@ -314,6 +314,9 @@ pub enum Request {
     },
     Layout(LayoutAction),
     Launch(Launch),
+    EnsureMainTab {
+        workspace: WorkspaceId,
+    },
     Restore {
         surface: SurfaceId,
     },

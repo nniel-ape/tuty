@@ -25,6 +25,9 @@ pub(super) enum Builtin {
     MoveRight,
     RenameTab,
     ClosePane,
+    CloseTab,
+    MoveTabToOverlay,
+    MoveTabToWorkspace,
     Terminate,
     Reconnect,
 }
@@ -46,6 +49,9 @@ const COMMANDS: &[(Builtin, &str, &str)] = &[
     (Builtin::MoveRight, "Move terminal to right pane", ""),
     (Builtin::RenameTab, "Rename tab", ""),
     (Builtin::ClosePane, "Detach and close pane", ""),
+    (Builtin::CloseTab, "Detach and close tab", ""),
+    (Builtin::MoveTabToOverlay, "Move tab to overlay", ""),
+    (Builtin::MoveTabToWorkspace, "Move tab to workspace", ""),
     (Builtin::Terminate, "Terminate session", ""),
     (Builtin::Reconnect, "Reconnect", ""),
 ];
@@ -180,7 +186,9 @@ impl WorkspaceView {
                     main.right.is_some() && Some(main.focus) != desired
                 }
             }
-            Builtin::RenameTab | Builtin::ClosePane => tab.is_some(),
+            Builtin::RenameTab | Builtin::ClosePane | Builtin::CloseTab => tab.is_some(),
+            Builtin::MoveTabToOverlay => !workspace.overlay_visible && tab.is_some(),
+            Builtin::MoveTabToWorkspace => workspace.overlay_visible && tab.is_some(),
             Builtin::Terminate => workspace
                 .focused()
                 .and_then(|id| self.panes.get(&id))

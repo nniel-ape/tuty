@@ -355,6 +355,7 @@ impl Connection {
         &self,
         launch: Option<Launch>,
         restore: Option<SurfaceId>,
+        ensure_tab: Option<tuty_protocol::WorkspaceId>,
     ) -> Result<Response, Failure> {
         let workspaces = self.workspaces.clone();
         let registry = self.registry.clone();
@@ -363,7 +364,12 @@ impl Connection {
             let _mutation = mutation;
             let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
             let mut next = store.model.clone();
-            let (surface, cwd, program, args) = if let Some(launch) = launch {
+            let (surface, cwd, program, args) = if let Some(workspace) = ensure_tab {
+                let Some((surface, cwd)) = next.ensure_main_tab(workspace).map_err(invalid)? else {
+                    return Ok(Response::Unchanged);
+                };
+                (surface, cwd, None, Vec::new())
+            } else if let Some(launch) = launch {
                 let cwd = next
                     .workspace(launch.workspace)
                     .map_err(invalid)?
@@ -583,8 +589,11 @@ impl Connection {
                     .map_err(internal)?
                 }
                 Request::Layout(action) => self.change_layout(action, false).await?,
-                Request::Launch(launch) => self.launch(Some(launch), None).await?,
-                Request::Restore { surface } => self.launch(None, Some(surface)).await?,
+                Request::Launch(launch) => self.launch(Some(launch), None, None).await?,
+                Request::EnsureMainTab { workspace } => {
+                    self.launch(None, None, Some(workspace)).await?
+                }
+                Request::Restore { surface } => self.launch(None, Some(surface), None).await?,
                 Request::Commands { revision } => self
                     .registry
                     .lock()
@@ -600,7 +609,7 @@ impl Connection {
                         .automation
                         .launch(workspace, &id)
                         .map_err(invalid)?;
-                    self.launch(Some(launch), None).await?
+                    self.launch(Some(launch), None, None).await?
                 }
                 Request::ReloadConfig => {
                     let path = self

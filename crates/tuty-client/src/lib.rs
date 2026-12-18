@@ -64,15 +64,24 @@ impl Client {
             socket,
             server: Uuid::nil(),
         };
-        match client.request(Request::Hello { version: VERSION })? {
+        let reply = client.request(Request::Hello { version: VERSION }).map_err(|error| {
+            if error.downcast_ref::<RemoteError>().is_some_and(|remote| {
+                remote.code == tuty_protocol::ErrorCode::IncompatibleVersion
+            }) {
+                error.context(format!(
+                    "This build requires Tuty protocol {VERSION}. Finish running work before restarting the server"
+                ))
+            } else {
+                error
+            }
+        })?;
+        match reply {
             Response::Hello {
                 version: VERSION,
                 server,
-            } => {
-                client.server = server;
-            }
+            } => client.server = server,
             _ => anyhow::bail!("incompatible server handshake"),
-        };
+        }
         Ok(client)
     }
     /// A failed operation is never replayed: the server might have accepted input.

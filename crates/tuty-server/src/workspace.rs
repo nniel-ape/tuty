@@ -89,7 +89,9 @@ impl Model {
             LayoutAction::ActivateWorkspace { workspace }
             | LayoutAction::CloseWorkspace { workspace }
             | LayoutAction::Overlay { workspace, .. }
-            | LayoutAction::ActivateTab { workspace, .. } => EventTarget {
+            | LayoutAction::ActivateTab { workspace, .. }
+            | LayoutAction::MoveTab { workspace, .. }
+            | LayoutAction::CloseTab { workspace, .. } => EventTarget {
                 workspace: Some(workspace),
                 ..Default::default()
             },
@@ -222,6 +224,68 @@ impl Model {
                 let tab = place(item, surface, name, automatic_title, placement)?;
                 self.activate_tab(workspace, tab)?;
             }
+            LayoutAction::MoveTab {
+                workspace,
+                tab,
+                from_overlay,
+                to_overlay,
+                anchor,
+                after,
+            } => {
+                let item = self.workspace_mut(workspace)?;
+                let position = |tabs: &[Tab], id| {
+                    tabs.iter()
+                        .position(|tab| tab.id == id)
+                        .context("tab is no longer in this list")
+                };
+                let source = if from_overlay {
+                    &item.overlay
+                } else {
+                    &item.tabs
+                };
+                let index = position(source, tab)?;
+                if anchor == Some(tab) && from_overlay == to_overlay {
+                    return Ok(false);
+                }
+                let destination = if to_overlay {
+                    &item.overlay
+                } else {
+                    &item.tabs
+                };
+                let mut insertion = match anchor {
+                    Some(anchor) => position(destination, anchor)? + usize::from(after),
+                    None => destination.len(),
+                };
+                if from_overlay == to_overlay {
+                    insertion -= usize::from(index < insertion);
+                    if insertion == index {
+                        return Ok(false);
+                    }
+                    let (tabs, _) = tab_list(item, from_overlay);
+                    let moved = tabs.remove(index);
+                    tabs.insert(insertion, moved);
+                } else {
+                    let moved = take_tab(item, from_overlay, index);
+                    let (tabs, _) = tab_list(item, to_overlay);
+                    tabs.insert(insertion, moved);
+                    self.activate_tab(workspace, tab)?;
+                }
+            }
+            LayoutAction::CloseTab { workspace, tab } => {
+                let item = self.workspace_mut(workspace)?;
+                let (overlay, index) = [(&item.tabs, false), (&item.overlay, true)]
+                    .into_iter()
+                    .find_map(|(tabs, overlay)| {
+                        tabs.iter()
+                            .position(|entry| entry.id == tab)
+                            .map(|index| (overlay, index))
+                    })
+                    .context("unknown tab in workspace")?;
+                let tab = take_tab(item, overlay, index);
+                for surface in tab.surfaces() {
+                    self.surfaces.remove(&surface);
+                }
+            }
             LayoutAction::Resize { tab, ratio } => {
                 ensure!((100..=900).contains(&ratio), "split ratio must be 100–900");
                 let tab = self.tab_mut(tab)?;
@@ -298,6 +362,31 @@ impl Model {
     pub fn restore(&self, id: SurfaceId) -> Result<(&Path, Option<SessionId>)> {
         let surface = self.surfaces.get(&id).context("unknown surface")?;
         Ok((&surface.directory, surface.session))
+    }
+
+    pub fn ensure_main_tab(
+        &mut self,
+        workspace: WorkspaceId,
+    ) -> Result<Option<(SurfaceId, PathBuf)>> {
+        if self.tree.active != Some(workspace) {
+            return Ok(None);
+        }
+        let item = self.workspace(workspace)?;
+        if !item.tabs.is_empty() || !item.overlay.is_empty() {
+            return Ok(None);
+        }
+        let cwd = item.root.clone();
+        let surface = self.add(
+            &Launch {
+                workspace,
+                placement: Placement::Tab,
+                name: None,
+                program: None,
+                args: Vec::new(),
+            },
+            cwd.clone(),
+        )?;
+        Ok(Some((surface, cwd)))
     }
 
     pub fn workspace(&self, id: WorkspaceId) -> Result<&Workspace> {
@@ -401,11 +490,29 @@ fn place(
         }
     }
 }
+fn tab_list(workspace: &mut Workspace, overlay: bool) -> (&mut Vec<Tab>, &mut Option<TabId>) {
+    if overlay {
+        (&mut workspace.overlay, &mut workspace.overlay_tab)
+    } else {
+        (&mut workspace.tabs, &mut workspace.active_tab)
+    }
+}
+
+fn take_tab(workspace: &mut Workspace, overlay: bool, index: usize) -> Tab {
+    let (tabs, active) = tab_list(workspace, overlay);
+    let removed = tabs.remove(index);
+    if *active == Some(removed.id) {
+        *active = tabs.get(index).or_else(|| tabs.last()).map(|tab| tab.id);
+    }
+    if overlay && active.is_none() {
+        workspace.overlay_visible = false;
+    }
+    removed
+}
+
 fn remove(workspace: &mut Workspace, surface: SurfaceId) -> Result<()> {
-    for (tabs, active, overlay) in [
-        (&mut workspace.tabs, &mut workspace.active_tab, false),
-        (&mut workspace.overlay, &mut workspace.overlay_tab, true),
-    ] {
+    for overlay in [false, true] {
+        let (tabs, _) = tab_list(workspace, overlay);
         let Some(index) = tabs
             .iter()
             .position(|tab| tab.surfaces().any(|id| id == surface))
@@ -419,13 +526,7 @@ fn remove(workspace: &mut Workspace, surface: SurfaceId) -> Result<()> {
             }
             tab.focus = tab.left;
         } else {
-            let removed = tabs.remove(index);
-            if *active == Some(removed.id) {
-                *active = tabs.get(index).or_else(|| tabs.last()).map(|tab| tab.id);
-            }
-        }
-        if overlay && active.is_none() {
-            workspace.overlay_visible = false;
+            take_tab(workspace, overlay, index);
         }
         return Ok(());
     }

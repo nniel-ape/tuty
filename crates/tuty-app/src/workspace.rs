@@ -3,9 +3,10 @@ mod connection;
 mod custom;
 mod palette;
 mod sidebar;
+mod tab_drag;
 
 use crate::{CloseWindow, NewSession, Reconnect, Terminate, settings, terminal::TerminalView};
-use connection::{Command, Connection, Update};
+use connection::{Command, Connection, ShellRestore, Update};
 use gpui_kit::{
     assets::IconName,
     component::{Icon, Sizable},
@@ -27,6 +28,7 @@ use std::{
     rc::Rc,
     time::Duration,
 };
+use tab_drag::TabDrag;
 use tuty_protocol::{
     Launch, Layout, LayoutAction, Placement, Request, SessionId, SurfaceId, Tab, TabId, Workspace,
     WorkspaceId,
@@ -69,6 +71,7 @@ pub(super) struct WorkspaceView {
     layout: Option<Layout>,
     expanded: HashSet<WorkspaceId>,
     panes: HashMap<SurfaceId, Pane>,
+    restores: HashMap<SurfaceId, ShellRestore>,
     focus: FocusHandle,
     palette_input: Entity<InputState>,
     palette: Option<Palette>,
@@ -80,6 +83,7 @@ pub(super) struct WorkspaceView {
     sidebar_hidden: bool,
     resizing: bool,
     drag: Option<(TabId, u16)>,
+    tab_drag: Option<TabDrag>,
     navigation: Option<u64>,
     next_navigation: u64,
 }
@@ -125,6 +129,7 @@ impl WorkspaceView {
             layout: None,
             expanded: HashSet::new(),
             panes: HashMap::new(),
+            restores: HashMap::new(),
             focus,
             palette_input,
             palette: None,
@@ -136,6 +141,7 @@ impl WorkspaceView {
             sidebar_hidden: false,
             resizing: false,
             drag: None,
+            tab_drag: None,
             navigation: None,
             next_navigation: 0,
         }
@@ -192,12 +198,16 @@ impl WorkspaceView {
             || update.layout.is_some()
             || update.connected.is_some()
             || update.message.is_some()
+            || update.restores.is_some()
             || update.commands.is_some();
         if let Some(connected) = update.connected {
             self.connected = connected;
         }
         if let Some(message) = update.message {
             self.message = message;
+        }
+        if let Some(restores) = update.restores {
+            self.restores = restores;
         }
         if let Some(commands) = update.commands {
             self.configure(commands, cx);
@@ -291,7 +301,7 @@ impl WorkspaceView {
         if self.palette.take().is_some() {
             cx.notify();
         }
-        self.restore_focus(window, cx);
+        self.focus.focus(window, cx);
     }
 
     fn pick_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -306,8 +316,12 @@ impl WorkspaceView {
                 return;
             };
             if let Some(root) = paths.into_iter().next() {
-                let _ = view.update_in(cx, |view, _, cx| {
-                    view.action(LayoutAction::CreateWorkspace { root, name: None }, cx)
+                let _ = view.update_in(cx, |view, window, cx| {
+                    view.navigate(
+                        Request::Layout(LayoutAction::CreateWorkspace { root, name: None }),
+                        window,
+                        cx,
+                    )
                 });
             }
         })
@@ -316,18 +330,28 @@ impl WorkspaceView {
 
     fn launch(&mut self, placement: Placement, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(workspace) = self.active().map(|item| item.id) {
-            self.navigate(
-                Request::Launch(Launch {
-                    workspace,
-                    placement,
-                    name: None,
-                    program: None,
-                    args: Vec::new(),
-                }),
-                window,
-                cx,
-            );
+            self.launch_in(workspace, placement, window, cx);
         }
+    }
+
+    fn launch_in(
+        &mut self,
+        workspace: WorkspaceId,
+        placement: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate(
+            Request::Launch(Launch {
+                workspace,
+                placement,
+                name: None,
+                program: None,
+                args: Vec::new(),
+            }),
+            window,
+            cx,
+        );
     }
 
     fn perform(&mut self, action: Builtin, window: &mut Window, cx: &mut Context<Self>) {
@@ -435,6 +459,27 @@ impl WorkspaceView {
                         }
                         return;
                     }
+                    Builtin::CloseTab | Builtin::MoveTabToOverlay | Builtin::MoveTabToWorkspace => {
+                        let Some(tab) = tab else { return };
+                        let source = TabDrag {
+                            workspace: id,
+                            tab: tab.id,
+                            overlay: workspace.overlay_visible,
+                        };
+                        if matches!(other, Builtin::CloseTab) {
+                            self.close_tab(source, window, cx);
+                        } else {
+                            self.move_tab(
+                                source,
+                                matches!(other, Builtin::MoveTabToOverlay),
+                                None,
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                        return;
+                    }
                     Builtin::ClosePane => {
                         let Some(surface) = focus else { return };
                         LayoutAction::Close { surface }
@@ -523,6 +568,12 @@ impl WorkspaceView {
         let view = self.panes.get(&id);
         let surface = self.layout.as_ref().and_then(|layout| layout.surface(id));
         let theme = cx.theme();
+        let restore_error = match self.restores.get(&id) {
+            Some(ShellRestore::Failed(error)) => Some(error),
+            _ => None,
+        };
+        let restored = matches!(self.restores.get(&id), Some(ShellRestore::Replaced(session))
+            if view.is_some_and(|pane| pane.session == *session));
         let empty = div()
             .flex_1()
             .size_full()
@@ -536,13 +587,14 @@ impl WorkspaceView {
                     surface.directory.display().to_string()
                 }),
             ))
-            .child(
+            .children(restore_error.map(|error| div().px_3().text_sm().child(error.clone())))
+            .children((restore_error.is_some() && self.connected).then(|| {
                 Button::new(format!("restore-{id}"))
-                    .label("Start new shell")
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.request(Request::Restore { surface: id }, cx)
-                    })),
-            );
+                    .label("Retry shell")
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.navigate(Request::Restore { surface: id }, window, cx)
+                    }))
+            }));
         div()
             .id(format!("pane-{id}"))
             .test_support()
@@ -559,10 +611,16 @@ impl WorkspaceView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when(!focused, |pane| {
-                pane.opacity(1. - f32::from(settings::current(cx).appearance.inactive_mute) / 100.)
-            })
-            .children(view.map(|pane| pane.view.clone()))
+            .children(restored.then(|| {
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("New shell started. The previous process is no longer running.")
+            }))
+            .children(view.map(|pane| div().flex_1().min_h_0().child(pane.view.clone())))
             .children((focused && split).then(|| {
                 div()
                     .absolute()
@@ -581,6 +639,10 @@ impl WorkspaceView {
                             view.request(Request::Restore { surface: id }, cx)
                         })),
                 )
+            }))
+            .children((!focused && split).then(|| {
+                div().absolute().inset_0().bg(black()
+                    .opacity(f32::from(settings::current(cx).appearance.inactive_mute) / 100.))
             }))
     }
 
@@ -706,38 +768,88 @@ impl WorkspaceView {
                     .children(item.overlay.iter().map(|tab| {
                         let id = tab.id;
                         let selected = item.overlay_tab == Some(id);
-                        Button::new(format!("tab-{id}"))
-                            .label(self.tab_title(tab, cx))
-                            .when(selected, |button| button.secondary())
-                            .when(!selected, |button| button.ghost())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.navigate(
-                                    Request::Layout(LayoutAction::ActivateTab {
-                                        workspace,
-                                        tab: id,
-                                    }),
-                                    window,
-                                    cx,
+                        use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
+                        let source = TabDrag {
+                            workspace,
+                            tab: id,
+                            overlay: true,
+                        };
+                        let title = self.tab_title(tab, cx);
+                        let name = tab.name.clone();
+                        let view = cx.weak_entity();
+                        self.tab_drag_source(source, title.clone(), cx)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .rounded_md()
+                            .when(selected, |this| this.bg(theme.muted))
+                            .child(
+                                Button::new(format!("tab-{id}"))
+                                    .small()
+                                    .ghost()
+                                    .label(title)
+                                    .aria_selected(selected)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.navigate(
+                                            Request::Layout(LayoutAction::ActivateTab {
+                                                workspace,
+                                                tab: id,
+                                            }),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                crate::hint(format!("hint-close-{id}"), "Close overlay tab").child(
+                                    Button::new(format!("close-tab-{id}"))
+                                        .small()
+                                        .ghost()
+                                        .icon(Icon::new(IconName::X))
+                                        .accessibility_label("Close overlay tab")
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.close_tab(source, window, cx);
+                                        })),
+                                ),
+                            )
+                            .context_menu(move |menu, _, _| {
+                                let rename = view.clone();
+                                let move_view = view.clone();
+                                let close = view.clone();
+                                let name = name.clone();
+                                menu.item(PopupMenuItem::new("Rename Tab").on_click(
+                                    move |_, window, cx| {
+                                        let _ = rename.update(cx, |view, cx| {
+                                            view.show_palette(Some((id, name.clone())), window, cx)
+                                        });
+                                    },
+                                ))
+                                .item(PopupMenuItem::new("Move to Workspace").on_click(
+                                    move |_, window, cx| {
+                                        let _ = move_view.update(cx, |view, cx| {
+                                            view.move_tab(source, false, None, false, window, cx)
+                                        });
+                                    },
+                                ))
+                                .item(
+                                    PopupMenuItem::new("Close Tab").on_click(
+                                        move |_, window, cx| {
+                                            let _ = close.update(cx, |view, cx| {
+                                                view.close_tab(source, window, cx)
+                                            });
+                                        },
+                                    ),
                                 )
-                            }))
+                            })
                     })),
             )
-            .child(
-                Button::new("new-overlay-tab")
-                    .label("New overlay tab")
-                    .ghost()
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.perform(Builtin::NewOverlay, window, cx)
-                    })),
-            )
-            .child(
-                Button::new("hide-overlay")
-                    .label("Hide overlay")
-                    .ghost()
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.perform(Builtin::ToggleOverlay, window, cx)
-                    })),
-            )
+            .child(self.tool(
+                "new-overlay-tab",
+                IconName::Plus,
+                "New overlay tab",
+                Builtin::NewOverlay,
+                cx,
+            ))
     }
 
     fn tab_title(&self, tab: &Tab, cx: &App) -> String {
@@ -794,15 +906,24 @@ impl WorkspaceView {
             .pl(px(if window.is_fullscreen() { 8. } else { 82. }))
             .border_b_1()
             .border_color(cx.theme().border)
-            .children(opts.sidebar_toggle.then(|| {
-                self.tool(
-                    "toggle-sidebar",
-                    IconName::PanelLeft,
-                    "Toggle sidebar",
-                    Builtin::ToggleSidebar,
-                    cx,
-                )
-            }))
+            .children(
+                ((opts.sidebar_toggle || self.sidebar_hidden)
+                    && !active.is_some_and(|item| item.overlay_visible)
+                    && window.viewport_size().width >= px(350.))
+                .then(|| {
+                    self.tool(
+                        "toggle-sidebar",
+                        IconName::PanelLeft,
+                        if self.sidebar_hidden {
+                            "Show Sidebar"
+                        } else {
+                            "Hide Sidebar"
+                        },
+                        Builtin::ToggleSidebar,
+                        cx,
+                    )
+                }),
+            )
             .child(
                 div()
                     .id("title-drag")
@@ -820,6 +941,7 @@ impl WorkspaceView {
                             .child(title),
                     ),
             )
+            .children(self.tab_transfer_target(cx))
             .children(opts.split.then(|| {
                 self.tool(
                     "split-right",
@@ -888,26 +1010,7 @@ impl Render for WorkspaceView {
                     .min_w_0()
                     .flex_1()
                     .relative()
-                    .children(active.map(|item| {
-                        if item.overlay_visible {
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .m_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(theme.border)
-                                .bg(theme.background)
-                                .overflow_hidden()
-                                .flex()
-                                .flex_col()
-                                .child(self.overlay_tabs(item, cx))
-                                .child(div().flex_1().min_h_0().child(self.terminal_area(item, cx)))
-                                .into_any_element()
-                        } else {
-                            self.terminal_area(item, cx)
-                        }
-                    }))
+                    .children(active.map(|item| self.terminal_area(item, cx)))
                     .children((active.is_none() && self.connected).then(|| {
                         div()
                             .size_full()
@@ -930,7 +1033,16 @@ impl Render for WorkspaceView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .track_focus(&self.focus)
-            .capture_key_down(cx.listener(Self::custom_key))
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && view.dragged_tab(cx).is_some() {
+                    cx.stop_active_drag(window);
+                    view.tab_drag = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                } else {
+                    view.custom_key(event, window, cx);
+                }
+            }))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(cx.listener(|view, _: &OpenPalette, window, cx| {
                 if view.palette.take().is_some() {
@@ -969,6 +1081,11 @@ impl Render for WorkspaceView {
             }))
             .flex_col()
             .child(self.workspace_toolbar(window, cx))
+            .children(
+                active
+                    .filter(|item| item.overlay_visible)
+                    .map(|item| self.overlay_tabs(item, cx)),
+            )
             .child(
                 div()
                     .flex()
@@ -976,8 +1093,10 @@ impl Render for WorkspaceView {
                     .min_h_0()
                     .id("workspace-content")
                     .children(
-                        (!self.sidebar_hidden && window.viewport_size().width >= px(350.))
-                            .then(|| self.sidebar(window.viewport_size().width, cx)),
+                        (!active.is_some_and(|item| item.overlay_visible)
+                            && !self.sidebar_hidden
+                            && window.viewport_size().width >= px(350.))
+                        .then(|| self.sidebar(window.viewport_size().width, cx)),
                     )
                     .child(area),
             )

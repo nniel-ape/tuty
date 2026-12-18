@@ -128,6 +128,18 @@ pub enum LayoutAction {
         surface: SurfaceId,
         placement: Placement,
     },
+    MoveTab {
+        workspace: WorkspaceId,
+        tab: TabId,
+        from_overlay: bool,
+        to_overlay: bool,
+        anchor: Option<TabId>,
+        after: bool,
+    },
+    CloseTab {
+        workspace: WorkspaceId,
+        tab: TabId,
+    },
     Resize {
         tab: TabId,
         ratio: u16,

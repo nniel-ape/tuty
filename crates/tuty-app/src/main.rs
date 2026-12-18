@@ -42,7 +42,13 @@ fn main() -> Result<()> {
     let path = options
         .socket
         .map_or_else(tuty_client::default_socket, Ok)?;
-    let cwd = std::env::current_dir()?;
+    let cwd = if options.session.is_none() {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or(std::env::current_dir()?)
+    } else {
+        std::env::current_dir()?
+    };
     let appearance = settings::Startup::load();
     application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
@@ -149,7 +155,7 @@ impl Render for AppView {
                 if let Some(workspace) = &workspace {
                     workspace.update(cx, |view, cx| view.prepare_settings(window, cx));
                 }
-                settings::show(cx);
+                settings::show(workspace.as_ref().map(Entity::downgrade), window, cx);
             }))
             .child(self.content.clone())
     }

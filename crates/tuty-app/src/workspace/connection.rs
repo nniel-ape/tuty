@@ -1,5 +1,6 @@
 //! Layout IPC is independent of terminal rendering and never runs on the UI thread.
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -8,7 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tuty_client::{Client, RemoteError};
-use tuty_protocol::{CommandList, Layout, LayoutAction, Request, Response};
+use tuty_protocol::{
+    CommandList, Layout, LayoutAction, Request, Response, SessionId, SurfaceId, WorkspaceId,
+};
 
 pub(super) enum Command {
     Request {
@@ -17,6 +20,12 @@ pub(super) enum Command {
     },
     Reconnect,
 }
+#[derive(Clone)]
+pub(super) enum ShellRestore {
+    Failed(String),
+    Replaced(SessionId),
+}
+
 #[derive(Default)]
 pub(super) struct Update {
     pub layout: Option<Layout>,
@@ -24,6 +33,7 @@ pub(super) struct Update {
     pub message: Option<String>,
     pub navigation: Option<u64>,
     pub commands: Option<CommandList>,
+    pub restores: Option<HashMap<SurfaceId, ShellRestore>>,
 }
 
 pub(super) struct Connection {
@@ -42,6 +52,9 @@ impl Connection {
             activity_revision: None,
             commands_revision: None,
             next_commands_poll: Instant::now(),
+            workspace: None,
+            restores: HashMap::new(),
+            bindings: HashMap::new(),
             update: update.clone(),
         };
         std::thread::spawn(move || worker.run(rx));
@@ -66,6 +79,9 @@ struct Worker {
     activity_revision: Option<u64>,
     commands_revision: Option<u64>,
     next_commands_poll: Instant,
+    workspace: Option<WorkspaceId>,
+    restores: HashMap<SurfaceId, ShellRestore>,
+    bindings: HashMap<SurfaceId, SessionId>,
     update: Arc<Mutex<Update>>,
 }
 impl Worker {
@@ -134,7 +150,10 @@ impl Worker {
             layout = created;
         }
         self.client = Some(client);
-        self.publish(layout);
+        self.workspace = None;
+        self.restores
+            .retain(|_, state| matches!(state, ShellRestore::Replaced(_)));
+        let startup = self.prepare_layout(layout);
         self.send(Request::Commands { revision: None })?;
         self.next_commands_poll = Instant::now() + Duration::from_secs(1);
         let mut update = self
@@ -143,7 +162,7 @@ impl Worker {
             .unwrap_or_else(|error| error.into_inner());
         update.connected = Some(true);
         update.message = Some(String::new());
-        Ok(())
+        startup
     }
 
     fn send(&mut self, request: Request) -> anyhow::Result<()> {
@@ -152,7 +171,32 @@ impl Worker {
             .client
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("workspace disconnected"))?;
-        let mut response = client.request(request)?;
+        let restoring = match &request {
+            Request::Restore { surface } => Some(*surface),
+            _ => None,
+        };
+        let mut response = match client.request(request) {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(surface) = restoring
+                    && error.downcast_ref::<RemoteError>().is_some()
+                {
+                    self.restores
+                        .insert(surface, ShellRestore::Failed(error.to_string()));
+                    self.update
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .restores = Some(self.restores.clone());
+                }
+                return Err(error);
+            }
+        };
+        if restoring.is_some()
+            && let Response::Launched(info) = &response
+        {
+            self.restores
+                .insert(info.surface, ShellRestore::Replaced(info.session.id));
+        }
         if matches!(response, Response::Launched(_)) {
             response = client.request(Request::Tree {
                 revision: self.revision,
@@ -160,7 +204,7 @@ impl Worker {
             })?;
         }
         match response {
-            Response::Layout(layout) => self.publish(layout),
+            Response::Layout(layout) => self.prepare_layout(layout)?,
             Response::Commands(commands) => {
                 self.commands_revision = Some(commands.revision);
                 self.update
@@ -179,13 +223,100 @@ impl Worker {
         Ok(())
     }
 
-    fn publish(&mut self, layout: Layout) {
-        self.revision = Some(layout.tree.revision);
+    fn prepare_layout(&mut self, mut layout: Layout) -> anyhow::Result<()> {
+        let result = self.prepare_shells(&mut layout);
+        self.revision = if matches!(result, Ok(true)) {
+            Some(layout.tree.revision)
+        } else {
+            None
+        };
         self.activity_revision = Some(layout.activity_revision);
-        self.update
+        self.bindings.retain(|id, _| layout.surface(*id).is_some());
+        for surface in &layout.surfaces {
+            if let Some(session) = surface.session
+                && self
+                    .bindings
+                    .insert(surface.id, session)
+                    .is_some_and(|previous| previous != session)
+            {
+                self.restores
+                    .insert(surface.id, ShellRestore::Replaced(session));
+            }
+        }
+        let mut update = self
+            .update
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .layout = Some(layout);
+            .unwrap_or_else(|error| error.into_inner());
+        update.layout = Some(layout);
+        update.restores = Some(self.restores.clone());
+        result.map(|_| ())
+    }
+
+    /// A refresh after a launch can reveal a different tab selected by another client.
+    /// Bound the work on a busy server and let the next unconditional poll continue.
+    fn prepare_shells(&mut self, layout: &mut Layout) -> anyhow::Result<bool> {
+        let client = self
+            .client
+            .as_mut()
+            .expect("layout came from the workspace connection");
+        for _ in 0..4 {
+            let entered = self.workspace != layout.tree.active;
+            self.workspace = layout.tree.active;
+            if let Some(workspace) = layout
+                .tree
+                .active_workspace()
+                .filter(|item| entered && item.tabs.is_empty() && item.overlay.is_empty())
+            {
+                client.request(Request::EnsureMainTab {
+                    workspace: workspace.id,
+                })?;
+                *layout = read_tree(client)?;
+                continue;
+            }
+
+            let missing: Vec<_> = layout
+                .tree
+                .active_workspace()
+                .and_then(|item| item.visible_tab())
+                .into_iter()
+                .flat_map(|tab| tab.surfaces())
+                .filter(|&id| {
+                    layout
+                        .surface(id)
+                        .is_some_and(|surface| surface.session.is_none())
+                })
+                .collect();
+            self.restores.retain(|id, state| match state {
+                ShellRestore::Failed(_) => missing.contains(id),
+                ShellRestore::Replaced(session) => layout
+                    .surface(*id)
+                    .is_some_and(|surface| surface.session == Some(*session)),
+            });
+
+            let mut changed = false;
+            for surface in missing {
+                if self.restores.contains_key(&surface) {
+                    continue;
+                }
+                let state = match client.request(Request::Restore { surface }) {
+                    Ok(Response::Launched(info)) => {
+                        changed = true;
+                        ShellRestore::Replaced(info.session.id)
+                    }
+                    Ok(_) => anyhow::bail!("unexpected shell response"),
+                    Err(error) if error.downcast_ref::<RemoteError>().is_some() => {
+                        ShellRestore::Failed(error.to_string())
+                    }
+                    Err(error) => return Err(error),
+                };
+                self.restores.insert(surface, state);
+            }
+            if !changed {
+                return Ok(true);
+            }
+            *layout = read_tree(client)?;
+        }
+        Ok(false)
     }
 
     fn report(&mut self, result: anyhow::Result<()>) {
@@ -200,5 +331,15 @@ impl Worker {
             }
             update.message = Some(format!("{error:#}"));
         }
+    }
+}
+
+fn read_tree(client: &mut Client) -> anyhow::Result<Layout> {
+    match client.request(Request::Tree {
+        revision: None,
+        activity_revision: None,
+    })? {
+        Response::Layout(layout) => Ok(layout),
+        _ => anyhow::bail!("unexpected workspace response"),
     }
 }
