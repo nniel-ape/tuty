@@ -1,0 +1,19 @@
+[package]
+name = "tuty-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+gpui-kit.workspace = true
+tuty-client.workspace = true
+tuty-protocol.workspace = true
+
+[features]
+ui-driver = ["gpui-kit/driver"]

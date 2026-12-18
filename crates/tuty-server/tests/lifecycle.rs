@@ -1,0 +1,193 @@
+//! Public workflows against isolated sockets and real PTYs.
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+use tuty_client::Client;
+use tuty_protocol::{Create, Input, Request, Response, SessionId, Size, Status};
+
+async fn with_server(test: impl FnOnce(&Path) + Send + 'static) {
+    let temp = tempfile::Builder::new()
+        .prefix("tuty-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = temp.path().join("control.sock");
+    let server = tuty_server::Server::bind(&path).unwrap();
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(server.run(async {
+        let _ = shutdown.await;
+    }));
+    let result = tokio::task::spawn_blocking(move || {
+        let _temp = temp;
+        test(&path)
+    })
+    .await;
+    let _ = stop.send(());
+    task.await.unwrap().unwrap();
+    result.unwrap();
+}
+fn create(client: &mut Client, program: &str, args: &[&str]) -> tuty_protocol::SessionInfo {
+    let Response::Created(info) = client
+        .request(Request::Create(Create {
+            cwd: std::env::temp_dir(),
+            program: Some(program.into()),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            size: Size::default(),
+        }))
+        .unwrap()
+    else {
+        panic!("expected created")
+    };
+    info
+}
+fn wait_screen(
+    client: &mut Client,
+    id: SessionId,
+    condition: impl Fn(&tuty_protocol::Screen) -> bool,
+) -> tuty_protocol::Screen {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let Response::Screen(screen) = client
+            .request(Request::Screen {
+                id,
+                revision: None,
+                scroll_offset: 0,
+            })
+            .unwrap()
+        else {
+            panic!("expected screen")
+        };
+        if condition(&screen) {
+            return screen;
+        }
+        assert!(Instant::now() < deadline, "screen condition timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+fn text(screen: &tuty_protocol::Screen) -> String {
+    screen.cells.iter().map(|c| c.text.as_str()).collect()
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_survives_disconnect_and_replies_without_gui() {
+    with_server(|path|{
+ let mut control=Client::connect(path).unwrap();
+ let info=create(&mut control,"/usr/bin/python3",&["-c","import os,tty; tty.setraw(0); print('READY',flush=True); os.write(1,b'\\x1b[6n'); reply=b''\nwhile not reply.endswith(b'R'): reply+=os.read(0,1)\nprint('REPLIED',flush=True)\nwhile True:\n b=os.read(0,1)\n if b==b'x': print('SAME_PROCESS',flush=True)"]);
+ // No attachment exists while the program waits for the terminal's DSR response.
+ control.request(Request::Attach{id:info.id}).unwrap();
+ wait_screen(&mut control,info.id,|s|text(s).contains("REPLIED"));
+ let mut competitor=Client::connect(path).unwrap();assert!(competitor.request(Request::Attach{id:info.id}).is_err());
+ drop(control);
+ let deadline=Instant::now()+Duration::from_secs(2);
+ loop {if competitor.request(Request::Attach{id:info.id}).is_ok(){break;}assert!(Instant::now()<deadline);std::thread::yield_now();}
+ competitor.request(Request::Input{id:info.id,input:Input::Text("x".into())}).unwrap();
+ wait_screen(&mut competitor,info.id,|s|text(s).contains("SAME_PROCESS"));
+ let Response::Sessions(items)=competitor.request(Request::List).unwrap() else {panic!()};assert_eq!(items[0].pid,info.pid);
+ competitor.request(Request::Resize{id:info.id,size:Size{columns:100,rows:30,..Size::default()}}).unwrap();
+ wait_screen(&mut competitor,info.id,|s|s.size.columns==100&&s.size.rows==30);
+ competitor.request(Request::Terminate{id:info.id}).unwrap();
+ wait_screen(&mut competitor,info.id,|s|matches!(s.status,Status::Exited{..}));
+ assert!(competitor.request(Request::Input{id:info.id,input:Input::Text("never".into())}).is_err());
+ assert!(competitor.request(Request::Terminate{id:SessionId::new()}).is_err());
+ }).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn natural_exit_preserves_screen_and_terminal_modes() {
+    with_server(|path|{
+ let mut client=Client::connect(path).unwrap();let info=create(&mut client,"/bin/sh",&["-c","printf '\\033[?1049h\\033[31mFINAL'; exit 7"]);
+ client.request(Request::Attach{id:info.id}).unwrap();
+ let screen=wait_screen(&mut client,info.id,|s|matches!(s.status,Status::Exited{code:7}));
+ assert!(text(&screen).contains("FINAL"));assert!(screen.modes.alternate_screen);assert!(screen.cells[0].foreground.0>screen.cells[0].foreground.1);
+ assert!(matches!(client.request(Request::Screen{id:info.id,revision:Some(screen.revision),scroll_offset:0}).unwrap(),Response::Unchanged));
+ assert!(client.request(Request::Copy{id:info.id,revision:screen.revision-1,scroll_offset:0,start:0,end:4}).is_err());
+ assert!(matches!(client.request(Request::Copy{id:info.id,revision:screen.revision,scroll_offset:0,start:0,end:4}).unwrap(),Response::Text(s) if s=="FINAL"));
+ }).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_gui_does_not_block_sustained_output() {
+    with_server(|path| {
+        let marker = path.parent().unwrap().join("drained");
+        let command = format!(
+            "head -c 2097152 /dev/zero | tr '\\000' x; printf done > '{}'; sleep 60",
+            marker.display()
+        );
+        let mut client = Client::connect(path).unwrap();
+        let info = create(&mut client, "/bin/sh", &["-c", &command]);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !marker.exists() {
+            assert!(Instant::now() < deadline, "PTY output stalled without GUI");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client.request(Request::Attach { id: info.id }).unwrap();
+        let screen = wait_screen(&mut client, info.id, |s| s.history_lines > 0);
+        assert!(screen.history_lines <= 10000);
+        client.request(Request::Terminate { id: info.id }).unwrap();
+    })
+    .await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_owner_and_private_socket() {
+    with_server(|path| {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(tuty_server::Server::bind(path).is_err());
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut bad = std::os::unix::net::UnixStream::connect(path).unwrap();
+        use std::io::{Read, Write};
+        let body = br#"{"operation":"hello","arguments":{"version":999}}"#;
+        bad.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+        bad.write_all(body).unwrap();
+        let mut size = [0; 4];
+        bad.read_exact(&mut size).unwrap();
+        let mut bytes = vec![0; u32::from_be_bytes(size) as usize];
+        bad.read_exact(&mut bytes).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Response>(&bytes).unwrap(),
+            Response::Error {
+                code: tuty_protocol::ErrorCode::IncompatibleVersion,
+                ..
+            }
+        ));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_input_is_bounded_and_can_be_terminated() {
+    with_server(|path| {
+        let mut client = Client::connect(path).unwrap();
+        let info = create(
+            &mut client,
+            "/usr/bin/python3",
+            &[
+                "-c",
+                "import tty,time; tty.setraw(0); print('READY',flush=True); time.sleep(60)",
+            ],
+        );
+        client.request(Request::Attach { id: info.id }).unwrap();
+        wait_screen(&mut client, info.id, |s| text(s).contains("READY"));
+        let mut refused = false;
+        for _ in 0..100 {
+            if let Err(error) = client.request(Request::Input {
+                id: info.id,
+                input: Input::Text("x".repeat(65536)),
+            }) {
+                assert_eq!(
+                    error
+                        .downcast_ref::<tuty_client::RemoteError>()
+                        .unwrap()
+                        .code,
+                    tuty_protocol::ErrorCode::QueueFull
+                );
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "a non-reading child must bound accepted input");
+        client.request(Request::Terminate { id: info.id }).unwrap();
+    })
+    .await;
+}

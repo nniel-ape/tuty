@@ -1,0 +1,168 @@
+//! Native text services edit only the local IME composition, never the PTY buffer.
+use super::TerminalView;
+use gpui_kit::{
+    Bounds, ClipboardItem, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window,
+    point, size,
+};
+use std::ops::Range;
+use tuty_protocol::Input;
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let bytes = utf16_range(&self.composition, range);
+        let start = self.composition[..bytes.start].encode_utf16().count();
+        let end = self.composition[..bytes.end].encode_utf16().count();
+        *actual = Some(start..end);
+        Some(self.composition[bytes].into())
+    }
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.composition_selection.clone(),
+            reversed: false,
+        })
+    }
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.clone()
+    }
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = std::mem::take(&mut self.composition);
+        self.marked = None;
+        self.composition_selection = 0..0;
+        if !text.is_empty() {
+            self.send_input(Input::Text(text), cx);
+        }
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+    fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = item.text() {
+            self.send_input(Input::Paste(text), cx);
+        }
+    }
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let replacement = range
+            .or_else(|| self.marked.clone())
+            .unwrap_or(self.composition_selection.clone());
+        let bytes = utf16_range(&self.composition, replacement);
+        self.composition.replace_range(bytes, text);
+        let committed = std::mem::take(&mut self.composition);
+        self.marked = None;
+        self.composition_selection = 0..0;
+        if !committed.is_empty() {
+            self.send_input(Input::Text(committed), cx);
+        }
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let replacement = range
+            .or_else(|| self.marked.clone())
+            .unwrap_or(self.composition_selection.clone());
+        let bytes = utf16_range(&self.composition, replacement);
+        let start = self.composition[..bytes.start].encode_utf16().count();
+        self.composition.replace_range(bytes, text);
+        let length = text.encode_utf16().count();
+        self.marked = (!text.is_empty()).then_some(start..start + length);
+        self.composition_selection = selection
+            .map(|r| start + r.start.min(length)..start + r.end.min(length))
+            .unwrap_or(start + length..start + length);
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let cursor = &self.screen.as_ref()?.cursor;
+        Some(Bounds::new(
+            point(
+                self.bounds.left() + self.cell_width * cursor.column as f32,
+                self.bounds.top() + self.cell_height * cursor.row as f32,
+            ),
+            size(self.cell_width, self.cell_height),
+        ))
+    }
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.composition_selection.end)
+    }
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.composition.encode_utf16().count())
+    }
+    fn set_selected_text_range(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let length = self.composition.encode_utf16().count();
+        self.composition_selection = range.start.min(length)..range.end.min(length);
+        window.notify_text_selection_changed(&self.focus);
+        cx.notify();
+    }
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        self.connected
+            && self
+                .screen
+                .as_ref()
+                .is_some_and(|s| matches!(s.status, tuty_protocol::Status::Running))
+    }
+}
+/// Snap surrogate-interior positions to a character boundary, including reversed ranges.
+fn utf16_range(text: &str, range: Range<usize>) -> Range<usize> {
+    let boundary = |offset| {
+        let mut units = 0;
+        for (byte, ch) in text.char_indices() {
+            if units >= offset {
+                return byte;
+            }
+            units += ch.len_utf16();
+        }
+        text.len()
+    };
+    let a = boundary(range.start);
+    let b = boundary(range.end);
+    a.min(b)..a.max(b)
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn utf16_ranges_do_not_split_surrogates() {
+        assert_eq!(super::utf16_range("a😀界", 1..3), 1..5);
+        assert_eq!(super::utf16_range("a😀界", 2..99), 5..8);
+        assert_eq!(
+            super::utf16_range("abc", std::ops::Range { start: 3, end: 1 }),
+            1..3
+        );
+    }
+}

@@ -1,0 +1,681 @@
+//! Terminal view and interaction. The only terminal state here is a projection.
+mod input;
+use crate::{
+    CloseWindow, Copy, NewSession, Paste, Reconnect, Terminate,
+    connection::{Command, Connection, Updates},
+};
+use gpui_kit::{
+    component::{ActiveTheme, button::Button, label::Label},
+    *,
+};
+use std::{collections::HashMap, ops::Range, path::PathBuf, sync::Arc, time::Duration};
+use tuty_protocol::{
+    CursorShape, Input, Key, Request, Rgb, Screen, SessionId, SessionInfo, Size, Status,
+};
+
+pub(super) struct TerminalView {
+    connection: Connection,
+    focus: FocusHandle,
+    screen: Option<Arc<Screen>>,
+    sessions: Vec<SessionInfo>,
+    active: Option<SessionInfo>,
+    connected: bool,
+    message: String,
+    bounds: Bounds<Pixels>,
+    cell_width: Pixels,
+    cell_height: Pixels,
+    last_size: Option<Size>,
+    selection: Option<(usize, usize)>,
+    selecting: bool,
+    selection_screen: Option<Arc<Screen>>,
+    scroll_offset: usize,
+    scroll_remainder: f32,
+    composition: String,
+    marked: Option<Range<usize>>,
+    composition_selection: Range<usize>,
+    shapes: HashMap<(String, u32, bool, bool), ShapedLine>,
+}
+impl TerminalView {
+    pub fn new(
+        path: PathBuf,
+        id: Option<SessionId>,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let connection = Connection::start(path, id, cwd);
+        let updates = connection.updates.clone();
+        cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let next = std::mem::take(&mut *updates.lock().unwrap_or_else(|e| e.into_inner()));
+                if view.update(cx, |view, cx| view.apply(next, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        cx.on_focus_in(&focus, window, |view, _, cx| {
+            view.send_input(Input::Focus(true), cx)
+        })
+        .detach();
+        cx.on_focus_out(&focus, window, |view, _, _, cx| {
+            view.send_input(Input::Focus(false), cx)
+        })
+        .detach();
+        Self {
+            connection,
+            focus,
+            screen: None,
+            sessions: Vec::new(),
+            active: None,
+            connected: false,
+            message: "Connecting…".into(),
+            bounds: Bounds::default(),
+            cell_width: px(8.5),
+            cell_height: px(20.),
+            last_size: None,
+            selection: None,
+            selecting: false,
+            selection_screen: None,
+            scroll_offset: 0,
+            scroll_remainder: 0.,
+            composition: String::new(),
+            marked: None,
+            composition_selection: 0..0,
+            shapes: HashMap::new(),
+        }
+    }
+    fn apply(&mut self, mut updates: Updates, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if let Some(sessions) = updates.sessions {
+            self.sessions = sessions;
+            changed = true;
+        }
+        if let Some(active) = updates.active {
+            self.active = Some(active);
+            self.screen = None;
+            self.last_size = None;
+            self.selection = None;
+            self.selection_screen = None;
+            changed = true;
+        }
+        if let Some(screen) = updates.screen.take() {
+            self.scroll_offset = screen.scroll_offset;
+            self.screen = Some(screen);
+            changed = true;
+        }
+        if let Some(connected) = updates.connected {
+            self.connected = connected;
+            changed = true;
+        }
+        if let Some(message) = updates.message {
+            self.message = message;
+            changed = true;
+        }
+        if let Some(text) = updates.clipboard {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+    fn command(&mut self, command: Command, cx: &mut Context<Self>) {
+        if let Err(error) = self.connection.send(command) {
+            self.message = error.to_string();
+            cx.notify();
+        }
+    }
+    fn send_input(&mut self, input: Input, cx: &mut Context<Self>) {
+        if !self.connected {
+            return;
+        }
+        if let Some(id) = self.active.as_ref().map(|s| s.id) {
+            if !matches!(input, Input::Focus(_) | Input::Mouse { .. }) {
+                self.selection = None;
+                self.selection_screen = None;
+                if self.scroll_offset != 0 {
+                    self.scroll_offset = 0;
+                    self.command(Command::Scroll(0), cx);
+                }
+            }
+            self.command(Command::Request(Request::Input { id, input }), cx);
+        }
+    }
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((start, end)) = self.selection else {
+            return;
+        };
+        let Some(screen) = self.selection_screen.as_ref() else {
+            return;
+        };
+        // Copy the exact projection the user selected, even while the live PTY advances.
+        let columns = usize::from(screen.size.columns);
+        let mut text = String::new();
+        let (start, end) = (start.min(end), start.max(end));
+        for row in start / columns..=end / columns {
+            let left = if row == start / columns {
+                start % columns
+            } else {
+                0
+            };
+            let right = if row == end / columns {
+                end % columns
+            } else {
+                columns - 1
+            };
+            let mut line = String::new();
+            for col in left..=right {
+                if let Some(cell) = screen.cells.get(row * columns + col)
+                    && !cell.spacer
+                {
+                    line.push_str(&cell.text);
+                }
+            }
+            text.push_str(line.trim_end());
+            if row < end / columns && !screen.cells[row * columns + columns - 1].wrapline {
+                text.push('\n');
+            }
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.send_input(Input::Paste(text), cx);
+        }
+    }
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.composition.is_empty() {
+            return;
+        }
+        let k = &event.keystroke;
+        if k.modifiers.platform {
+            return;
+        }
+        if k.modifiers.shift && matches!(k.key.as_str(), "pageup" | "pagedown") {
+            let rows = self
+                .screen
+                .as_ref()
+                .map_or(24, |s| usize::from(s.size.rows));
+            let next = if k.key == "pageup" {
+                self.scroll_offset.saturating_add(rows)
+            } else {
+                self.scroll_offset.saturating_sub(rows)
+            };
+            self.scroll(next, cx);
+            cx.stop_propagation();
+            return;
+        }
+        let special = matches!(
+            k.key.as_str(),
+            "enter"
+                | "backspace"
+                | "tab"
+                | "escape"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+                | "delete"
+                | "insert"
+                | "f1"
+                | "f2"
+                | "f3"
+                | "f4"
+                | "f5"
+                | "f6"
+                | "f7"
+                | "f8"
+                | "f9"
+                | "f10"
+                | "f11"
+                | "f12"
+        );
+        if special || k.modifiers.control {
+            self.send_input(
+                Input::Key(Key {
+                    name: k.key.clone(),
+                    control: k.modifiers.control,
+                    alt: k.modifiers.alt,
+                    shift: k.modifiers.shift,
+                }),
+                cx,
+            );
+            cx.stop_propagation();
+        }
+    }
+    fn scroll(&mut self, value: usize, cx: &mut Context<Self>) {
+        let history = self.screen.as_ref().map_or(0, |s| s.history_lines);
+        self.scroll_offset = value.min(history);
+        self.selection = None;
+        self.selection_screen = None;
+        self.command(Command::Scroll(self.scroll_offset), cx);
+        cx.notify();
+    }
+    fn position(&self, point: Point<Pixels>) -> (usize, usize) {
+        let columns = self
+            .screen
+            .as_ref()
+            .map_or(80, |s| usize::from(s.size.columns));
+        let rows = self
+            .screen
+            .as_ref()
+            .map_or(24, |s| usize::from(s.size.rows));
+        let col = ((point.x - self.bounds.left()) / self.cell_width)
+            .floor()
+            .max(0.) as usize;
+        let row = ((point.y - self.bounds.top()) / self.cell_height)
+            .floor()
+            .max(0.) as usize;
+        (col.min(columns - 1), row.min(rows - 1))
+    }
+    fn mouse(
+        &mut self,
+        position: Point<Pixels>,
+        button: u8,
+        release: bool,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !modifiers.shift && self.screen.as_ref().is_some_and(|s| s.modes.mouse) {
+            let (column, row) = self.position(position);
+            self.send_input(
+                Input::Mouse {
+                    column,
+                    row,
+                    button,
+                    release,
+                    shift: modifiers.shift,
+                    alt: modifiers.alt,
+                    control: modifiers.control,
+                },
+                cx,
+            );
+            true
+        } else {
+            false
+        }
+    }
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        if self.mouse(event.position, 0, false, event.modifiers, cx) {
+            return;
+        }
+        let (col, row) = self.position(event.position);
+        let columns = self
+            .screen
+            .as_ref()
+            .map_or(80, |s| usize::from(s.size.columns));
+        let index = row * columns + col;
+        self.selection = Some((index, index));
+        self.selection_screen = self.screen.clone();
+        self.selecting = true;
+        cx.notify();
+    }
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selecting {
+            let (col, row) = self.position(event.position);
+            let columns = self
+                .screen
+                .as_ref()
+                .map_or(80, |s| usize::from(s.size.columns));
+            if let Some((start, _)) = self.selection {
+                self.selection = Some((start, row * columns + col));
+                cx.notify();
+            }
+        } else if let Some(button) = event.pressed_button {
+            let code = match button {
+                MouseButton::Left => 32,
+                MouseButton::Middle => 33,
+                MouseButton::Right => 34,
+                _ => return,
+            };
+            self.mouse(event.position, code, false, event.modifiers, cx);
+        }
+    }
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting {
+            self.mouse(event.position, 0, true, event.modifiers, cx);
+        }
+        self.selecting = false;
+    }
+    fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_remainder += event.delta.pixel_delta(self.cell_height).y / self.cell_height;
+        let lines = self.scroll_remainder.trunc() as i32;
+        if lines == 0 {
+            return;
+        }
+        self.scroll_remainder -= lines as f32;
+        if self.screen.as_ref().is_some_and(|s| s.modes.mouse) && !event.modifiers.shift {
+            for _ in 0..lines.unsigned_abs().min(20) {
+                self.mouse(
+                    event.position,
+                    if lines > 0 { 64 } else { 65 },
+                    false,
+                    event.modifiers,
+                    cx,
+                );
+            }
+        } else {
+            let next = if lines > 0 {
+                self.scroll_offset.saturating_add(lines as usize)
+            } else {
+                self.scroll_offset
+                    .saturating_sub(lines.unsigned_abs() as usize)
+            };
+            self.scroll(next, cx);
+        }
+    }
+    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.bounds = bounds;
+        let measure = window.text_system().shape_line(
+            "M".into(),
+            px(14.),
+            &[run("M", Rgb(220, 223, 228), false, false)],
+            None,
+        );
+        self.cell_width = measure.width;
+        let geometry = Size {
+            columns: ((bounds.size.width / self.cell_width).floor() as u16).clamp(1, 500),
+            rows: ((bounds.size.height / self.cell_height).floor() as u16).clamp(1, 300),
+            cell_width: f32::from(self.cell_width).round() as u16,
+            cell_height: 20,
+        };
+        if self.connected && self.active.is_some() && self.last_size.as_ref() != Some(&geometry) {
+            self.last_size = Some(geometry.clone());
+            let id = self.active.as_ref().unwrap().id;
+            self.command(Command::Request(Request::Resize { id, size: geometry }), cx);
+        }
+        window.handle_input(
+            &self.focus,
+            ElementInputHandler::new(bounds, cx.entity()),
+            cx,
+        );
+        let screen = if self.selecting {
+            self.selection_screen
+                .clone()
+                .or_else(|| self.screen.clone())
+        } else {
+            self.screen.clone()
+        };
+        let Some(screen) = screen else { return };
+        if self.shapes.len() > 4096 {
+            self.shapes.clear();
+        }
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            let columns = usize::from(screen.size.columns);
+            for (index, cell) in screen.cells.iter().enumerate() {
+                let x = bounds.left() + self.cell_width * (index % columns) as f32;
+                let y = bounds.top() + self.cell_height * (index / columns) as f32;
+                if y >= bounds.bottom() {
+                    break;
+                }
+                let rect = Bounds::new(point(x, y), size(self.cell_width, self.cell_height));
+                window.paint_quad(fill(rect, color(cell.background)));
+                if let Some((a, b)) = self.selection
+                    && index >= a.min(b)
+                    && index <= a.max(b)
+                {
+                    window.paint_quad(fill(rect, rgba(0x528bff66)));
+                }
+                if !cell.spacer && cell.text != " " && !cell.text.is_empty() {
+                    let key = (
+                        cell.text.clone(),
+                        rgb_number(cell.foreground),
+                        cell.bold,
+                        cell.italic,
+                    );
+                    let line = self.shapes.entry(key).or_insert_with(|| {
+                        window.text_system().shape_line(
+                            cell.text.clone().into(),
+                            px(14.),
+                            &[run(&cell.text, cell.foreground, cell.bold, cell.italic)],
+                            None,
+                        )
+                    });
+                    if let Err(error) = line.paint(
+                        point(x, y),
+                        self.cell_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    ) {
+                        self.message = format!("Text rendering failed: {error}");
+                    }
+                }
+                let width = if cell.wide {
+                    self.cell_width * 2.
+                } else {
+                    self.cell_width
+                };
+                if cell.underline {
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, y + self.cell_height - px(2.)), size(width, px(1.))),
+                        color(cell.foreground),
+                    ));
+                }
+                if cell.strike {
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, y + self.cell_height * 0.55), size(width, px(1.))),
+                        color(cell.foreground),
+                    ));
+                }
+            }
+            if screen.cursor.visible && self.connected {
+                let cursor = &screen.cursor;
+                let x = bounds.left() + self.cell_width * cursor.column as f32;
+                let y = bounds.top() + self.cell_height * cursor.row as f32;
+                let rect = match cursor.shape {
+                    CursorShape::Beam => Bounds::new(point(x, y), size(px(2.), self.cell_height)),
+                    CursorShape::Underline => Bounds::new(
+                        point(x, y + self.cell_height - px(2.)),
+                        size(self.cell_width, px(2.)),
+                    ),
+                    CursorShape::Block => {
+                        Bounds::new(point(x, y), size(self.cell_width, self.cell_height))
+                    }
+                };
+                window.paint_quad(fill(
+                    rect,
+                    rgba(if self.focus.is_focused(window) {
+                        0xc8d3e066
+                    } else {
+                        0xc8d3e033
+                    }),
+                ));
+                if !self.composition.is_empty() {
+                    let text = self.composition.replace(['\n', '\r'], " ");
+                    let line = window.text_system().shape_line(
+                        text.clone().into(),
+                        px(14.),
+                        &[run(&text, Rgb(255, 255, 255), false, false)],
+                        None,
+                    );
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, y), size(line.width, self.cell_height)),
+                        rgb(0x343b48),
+                    ));
+                    let _ = line.paint(
+                        point(x, y),
+                        self.cell_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(x, y + self.cell_height - px(1.)),
+                            size(line.width, px(1.)),
+                        ),
+                        rgb(0xffffff),
+                    ));
+                }
+            }
+        });
+    }
+}
+impl Render for TerminalView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        let status = if !self.connected {
+            "Disconnected".to_string()
+        } else {
+            self.screen
+                .as_ref()
+                .map_or("Connected".into(), |s| match &s.status {
+                    Status::Running => s.title.clone(),
+                    Status::Exited { code } => format!("Exited ({code})"),
+                    Status::Failed { message } => format!("Failed: {message}"),
+                })
+        };
+        let details = self
+            .active
+            .as_ref()
+            .map_or(String::new(), |s| format!("{} · PID {}", s.id, s.pid));
+        let items = self.sessions.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(|view, _: &NewSession, _, cx| view.command(Command::New, cx)))
+            .on_action(
+                cx.listener(|view, _: &Reconnect, _, cx| view.command(Command::Reconnect, cx)),
+            )
+            .on_action(cx.listener(|view, _: &Terminate, _, cx| {
+                if let Some(id) = view.active.as_ref().map(|s| s.id) {
+                    view.command(Command::Request(Request::Terminate { id }), cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Label::new(status).id("connection-status")),
+                    )
+                    .child(
+                        Button::new("new")
+                            .label("New session")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.command(Command::New, cx);
+                                view.focus.focus(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("reconnect")
+                            .label("Reconnect")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.command(Command::Reconnect, cx);
+                                view.focus.focus(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("terminate")
+                            .label("Terminate")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(id) = view.active.as_ref().map(|s| s.id) {
+                                    view.command(Command::Request(Request::Terminate { id }), cx);
+                                }
+                            })),
+                    ),
+            )
+            .children(
+                (!self.message.is_empty())
+                    .then(|| div().px_3().py_1().text_sm().child(self.message.clone())),
+            )
+            .children(items.into_iter().enumerate().map(|(index, session)| {
+                let id = session.id;
+                Button::new(("session", index))
+                    .label(format!(
+                        "{} · {} · {}",
+                        session.title,
+                        session.cwd.display(),
+                        id
+                    ))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.command(Command::Attach(id), cx);
+                        view.focus.focus(window, cx);
+                    }))
+            }))
+            .child(
+                div()
+                    .id("terminal")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .bg(rgb(0x1e2127))
+                    .key_context("Terminal")
+                    .track_focus(&self.focus)
+                    .cursor(CursorStyle::IBeam)
+                    .on_key_down(cx.listener(Self::key_down))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+                    .on_mouse_move(cx.listener(Self::mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+                    .on_scroll(cx.listener(Self::wheel))
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, cx| {
+                                entity.update(cx, |view, cx| view.paint(bounds, window, cx))
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(details),
+            )
+    }
+}
+fn rgb_number(rgb: Rgb) -> u32 {
+    (u32::from(rgb.0) << 16) | (u32::from(rgb.1) << 8) | u32::from(rgb.2)
+}
+fn color(rgb: Rgb) -> Hsla {
+    gpui_kit::rgb(rgb_number(rgb)).into()
+}
+fn run(text: &str, rgb: Rgb, bold: bool, italic: bool) -> TextRun {
+    let mut font = font("Menlo");
+    if bold {
+        font = font.bold();
+    }
+    if italic {
+        font = font.italic();
+    }
+    TextRun {
+        len: text.len(),
+        font,
+        color: color(rgb),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}

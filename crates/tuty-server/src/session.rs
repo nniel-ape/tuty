@@ -1,0 +1,216 @@
+//! Session ownership and nonblocking PTY pump. No client can stop output draining.
+mod pty;
+use anyhow::{Context, Result};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, SyncSender},
+    },
+    thread::{self, JoinHandle},
+};
+use tuty_protocol::{Create, ErrorCode, Input, Screen, SessionId, SessionInfo, Size, Status};
+use tuty_terminal::Terminal;
+
+pub(super) struct State {
+    pub terminal: Terminal,
+    pub status: Status,
+}
+pub(super) struct Session {
+    pub id: SessionId,
+    pub pid: u32,
+    pub cwd: std::path::PathBuf,
+    pub state: Arc<Mutex<State>>,
+    tx: SyncSender<Action>,
+    stop: Arc<AtomicBool>,
+    input_bytes: Arc<AtomicUsize>,
+    worker: Option<JoinHandle<()>>,
+}
+enum Action {
+    Input(Input, usize),
+    Resize(Size),
+}
+impl Session {
+    pub fn spawn(create: Create) -> Result<Self> {
+        anyhow::ensure!(create.size.is_valid(), "invalid terminal dimensions");
+        anyhow::ensure!(create.cwd.is_dir(), "working directory does not exist");
+        let id = SessionId::new();
+        let mut process = pty::Process::spawn(&create, id)?;
+        let pid = process.pid;
+        let state = Arc::new(Mutex::new(State {
+            terminal: Terminal::new(create.size),
+            status: Status::Running,
+        }));
+        let (tx, rx) = mpsc::sync_channel(32);
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = state.clone();
+        let stopping = stop.clone();
+        let input_bytes = Arc::new(AtomicUsize::new(0));
+        let outstanding = input_bytes.clone();
+        let worker = thread::Builder::new()
+            .name(format!("pty-{id}"))
+            .spawn(move || {
+                let result = (|| -> Result<()> {
+                    let mut pending = VecDeque::new();
+                    let mut accepted_cost = 0;
+                    let mut output = [0; 8192];
+                    let mut exit = None;
+                    loop {
+                        if stopping.load(Ordering::Acquire) {
+                            process.terminate()?;
+                            exit = Some(process.wait()?);
+                        }
+                        for _ in 0..32 {
+                            let Ok(action) = rx.try_recv() else { break };
+                            match action {
+                                Action::Input(input, cost) => {
+                                    accepted_cost += cost;
+                                    let bytes = shared
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .terminal
+                                        .input(input);
+                                    anyhow::ensure!(
+                                        pending.len() + bytes.len() <= 4 * 1024 * 1024,
+                                        "PTY input backlog exceeded"
+                                    );
+                                    pending.extend(bytes);
+                                }
+                                Action::Resize(size) => {
+                                    process.resize(&size)?;
+                                    shared
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .terminal
+                                        .resize(size);
+                                }
+                            }
+                        }
+                        // Drain a bounded chunk, then service input; sustained output cannot starve it.
+                        for _ in 0..8 {
+                            match process.read(&mut output)? {
+                                Some(0) => break,
+                                Some(n) => {
+                                    let replies = shared
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .terminal
+                                        .advance(&output[..n]);
+                                    anyhow::ensure!(
+                                        pending.len() + replies.len() <= 4 * 1024 * 1024,
+                                        "terminal reply backlog exceeded"
+                                    );
+                                    pending.extend(replies);
+                                }
+                                None => break,
+                            }
+                        }
+                        if !pending.is_empty() && exit.is_none() {
+                            let (bytes, _) = pending.as_slices();
+                            let count = process.write(&bytes[..bytes.len().min(16384)])?;
+                            pending.drain(..count);
+                        }
+                        if pending.is_empty() && accepted_cost != 0 {
+                            outstanding.fetch_sub(accepted_cost, Ordering::AcqRel);
+                            accepted_cost = 0;
+                        }
+                        if exit.is_none() {
+                            exit = process.try_wait()?;
+                        }
+                        if let Some(code) = exit {
+                            // A child can exit before the final PTY bytes become readable. Drain until EOF,
+                            // bounded so descendants retaining the slave cannot keep the worker alive forever.
+                            process.drain(&shared)?;
+                            let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            state.status = Status::Exited { code };
+                            state.terminal.changed();
+                            break;
+                        }
+                        process.ready(!pending.is_empty())?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    state.status = Status::Failed {
+                        message: format!("{error:#}"),
+                    };
+                    state.terminal.changed();
+                }
+            })
+            .context("start PTY worker")?;
+        Ok(Self {
+            id,
+            pid,
+            cwd: create.cwd,
+            state,
+            tx,
+            stop,
+            worker: Some(worker),
+            input_bytes,
+        })
+    }
+    pub fn info(&self) -> SessionInfo {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        SessionInfo {
+            id: self.id,
+            pid: self.pid,
+            cwd: self.cwd.clone(),
+            title: state.terminal.title().into(),
+            status: state.status.clone(),
+        }
+    }
+    pub fn screen(&self, revision: Option<u64>, offset: usize) -> Option<Screen> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if revision == Some(state.terminal.revision()) {
+            None
+        } else {
+            Some(state.terminal.screen(offset, state.status.clone()))
+        }
+    }
+    pub fn input(&self, input: Input) -> Result<(), ErrorCode> {
+        if input.byte_len() > tuty_protocol::MAX_INPUT {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        let cost = input.byte_len() + 32;
+        self.input_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current
+                    .checked_add(cost)
+                    .filter(|next| *next <= 1024 * 1024)
+            })
+            .map_err(|_| ErrorCode::QueueFull)?;
+        let result = self.enqueue(Action::Input(input, cost));
+        if result.is_err() {
+            self.input_bytes.fetch_sub(cost, Ordering::AcqRel);
+        }
+        result
+    }
+    pub fn resize(&self, size: Size) -> Result<(), ErrorCode> {
+        if !size.is_valid() {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        self.enqueue(Action::Resize(size))
+    }
+    fn enqueue(&self, action: Action) -> Result<(), ErrorCode> {
+        if !matches!(self.info().status, Status::Running) || self.stop.load(Ordering::Acquire) {
+            return Err(ErrorCode::Exited);
+        }
+        self.tx.try_send(action).map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => ErrorCode::QueueFull,
+            mpsc::TrySendError::Disconnected(_) => ErrorCode::Exited,
+        })
+    }
+    pub fn terminate(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.terminate();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
