@@ -195,6 +195,7 @@ mod workflows {
         emulator.advance("界e\u{301}\r\nnext".as_bytes());
         let screen = Arc::new(emulator.screen(0, Status::Running));
         let handle = cx.add_window(|window, cx| {
+            crate::settings::Startup::for_test().install(window, cx);
             let mut view = TerminalView::with_connection(connection, window, cx);
             view.apply(
                 Updates {
@@ -229,6 +230,78 @@ mod workflows {
                 return Ok(command);
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn oversized_right_click_paste_never_reaches_the_connection(cx: &mut TestAppContext) {
+        let (handle, requests, _) = terminal(cx);
+        cx.update(|cx| {
+            handle
+                .update(cx, |view, _, cx| {
+                    view.send_input(
+                        Input::RightClickPaste {
+                            text: "x".repeat(tuty_protocol::MAX_INPUT + 1),
+                            column: 0,
+                            row: 0,
+                            alt: false,
+                            control: false,
+                        },
+                        cx,
+                    );
+                    assert!(view.message.contains("limit"));
+                    assert!(!requests.try_iter().any(|command| matches!(
+                        command,
+                        Command::Request(Request::Input {
+                            input: Input::RightClickPaste { .. },
+                            ..
+                        })
+                    )));
+                    view.send_input(Input::Text("x".into()), cx);
+                    assert!(next_text_input(&requests).is_ok());
+                })
+                .unwrap();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn right_click_reports_a_pair_only_in_mouse_mode(cx: &mut TestAppContext) {
+        let (handle, requests, id) = terminal(cx);
+        cx.update(|cx| {
+            handle
+                .update(cx, |view, window, cx| {
+                    let mut screen = (**view.screen.as_ref().unwrap()).clone();
+                    screen.modes.mouse = true;
+                    view.screen = Some(Arc::new(screen));
+                    let mut down = gpui_kit::MouseDownEvent {
+                        button: gpui_kit::MouseButton::Right,
+                        ..Default::default()
+                    };
+                    let up = gpui_kit::MouseUpEvent {
+                        button: gpui_kit::MouseButton::Right,
+                        ..Default::default()
+                    };
+                    view.right_down(&down, window, cx);
+                    view.right_up(&up, window, cx);
+                    down.modifiers.shift = true;
+                    view.right_down(&down, window, cx);
+                    view.right_up(&up, window, cx);
+                    let clicks: Vec<_> = requests
+                        .try_iter()
+                        .filter_map(|command| match command {
+                            Command::Request(Request::Input {
+                                id: target,
+                                input:
+                                    Input::Mouse {
+                                        button, release, ..
+                                    },
+                            }) => Some((target, button, release)),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(clicks, [(id, 2, false), (id, 2, true)]);
+                })
+                .unwrap()
+        });
     }
 
     #[gpui_kit::test]

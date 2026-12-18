@@ -9,7 +9,31 @@ use tuty_protocol::{Input, Key, Size};
 pub(super) fn encode(input: Input, mode: TermMode, size: &Size) -> Vec<u8> {
     match input {
         Input::Text(text) => text.into_bytes(),
-        Input::Paste(text) => {
+        Input::RightClickPaste {
+            column,
+            row,
+            alt,
+            control,
+            ..
+        } if mode.intersects(TermMode::MOUSE_MODE) => {
+            if column >= usize::from(size.columns) || row >= usize::from(size.rows) {
+                return Vec::new();
+            }
+            let click = |release| {
+                encode_mouse(
+                    column as u16,
+                    row as u16,
+                    2,
+                    release,
+                    modifiers(false, alt, control),
+                    mode,
+                )
+            };
+            let mut bytes = click(false);
+            bytes.extend(click(true));
+            bytes
+        }
+        Input::Paste(text) | Input::RightClickPaste { text, .. } => {
             let text = text.replace('\x1b', "");
             if mode.contains(TermMode::BRACKETED_PASTE) {
                 let capacity = text.len() + 12;
@@ -265,6 +289,27 @@ mod tests {
         assert_eq!(
             encode_mouse(223, 0, 0, false, none, click | TermMode::UTF8_MOUSE),
             b"\x1b[M \xc4\x80!"
+        );
+    }
+
+    #[test]
+    fn right_click_checks_mouse_mode_at_encoding_time() {
+        let input = || Input::RightClickPaste {
+            text: "secret".into(),
+            column: 1,
+            row: 2,
+            alt: false,
+            control: false,
+        };
+        let size = Size::default();
+        assert_eq!(encode(input(), TermMode::empty(), &size), b"secret");
+        assert_eq!(
+            encode(
+                input(),
+                TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE,
+                &size
+            ),
+            b"\x1b[<2;2;3M\x1b[<2;2;3m"
         );
     }
 

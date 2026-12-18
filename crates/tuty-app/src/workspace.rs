@@ -7,6 +7,10 @@ mod sidebar;
 use crate::{CloseWindow, NewSession, Reconnect, Terminate, settings, terminal::TerminalView};
 use connection::{Command, Connection, Update};
 use gpui_kit::{
+    assets::IconName,
+    component::{Icon, Sizable},
+};
+use gpui_kit::{
     component::{
         ActiveTheme, Disableable,
         button::{Button, ButtonVariants},
@@ -72,6 +76,9 @@ pub(super) struct WorkspaceView {
     custom: custom::Commands,
     message: String,
     split_bounds: Rc<Cell<Bounds<Pixels>>>,
+    sidebar_width: f32,
+    sidebar_hidden: bool,
+    resizing: bool,
     drag: Option<(TabId, u16)>,
     navigation: Option<u64>,
     next_navigation: u64,
@@ -106,7 +113,7 @@ impl WorkspaceView {
                 let query = view.palette_input.read(cx).value();
                 if palette.query != query {
                     palette.query = query;
-                    palette.selected = 0;
+                    view.select_first(cx);
                     cx.notify();
                 }
             }
@@ -125,6 +132,9 @@ impl WorkspaceView {
             custom: custom::Commands::default(),
             message: "Connecting…".into(),
             split_bounds: Rc::new(Cell::new(Bounds::default())),
+            sidebar_width: 220.,
+            sidebar_hidden: false,
+            resizing: false,
             drag: None,
             navigation: None,
             next_navigation: 0,
@@ -217,6 +227,10 @@ impl WorkspaceView {
                 {
                     let pane =
                         cx.new(|cx| TerminalView::pane(self.socket.clone(), session, window, cx));
+                    cx.subscribe(&pane, |_, _, _: &crate::terminal::TitleChanged, cx| {
+                        cx.notify()
+                    })
+                    .detach();
                     let focus = pane.focus_handle(cx);
                     let subscription = cx.on_focus(&focus, window, move |view, _, cx| {
                         if view.active().and_then(Workspace::focused) != Some(id) {
@@ -261,10 +275,11 @@ impl WorkspaceView {
     }
 
     pub(super) fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pane) = self
-            .active()
-            .and_then(Workspace::focused)
-            .and_then(|id| self.panes.get(&id))
+        if self.navigation.is_none()
+            && let Some(pane) = self
+                .active()
+                .and_then(Workspace::focused)
+                .and_then(|id| self.panes.get(&id))
         {
             cx.focus_view(&pane.view, window);
         } else {
@@ -276,8 +291,7 @@ impl WorkspaceView {
         if self.palette.take().is_some() {
             cx.notify();
         }
-        // The modal's built-in focus restoration must not select an old terminal.
-        self.focus.focus(window, cx);
+        self.restore_focus(window, cx);
     }
 
     fn pick_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -318,6 +332,10 @@ impl WorkspaceView {
 
     fn perform(&mut self, action: Builtin, window: &mut Window, cx: &mut Context<Self>) {
         match action {
+            Builtin::ToggleSidebar => {
+                self.sidebar_hidden = !self.sidebar_hidden;
+                cx.notify();
+            }
             Builtin::OpenProject => self.pick_directory(window, cx),
             Builtin::Settings => {
                 self.restore_focus(window, cx);
@@ -405,7 +423,9 @@ impl WorkspaceView {
                             .and_then(|surface| self.panes.get(&surface))
                             .map(|pane| pane.session)
                         {
-                            self.request(Request::Terminate { id }, cx);
+                            settings::confirm_terminate(window, cx, move |view, cx| {
+                                view.request(Request::Terminate { id }, cx)
+                            });
                         }
                         return;
                     }
@@ -474,6 +494,10 @@ impl WorkspaceView {
         (((x - bounds.left() - px(3.)) / width * 1000.) as u16).clamp(100, 900)
     }
 
+    fn finish_sidebar_resize(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.resizing = false;
+        cx.notify();
+    }
     fn finish_drag(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some((tab, _)) = self.drag.take() {
             self.action(
@@ -489,7 +513,13 @@ impl WorkspaceView {
 }
 
 impl WorkspaceView {
-    fn pane(&self, id: SurfaceId, focused: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn pane(
+        &self,
+        id: SurfaceId,
+        focused: bool,
+        split: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let view = self.panes.get(&id);
         let surface = self.layout.as_ref().and_then(|layout| layout.surface(id));
         let theme = cx.theme();
@@ -529,9 +559,19 @@ impl WorkspaceView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .border_b_1()
-            .border_color(if focused { theme.primary } else { theme.border })
+            .when(!focused, |pane| {
+                pane.opacity(1. - f32::from(settings::current(cx).appearance.inactive_mute) / 100.)
+            })
             .children(view.map(|pane| pane.view.clone()))
+            .children((focused && split).then(|| {
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(theme.primary)
+            }))
             .children(view.is_none().then_some(empty))
             .children(view.filter(|pane| pane.view.read(cx).exited()).map(|_| {
                 div().absolute().right_3().top_2().child(
@@ -560,7 +600,7 @@ impl WorkspaceView {
                 )
                 .into_any_element();
         };
-        let left = self.pane(tab.left, tab.focus == tab.left, cx);
+        let left = self.pane(tab.left, tab.focus == tab.left, tab.right.is_some(), cx);
         let Some(right) = tab.right else {
             return left.into_any_element();
         };
@@ -616,7 +656,10 @@ impl WorkspaceView {
                     .h_full()
                     .flex_shrink_0()
                     .cursor_col_resize()
-                    .bg(divider)
+                    .flex()
+                    .justify_center()
+                    .bg(settings::colors(cx).background_hsla())
+                    .child(div().w(px(1.)).h_full().bg(divider))
                     .hover(|style| style.bg(accent))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -630,6 +673,7 @@ impl WorkspaceView {
             .child(div().flex_1().min_w_0().h_full().child(self.pane(
                 right,
                 right == tab.focus,
+                true,
                 cx,
             )))
             .into_any_element()
@@ -663,7 +707,7 @@ impl WorkspaceView {
                         let id = tab.id;
                         let selected = item.overlay_tab == Some(id);
                         Button::new(format!("tab-{id}"))
-                            .label(tab.name.clone())
+                            .label(self.tab_title(tab, cx))
                             .when(selected, |button| button.secondary())
                             .when(!selected, |button| button.ghost())
                             .on_click(cx.listener(move |view, _, window, cx| {
@@ -696,49 +740,121 @@ impl WorkspaceView {
             )
     }
 
-    fn workspace_toolbar(&self, item: &Workspace, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let tab = item.tabs.iter().find(|tab| Some(tab.id) == item.active_tab);
+    fn tab_title(&self, tab: &Tab, cx: &App) -> String {
+        if tab.automatic_title
+            && let Some(title) = self
+                .panes
+                .get(&tab.focus)
+                .and_then(|pane| pane.view.read(cx).title())
+        {
+            return title.to_owned();
+        }
+        tab.name.clone()
+    }
+    fn tool(
+        &self,
+        id: &'static str,
+        icon: IconName,
+        label: &'static str,
+        action: Builtin,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        crate::hint(format!("hint-{id}"), label).child(
+            Button::new(id)
+                .small()
+                .icon(Icon::new(icon))
+                .accessibility_label(label)
+                .ghost()
+                .disabled(!self.available(action))
+                .on_click(cx.listener(move |v, _, w, cx| v.perform(action, w, cx))),
+        )
+    }
+    fn workspace_toolbar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let opts = &settings::current(cx).interface;
+        let active = self.active();
+        let name = active
+            .filter(|_| opts.workspace_name)
+            .map(|w| w.name.clone());
+        let session = active
+            .filter(|_| opts.session_name)
+            .and_then(|w| w.visible_tab())
+            .map(|tab| self.tab_title(tab, cx));
+        let title = name
+            .into_iter()
+            .chain(session)
+            .collect::<Vec<_>>()
+            .join("  /  ");
         div()
-            .flex()
-            .min_h(px(42.))
+            .h(px(32.))
             .flex_shrink_0()
+            .flex()
             .items_center()
             .gap_1()
-            .px_2()
+            .pr_2()
+            .pl(px(if window.is_fullscreen() { 8. } else { 82. }))
             .border_b_1()
-            .border_color(theme.border)
-            .child(div().flex_1().min_w_0())
+            .border_color(cx.theme().border)
+            .children(opts.sidebar_toggle.then(|| {
+                self.tool(
+                    "toggle-sidebar",
+                    IconName::PanelLeft,
+                    "Toggle sidebar",
+                    Builtin::ToggleSidebar,
+                    cx,
+                )
+            }))
             .child(
-                Button::new("split-right")
-                    .label("Split")
-                    .ghost()
-                    .disabled(
-                        !self.connected
-                            || item.overlay_visible
-                            || tab.is_none_or(|tab| tab.right.is_some()),
-                    )
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.perform(Builtin::SplitRight, window, cx)
-                    })),
+                div()
+                    .id("title-drag")
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(title),
+                    ),
             )
-            .child(
-                Button::new("show-overlay")
-                    .label("Overlay")
-                    .ghost()
-                    .disabled(!self.connected)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.perform(Builtin::ToggleOverlay, window, cx)
-                    })),
-            )
+            .children(opts.split.then(|| {
+                self.tool(
+                    "split-right",
+                    IconName::Columns2,
+                    "Split right  ⌘D",
+                    Builtin::SplitRight,
+                    cx,
+                )
+            }))
+            .children(opts.overlay.then(|| {
+                self.tool(
+                    "show-overlay",
+                    IconName::Layers,
+                    "Toggle overlay  ⇧⌘J",
+                    Builtin::ToggleOverlay,
+                    cx,
+                )
+            }))
+            .children(opts.new_terminal.then(|| {
+                self.tool(
+                    "new-terminal",
+                    IconName::SquareTerminal,
+                    "New terminal tab  ⌘T",
+                    Builtin::NewTab,
+                    cx,
+                )
+            }))
     }
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let active = self.active();
-        let sidebar = self.sidebar(cx);
+
         let area = div()
             .relative()
             .min_w_0()
@@ -746,7 +862,6 @@ impl Render for WorkspaceView {
             .flex_1()
             .flex()
             .flex_col()
-            .children(active.map(|item| self.workspace_toolbar(item, cx)))
             .children(
                 (!self.message.is_empty())
                     .then(|| div().px_3().py_2().text_sm().child(self.message.clone())),
@@ -852,8 +967,39 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &Terminate, window, cx| {
                 view.perform(Builtin::Terminate, window, cx)
             }))
-            .child(sidebar)
-            .child(area)
+            .flex_col()
+            .child(self.workspace_toolbar(window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .id("workspace-content")
+                    .children(
+                        (!self.sidebar_hidden && window.viewport_size().width >= px(350.))
+                            .then(|| self.sidebar(window.viewport_size().width, cx)),
+                    )
+                    .child(area),
+            )
+            .children(self.resizing.then(|| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor_col_resize()
+                    .on_mouse_move(cx.listener(|view, e: &MouseMoveEvent, w, cx| {
+                        if view.resizing {
+                            view.resizing = e.pressed_button == Some(MouseButton::Left);
+                            view.sidebar_width = f32::from(e.position.x).clamp(
+                                150.,
+                                (f32::from(w.viewport_size().width) - 200.).clamp(150., 520.),
+                            );
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_sidebar_resize))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_sidebar_resize))
+            }))
             .children(self.navigation.map(|_| {
                 div()
                     .absolute()

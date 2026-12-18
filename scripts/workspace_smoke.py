@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the native workspace window with real shells and a private server."""
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -53,7 +54,7 @@ def main():
             return window.command(f"find id:{id}")["elements"]
 
         def pane(id):
-            return window.command(f"find id:connection-status within=pane-{id}")["elements"]
+            return window.command(f"find id:terminal within=pane-{id}")["elements"]
 
         def palette(query=None):
             return any(
@@ -63,7 +64,7 @@ def main():
 
         def mark(name, context, expected_session):
             id = next(item["id"] for item in tree()["surfaces"] if item["session"] == expected_session)
-            until(lambda: any(element["value"] not in ("Disconnected", "Connected") for element in pane(id))
+            until(lambda: any(element["label"] == "Terminal ready" for element in pane(id))
                   and not shown("switching-terminal"))
             path = root / name
             window.type('printf "%s\\n%s\\n" "$PWD" "$TUTY_SESSION_ID" > ' + shlex.quote(str(path)))
@@ -75,6 +76,12 @@ def main():
         until(lambda: pane(surface))
         mark("main-start", "Alpha", session)
         assert shown(f"tab-{tab_a}") and not shown(f"tab-{tab_b}")
+        window.command(f"click id:expand-{a}")
+        until(lambda: not shown(f"tab-{tab_a}"))
+        window.command(f"click id:workspace-{a}")
+        until(lambda: not shown("switching-terminal"))
+        assert not shown(f"tab-{tab_a}")
+        window.command(f"click id:expand-{a}")
         window.command(f"click id:expand-{b}")
         until(lambda: shown(f"tab-{tab_b}"))
         assert tree()["tree"]["active"] == a
@@ -87,6 +94,21 @@ def main():
         assert not shown("main-tabs")
         checked.append("collapsible workspace tree switches duplicate tabs by ID")
 
+        window.command("screenshot " + str(root / "main-dark.png"))
+        window.command("click id:toggle-sidebar")
+        until(lambda: not shown(f"tab-{tab_a}"))
+        window.command("click id:toggle-sidebar")
+        until(lambda: shown(f"tab-{tab_a}"))
+        window.command("drag 218 250 to 470 250 duration=240")
+        until(lambda: pane(surface)[0]["bounds"]["x"] > 400)
+        window.command("resize 500 540")
+        until(lambda: pane(surface)[0]["bounds"]["width"] >= 199)
+        window.command("resize 1000 700")
+        until(lambda: pane(surface)[0]["bounds"]["x"] > 400)
+        window.command("drag 468 250 to 220 250 duration=240")
+        until(lambda: pane(surface)[0]["bounds"]["x"] < 230)
+        checked.append("sidebar resize preserves terminal space and preferred width")
+
         window.command("key cmd-d")
         split = until(lambda: next((tab for tab in workspace(a)["tabs"] if tab["right"]), None))
         until(lambda: pane(split["right"]) if not shown("switching-terminal") else None)
@@ -98,6 +120,7 @@ def main():
             (tab["ratio"] for tab in workspace(a)["tabs"] if tab["id"] == tab_a and tab["ratio"] != 500),
             None,
         ))
+        window.command("screenshot " + str(root / "split-dark.png"))
         checked.append("mouse split resize")
 
         window.command("key cmd-shift-p")
@@ -132,7 +155,21 @@ def main():
         mark("before-settings", "Alpha", session)
         initial_geometry = terminal_size("initial-size")
         window.command("key cmd-,")
+        until(lambda: any(w["title"] == "Settings" for w in window.command("windows")["windows"]))
+        window.command("target Settings")
+        assert all(not w["visible"] for w in window.command("windows")["windows"])
         until(lambda: shown("appearance-settings"))
+        for page in ("General", "Interface", "Appearance"):
+            window.command("click id:" + page)
+            window.command("screenshot " + str(root / (page + "-dark.png")))
+        if theme := os.environ.get("TUTY_TEST_DARK_THEME"):
+            window.command("click id:dark-theme")
+            until(lambda: any(e["focused"] for e in window.command("find role:textinput")["elements"]))
+            window.command("type delay=2 " + theme)
+            window.command("key enter")
+            until(lambda: any(theme in e["value"] for e in shown("dark-theme")))
+            window.command("screenshot " + str(root / "imported-theme.png"))
+            checked.append("selected installed Zed theme " + theme)
         window.command("click id:theme-light")
         for control, font in (("interface-font", "Helvetica"), ("terminal-font", "Monaco")):
             window.command(f"click id:{control}")
@@ -143,23 +180,33 @@ def main():
         window.command("click id:interface-size-increase")
         window.command("click id:terminal-size-increase")
         window.command("click id:terminal-size-increase")
-        appearance_path = root / "appearance.toml"
+        appearance_path = root / "settings.toml"
 
         def appearance():
             if not appearance_path.exists():
                 return {}
-            # The generated appearance file only contains string and integer assignments.
-            entries = re.findall(r'^(\w+) = ("[^"]*"|[0-9]+)$', appearance_path.read_text(), re.M)
-            return {key: json.loads(value) for key, value in entries}
+            # Read only the simple scalar fields asserted by this smoke on macOS Python 3.9.
+            fields = {}
+            section = None
+            for line in appearance_path.read_text().splitlines():
+                if line.startswith("["):
+                    section = line
+                match = re.fullmatch(r'(theme|interface_size|interface_font|terminal_size|terminal_font) = ("[^"]*"|[0-9]+)', line)
+                if match and (match[1] != "theme" or section == "[appearance]"):
+                    fields[match[1]] = json.loads(match[2])
+            return fields
 
         until(lambda: appearance().get("terminal_size") == 16)
-        assert appearance()["interface_size"] == 17
+        assert appearance()["interface_size"] == 16
         assert appearance()["theme"] == "light"
         assert appearance()["interface_font"] == "Helvetica"
         assert appearance()["terminal_font"] == "Monaco"
-        window.command("screenshot " + str(root / "settings-light.png"))
+        for page in ("General", "Interface", "Appearance"):
+            window.command("click id:" + page)
+            window.command("screenshot " + str(root / (page + "-light.png")))
         window.command("key escape")
-        until(lambda: not shown("appearance-settings"))
+        until(lambda: all(w["title"] != "Settings" for w in window.command("windows")["windows"]))
+        window.command("target Tuty")
         mark("after-settings-escape", "Alpha", session)
         changed_geometry = terminal_size("changed-size")
         assert changed_geometry[0] < initial_geometry[0], (initial_geometry, changed_geometry)
@@ -189,20 +236,25 @@ def main():
         window.command("type delay=2 Settings")
         until(lambda: palette("Settings"))
         window.command("key enter")
+        until(lambda: any(w["title"] == "Settings" for w in window.command("windows")["windows"]))
+        window.command("target Settings")
         until(lambda: shown("appearance-settings"))
         assert appearance()["theme"] == "light"
         window.command("click id:reset-appearance")
         until(lambda: appearance().get("theme") == "dark")
         assert appearance()["terminal_size"] == 14
-        assert appearance()["interface_size"] == 16
+        assert appearance()["interface_size"] == 15
         current_tab = workspace(a)["tabs"][0]
         other_surface = current_tab["left"]
         assert other_surface != surface
         other_session = next(item["session"] for item in tree()["surfaces"] if item["id"] == other_surface)
         layout("focus", surface=other_surface)
+        window.command("target Tuty")
         until(lambda: any(element["label"] == "Focused terminal pane" for element in shown(f"pane-{other_surface}")))
+        window.command("target Settings")
         window.command("click id:done-appearance")
-        until(lambda: not shown("appearance-settings"))
+        until(lambda: all(w["title"] != "Settings" for w in window.command("windows")["windows"]))
+        window.command("target Tuty")
         mark("focus-changed-during-settings", "Alpha", other_session)
         assert workspace(a)["tabs"][0]["focus"] == other_surface
         checked.append("closing Settings preserves an external focus change")
@@ -215,6 +267,8 @@ def main():
         checked.append("persisted settings reload and reset without replacing the session")
 
         window.command("key cmd-,")
+        until(lambda: any(w["title"] == "Settings" for w in window.command("windows")["windows"]))
+        window.command("target Settings")
         until(lambda: shown("appearance-settings"))
         window.command("click id:theme-light")
         window.command("click id:terminal-size-increase")

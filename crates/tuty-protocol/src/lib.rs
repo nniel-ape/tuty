@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT: usize = 64 * 1024;
 
@@ -217,7 +217,6 @@ pub struct Screen {
     pub revision: u64,
     pub size: Size,
     pub cells: Vec<Cell>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub color_sources: String,
     pub cursor: Cursor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +240,15 @@ pub enum Input {
     Text(String),
     Key(Key),
     Paste(String),
+    /// A local paste candidate. A TUI may have enabled mouse reporting
+    /// since the client received its last screen.
+    RightClickPaste {
+        text: String,
+        column: usize,
+        row: usize,
+        alt: bool,
+        control: bool,
+    },
     Focus(bool),
     Mouse {
         column: usize,
@@ -255,7 +263,7 @@ pub enum Input {
 impl Input {
     pub fn byte_len(&self) -> usize {
         match self {
-            Self::Text(s) | Self::Paste(s) => s.len(),
+            Self::Text(s) | Self::Paste(s) | Self::RightClickPaste { text: s, .. } => s.len(),
             Self::Key(k) => k.name.len(),
             _ => 1,
         }
@@ -344,16 +352,7 @@ pub enum Request {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "result", content = "value", rename_all = "snake_case")]
 pub enum Response {
-    Hello {
-        version: u32,
-        server: Uuid,
-        #[serde(default)]
-        workspaces: bool,
-        #[serde(default)]
-        commands: bool,
-        #[serde(default)]
-        terminal_palette: bool,
-    },
+    Hello { version: u32, server: Uuid },
     Created(SessionInfo),
     Layout(Layout),
     Workspace(WorkspaceId),
@@ -365,17 +364,13 @@ pub enum Response {
     Text(String),
     Unchanged,
     Ok,
-    Error {
-        code: ErrorCode,
-        message: String,
-    },
+    Error { code: ErrorCode, message: String },
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     InvalidRequest,
     IncompatibleVersion,
-    Unsupported,
     GuiUnavailable,
     UnknownSession,
     Busy,

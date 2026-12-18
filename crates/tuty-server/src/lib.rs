@@ -787,9 +787,6 @@ async fn connection_loop(
         Response::Hello {
             version: VERSION,
             server: instance,
-            workspaces: true,
-            commands: true,
-            terminal_palette: true,
         },
     )
     .await?;

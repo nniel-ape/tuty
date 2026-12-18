@@ -1,10 +1,12 @@
 use gpui_kit::{Hsla, rgb, rgba};
 use tuty_protocol::{PaletteColor, Rgb, TerminalPalette};
 
+#[derive(Clone)]
 pub(crate) struct TerminalColors {
-    foreground: u32,
-    background: u32,
-    ansi: [u32; 16],
+    pub(crate) cursor: Option<u32>,
+    pub(crate) foreground: u32,
+    pub(crate) background: u32,
+    pub(crate) ansi: [u32; 16],
     pub(crate) selection: Hsla,
     pub(crate) composition: Hsla,
 }
@@ -13,10 +15,11 @@ impl TerminalColors {
     pub(crate) fn new(dark: bool) -> Self {
         if dark {
             Self {
-                foreground: 0xdcdfe4,
-                background: 0x1e2127,
+                cursor: None,
+                foreground: 0xbbbbbb,
+                background: 0x000000,
                 ansi: [
-                    0x1e2127, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
+                    0x000000, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
                     0x5c6370, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xffffff,
                 ],
                 selection: rgba(0x528bff66).into(),
@@ -24,6 +27,7 @@ impl TerminalColors {
             }
         } else {
             Self {
+                cursor: None,
                 foreground: 0x262a33,
                 background: 0xf8f9fc,
                 ansi: [
@@ -40,7 +44,7 @@ impl TerminalColors {
         TerminalPalette {
             foreground: to_rgb(self.foreground),
             background: to_rgb(self.background),
-            cursor: to_rgb(self.foreground),
+            cursor: to_rgb(self.cursor.unwrap_or(self.foreground)),
             ansi: self.ansi.map(to_rgb),
         }
     }

@@ -38,7 +38,7 @@ class Wire:
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.settimeout(8)
         self.socket.connect(str(path))
-        self.server = self.request("hello", {"version": 1})["value"]["server"]
+        self.server = self.request("hello", {"version": 2})["value"]["server"]
 
     def read(self, length):
         data = b""
@@ -75,7 +75,7 @@ class Window:
             arguments.extend(["--session", session])
         self.process = subprocess.Popen(
             arguments,
-            env=dict(os.environ, TUTY_APPEARANCE=str(root / "appearance.toml"),
+            env=dict(os.environ, **({} if foreground else {"TUTY_TEST_HIDDEN": "1"}), TUTY_SETTINGS=str(root / "settings.toml"),
                      GPUI_KIT_DRIVER="socket:" + str(self.path),
                      GPUI_KIT_DRIVER_FOREGROUND="1" if foreground else "0"),
             stdout=self.log, stderr=subprocess.STDOUT,

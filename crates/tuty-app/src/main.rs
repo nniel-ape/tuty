@@ -29,6 +29,14 @@ actions!(
         Terminate
     ]
 );
+// Keep native verification windows off the desktop. GPUI still renders
+// their frames on demand through the debug driver.
+fn background_test() -> bool {
+    cfg!(all(debug_assertions, feature = "ui-driver"))
+        && std::env::var_os("TUTY_TEST_HIDDEN").is_some()
+        && std::env::var_os("GPUI_KIT_DRIVER").is_some()
+}
+
 fn main() -> Result<()> {
     let options = Options::parse();
     let path = options
@@ -36,7 +44,7 @@ fn main() -> Result<()> {
         .map_or_else(tuty_client::default_socket, Ok)?;
     let cwd = std::env::current_dir()?;
     let appearance = settings::Startup::load();
-    application().with_assets(assets::Assets).run(move |cx| {
+    application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
@@ -80,6 +88,8 @@ fn main() -> Result<()> {
         ]);
         open_window(
             WindowOptions {
+                show: !background_test(),
+                focus: !background_test(),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
                     size(px(1000.), px(700.)),
@@ -87,7 +97,11 @@ fn main() -> Result<()> {
                 ))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Tuty".into()),
-                    ..Default::default()
+                    appears_transparent: options.session.is_none(),
+                    traffic_light_position: options
+                        .session
+                        .is_none()
+                        .then(|| point(px(12.), px(10.))),
                 }),
                 ..Default::default()
             },
@@ -110,7 +124,9 @@ fn main() -> Result<()> {
             },
         )
         .detach_and_log_err(cx);
-        cx.activate(true);
+        if !background_test() {
+            cx.activate(true);
+        }
     });
     Ok(())
 }
@@ -121,7 +137,8 @@ struct AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(settings::current(cx).appearance.interface_size.into()));
         div()
             .size_full()
             .on_action(cx.listener(|view, _: &settings::OpenSettings, window, cx| {
@@ -132,15 +149,20 @@ impl Render for AppView {
                 if let Some(workspace) = &workspace {
                     workspace.update(cx, |view, cx| view.prepare_settings(window, cx));
                 }
-                settings::show(window, cx, move |window, cx| {
-                    if let Some(workspace) = &workspace {
-                        workspace.update(cx, |view, cx| view.restore_focus(window, cx));
-                        true
-                    } else {
-                        false
-                    }
-                });
+                settings::show(cx);
             }))
             .child(self.content.clone())
     }
+}
+
+// Each control owns its delay. The shared component overlay otherwise slides
+// directly from one visible tooltip to the next.
+fn hint(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
+    div()
+        .id(id)
+        .tooltip_show_delay(std::time::Duration::from_millis(500))
+        .tooltip(move |w, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
+        })
 }

@@ -90,8 +90,7 @@ impl Worker {
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout)
-                    if self.client.as_ref().is_some_and(|client| client.commands)
-                        && Instant::now() >= self.next_commands_poll =>
+                    if self.client.is_some() && Instant::now() >= self.next_commands_poll =>
                 {
                     self.next_commands_poll = Instant::now() + Duration::from_secs(1);
                     self.send(Request::Commands {
@@ -134,17 +133,9 @@ impl Worker {
             };
             layout = created;
         }
-        let supports_commands = client.commands;
         self.client = Some(client);
         self.publish(layout);
-        if supports_commands {
-            self.send(Request::Commands { revision: None })?;
-        } else {
-            self.update
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .commands = Some(CommandList::default());
-        }
+        self.send(Request::Commands { revision: None })?;
         self.next_commands_poll = Instant::now() + Duration::from_secs(1);
         let mut update = self
             .update

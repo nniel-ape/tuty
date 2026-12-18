@@ -1,5 +1,5 @@
 //! Serializes appearance edits across windows and app processes.
-use super::{Appearance, ColorMode, MAX_SIZE, MIN_SIZE};
+use super::{Appearance, MAX_SIZE, MIN_SIZE};
 use anyhow::{Context as _, Result};
 use fs2::FileExt;
 use std::{
@@ -14,64 +14,58 @@ pub(super) fn load(path: &Path) -> Result<Appearance> {
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Appearance::default()),
-        Err(error) => return Err(error).context("read appearance.toml"),
+        Err(error) => return Err(error).context("read settings.toml"),
     };
     parse(&source)
 }
 
+pub(super) fn requires_confirmation(path: &Path) -> bool {
+    load(path).map_or(true, |settings| settings.general.confirm_terminate)
+}
+
 fn parse(source: &str) -> Result<Appearance> {
-    let mut appearance: Appearance = toml::from_str(source).context("parse appearance.toml")?;
-    appearance.interface_size = appearance.interface_size.clamp(MIN_SIZE, MAX_SIZE);
-    appearance.terminal_size = appearance.terminal_size.clamp(MIN_SIZE, MAX_SIZE);
+    let mut appearance: Appearance = toml::from_str(source).context("parse settings.toml")?;
+    let style = &mut appearance.appearance;
+    style.interface_size = style.interface_size.clamp(MIN_SIZE, MAX_SIZE);
+    style.sidebar_size = style.sidebar_size.clamp(10, 22);
+    style.row_height = style.row_height.clamp(22, 40);
+    style.inactive_mute = style.inactive_mute.min(80);
+    appearance.general.scroll_speed = appearance.general.scroll_speed.clamp(1, 10);
+    let terminal = &mut appearance.terminal;
+    terminal.terminal_size = terminal.terminal_size.clamp(MIN_SIZE, MAX_SIZE);
+    terminal.padding = terminal.padding.min(32);
+    terminal.line_height = terminal.line_height.clamp(100, 200);
     Ok(appearance)
 }
 
+// Merge only explicitly edited keys, including edits from other GUI processes.
 #[derive(Default)]
-pub(super) struct Edit {
-    theme: Option<ColorMode>,
-    interface_font: Option<String>,
-    interface_size: Option<u16>,
-    terminal_font: Option<String>,
-    terminal_size: Option<u16>,
-}
-
+pub(super) struct Edit(std::collections::BTreeMap<(String, String), toml::Value>);
 impl Edit {
+    fn table(value: &Appearance) -> toml::Table {
+        toml::Table::try_from(value).expect("settings consist of serializable scalar sections")
+    }
     pub(super) fn between(previous: &Appearance, next: &Appearance, reset: bool) -> Self {
-        Self {
-            theme: (reset || next.theme != previous.theme).then_some(next.theme),
-            interface_font: (reset || next.interface_font != previous.interface_font)
-                .then(|| next.interface_font.clone()),
-            interface_size: (reset || next.interface_size != previous.interface_size)
-                .then_some(next.interface_size),
-            terminal_font: (reset || next.terminal_font != previous.terminal_font)
-                .then(|| next.terminal_font.clone()),
-            terminal_size: (reset || next.terminal_size != previous.terminal_size)
-                .then_some(next.terminal_size),
+        let old = Self::table(previous);
+        let mut edit = Self::default();
+        for (section, fields) in Self::table(next) {
+            for (key, value) in fields.as_table().expect("settings section") {
+                if reset || &old[&section][key] != value {
+                    edit.0.insert((section.clone(), key.clone()), value.clone());
+                }
+            }
         }
+        edit
     }
-
     fn merge(&mut self, next: Self) {
-        self.theme = next.theme.or(self.theme);
-        self.interface_font = next.interface_font.or(self.interface_font.take());
-        self.interface_size = next.interface_size.or(self.interface_size);
-        self.terminal_font = next.terminal_font.or(self.terminal_font.take());
-        self.terminal_size = next.terminal_size.or(self.terminal_size);
+        self.0.extend(next.0);
     }
-
-    fn apply(&self, appearance: Appearance) -> Appearance {
-        Appearance {
-            theme: self.theme.unwrap_or(appearance.theme),
-            interface_font: self
-                .interface_font
-                .clone()
-                .unwrap_or(appearance.interface_font),
-            interface_size: self.interface_size.unwrap_or(appearance.interface_size),
-            terminal_font: self
-                .terminal_font
-                .clone()
-                .unwrap_or(appearance.terminal_font),
-            terminal_size: self.terminal_size.unwrap_or(appearance.terminal_size),
+    fn apply(&self, appearance: Appearance) -> toml::Table {
+        let mut table = Self::table(&appearance);
+        for ((section, key), value) in &self.0 {
+            table[section][key] = value.clone();
         }
+        table
     }
 }
 
@@ -99,9 +93,9 @@ fn save(path: &Path, edit: &Edit) -> Result<()> {
     let mut file =
         tempfile::NamedTempFile::new_in(directory).context("create temporary appearance file")?;
     file.write_all(toml::to_string(&edit.apply(appearance))?.as_bytes())
-        .context("write appearance.toml")?;
-    file.as_file().sync_all().context("flush appearance.toml")?;
-    file.persist(path).context("replace appearance.toml")?;
+        .context("write settings.toml")?;
+    file.as_file().sync_all().context("flush settings.toml")?;
+    file.persist(path).context("replace settings.toml")?;
     Ok(())
 }
 
@@ -169,7 +163,8 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Appearance, ColorMode, Edit, MAX_SIZE, MIN_SIZE, Writer, load, save};
+    use super::super::{ColorMode, Style, Terminal};
+    use super::{Appearance, Edit, MAX_SIZE, MIN_SIZE, Writer, load, save};
     use std::{
         fs,
         time::{Duration, Instant},
@@ -178,14 +173,14 @@ mod tests {
     #[test]
     fn preferences_round_trip_reset_and_report_invalid_paths() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings/appearance.toml");
+        let path = root.path().join("settings/settings.toml");
         let mut appearance = load(&path).unwrap();
         assert!(appearance == Appearance::default());
-        appearance.theme = ColorMode::Light;
-        appearance.interface_font = "Helvetica".into();
-        appearance.terminal_font = "Monaco".into();
-        appearance.interface_size = 22;
-        appearance.terminal_size = 25;
+        appearance.appearance.theme = ColorMode::Light;
+        appearance.appearance.interface_font = "Helvetica".into();
+        appearance.terminal.terminal_font = "Monaco".into();
+        appearance.appearance.interface_size = 22;
+        appearance.terminal.terminal_size = 25;
         save(
             &path,
             &Edit::between(&Appearance::default(), &appearance, true),
@@ -193,10 +188,14 @@ mod tests {
         .unwrap();
         assert!(load(&path).unwrap() == appearance);
 
-        fs::write(&path, "terminal_size = 200\ninterface_size = 0").unwrap();
+        fs::write(
+            &path,
+            "[terminal]\nterminal_size = 200\n[appearance]\ninterface_size = 0",
+        )
+        .unwrap();
         let oversized = load(&path).unwrap();
-        assert_eq!(oversized.terminal_size, MAX_SIZE);
-        assert_eq!(oversized.interface_size, MIN_SIZE);
+        assert_eq!(oversized.terminal.terminal_size, MAX_SIZE);
+        assert_eq!(oversized.appearance.interface_size, MIN_SIZE);
         let defaults = Edit::between(&appearance, &Appearance::default(), true);
         save(&path, &defaults).unwrap();
         assert!(load(&path).unwrap() == Appearance::default());
@@ -204,9 +203,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_current_explicit_opt_out_skips_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.toml");
+        assert!(super::requires_confirmation(&path));
+        for (value, expected) in [("false", false), ("true", true), ("invalid", true)] {
+            std::fs::write(&path, format!("[general]\nconfirm_terminate = {value}")).unwrap();
+            assert_eq!(super::requires_confirmation(&path), expected);
+        }
+    }
+
+    #[test]
     fn independent_writers_merge_edits_and_report_the_latest_revision() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("appearance.toml");
+        let path = root.path().join("settings.toml");
         let first = Writer::start(path.clone());
         let second = Writer::start(path.clone());
         let original = Appearance::default();
@@ -216,8 +226,11 @@ mod tests {
                 Edit::between(
                     &original,
                     &Appearance {
-                        theme: ColorMode::Light,
-                        interface_size: 16 + revision as u16,
+                        appearance: Style {
+                            theme: ColorMode::Light,
+                            interface_size: 16 + revision as u16,
+                            ..Style::default()
+                        },
                         ..original.clone()
                     },
                     false,
@@ -229,7 +242,10 @@ mod tests {
             Edit::between(
                 &original,
                 &Appearance {
-                    terminal_size: 24,
+                    terminal: Terminal {
+                        terminal_size: 24,
+                        ..Terminal::default()
+                    },
                     ..original.clone()
                 },
                 false,
@@ -246,8 +262,8 @@ mod tests {
         assert!(first.results.borrow().error.is_none());
         assert!(second.results.borrow().error.is_none());
         let saved = load(&path).unwrap();
-        assert!(saved.theme == ColorMode::Light);
-        assert_eq!(saved.interface_size, 20);
-        assert_eq!(saved.terminal_size, 24);
+        assert!(saved.appearance.theme == ColorMode::Light);
+        assert_eq!(saved.appearance.interface_size, 20);
+        assert_eq!(saved.terminal.terminal_size, 24);
     }
 }

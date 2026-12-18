@@ -1,11 +1,13 @@
 //! Terminal view and interaction. The only terminal state here is a projection.
 pub(super) mod colors;
 mod input;
+use crate::settings::{self, Cursor};
 use crate::{
     CloseWindow, Copy, NewSession, Paste, Reconnect, Terminate,
     connection::{Command, Connection, Updates},
 };
-use colors::TerminalColors;
+pub(super) struct TitleChanged;
+impl EventEmitter<TitleChanged> for TerminalView {}
 use gpui_kit::{
     component::{ActiveTheme, button::Button, label::Label},
     prelude::FluentBuilder,
@@ -34,15 +36,21 @@ pub(super) struct TerminalView {
     last_size: Option<Size>,
     selection: Option<(usize, usize)>,
     selecting: bool,
+    right_pressed: bool,
+    left_pressed: bool,
+    snapshot_ready: bool,
+    blink_active: bool,
     selection_screen: Option<Arc<Screen>>,
     scroll_offset: usize,
     scroll_remainder: f32,
     composition: String,
     marked: Option<Range<usize>>,
     composition_selection: Range<usize>,
-    font: Option<(SharedString, Pixels)>,
+    blink_since: std::time::Instant,
+    blink_hidden: bool,
+    font: Option<(SharedString, Pixels, u16)>,
     palette: Option<TerminalPalette>,
-    shapes: HashMap<(String, u32, bool, bool), ShapedLine>,
+    shapes: HashMap<(String, u32, bool, bool, bool), ShapedLine>,
 }
 impl TerminalView {
     pub fn new(
@@ -52,7 +60,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let palette = TerminalColors::new(cx.theme().mode.is_dark()).terminal_palette();
+        let palette = settings::colors(cx).terminal_palette();
         let mut view = Self::build(Connection::start(path, id, cwd, palette), None, window, cx);
         view.palette = Some(palette);
         view
@@ -68,7 +76,7 @@ impl TerminalView {
     }
 
     pub fn pane(path: PathBuf, id: SessionId, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let palette = TerminalColors::new(cx.theme().mode.is_dark()).terminal_palette();
+        let palette = settings::colors(cx).terminal_palette();
         let mut view = Self::build(
             Connection::start(path, Some(id), PathBuf::new(), palette),
             Some(id),
@@ -90,6 +98,8 @@ impl TerminalView {
         if !embedded {
             focus.focus(window, cx);
         }
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
         cx.on_focus_in(&focus, window, |view, _, cx| {
             view.send_input(Input::Focus(true), cx)
         })
@@ -115,12 +125,18 @@ impl TerminalView {
             last_size: None,
             selection: None,
             selecting: false,
+            right_pressed: false,
+            left_pressed: false,
+            snapshot_ready: false,
+            blink_active: false,
             selection_screen: None,
             scroll_offset: 0,
             scroll_remainder: 0.,
             composition: String::new(),
             marked: None,
             composition_selection: 0..0,
+            blink_since: std::time::Instant::now(),
+            blink_hidden: false,
             font: None,
             palette: None,
             shapes: HashMap::new(),
@@ -151,11 +167,18 @@ impl TerminalView {
         } else {
             self.send_input(Input::Focus(false), cx);
             self.connected = false;
+            self.snapshot_ready = false;
             self.polling = None;
             self.command(Command::Visibility(false), cx);
         }
     }
 
+    fn terminate(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        let run = move |view: &mut Self, cx: &mut Context<Self>| {
+            view.command(Command::Request(Request::Terminate { id }), cx)
+        };
+        settings::confirm_terminate(window, cx, run);
+    }
     pub fn reconnect(&mut self, cx: &mut Context<Self>) {
         self.command(Command::Reconnect, cx);
     }
@@ -166,13 +189,30 @@ impl TerminalView {
             .is_some_and(|screen| !matches!(screen.status, Status::Running))
     }
 
+    pub(super) fn title(&self) -> Option<&str> {
+        self.screen
+            .as_ref()
+            .map(|s| s.title.as_str())
+            .filter(|s| !s.is_empty())
+    }
     fn apply(&mut self, mut updates: Updates, cx: &mut Context<Self>) {
         let mut changed = false;
+        if self.blink_active
+            && self.connected
+            && self.blink_since.elapsed() >= Duration::from_millis(550)
+        {
+            self.blink_since = std::time::Instant::now();
+            self.blink_hidden = !self.blink_hidden;
+            changed = true;
+        }
         if let Some(sessions) = updates.sessions {
             self.sessions = sessions;
             changed = true;
         }
         if let Some(active) = updates.active {
+            self.snapshot_ready = false;
+            self.right_pressed = false;
+            self.left_pressed = false;
             if self.active.as_ref().map(|session| session.id) != Some(active.id) {
                 self.screen = None;
                 self.selection = None;
@@ -184,11 +224,18 @@ impl TerminalView {
         }
         if let Some(screen) = updates.screen.take() {
             self.scroll_offset = screen.scroll_offset;
+            self.snapshot_ready = true;
+            if self.screen.as_ref().map(|s| &s.title) != Some(&screen.title) {
+                cx.emit(TitleChanged);
+            }
             self.screen = Some(screen);
             changed = true;
         }
         if let Some(connected) = updates.connected {
             self.connected = connected;
+            if !connected {
+                self.snapshot_ready = false;
+            }
             changed = true;
         }
         if let Some(message) = updates.message {
@@ -210,6 +257,14 @@ impl TerminalView {
         }
     }
     fn send_input(&mut self, input: Input, cx: &mut Context<Self>) {
+        if input.byte_len() > tuty_protocol::MAX_INPUT {
+            self.message = format!(
+                "Input exceeds the {} KiB limit",
+                tuty_protocol::MAX_INPUT / 1024
+            );
+            cx.notify();
+            return;
+        }
         if !self.connected && self.bound.is_none() {
             return;
         }
@@ -383,9 +438,41 @@ impl TerminalView {
             false
         }
     }
+    fn right_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        if !self.connected || !self.snapshot_ready {
+            return;
+        }
+        self.right_pressed = self.mouse(event.position, 2, false, event.modifiers, cx);
+        if !self.right_pressed && settings::current(cx).general.right_click_paste {
+            if event.modifiers.shift {
+                self.paste(&Paste, window, cx);
+            } else if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let (column, row) = self.position(event.position);
+                self.send_input(
+                    Input::RightClickPaste {
+                        text,
+                        column,
+                        row,
+                        alt: event.modifiers.alt,
+                        control: event.modifiers.control,
+                    },
+                    cx,
+                );
+            }
+        }
+    }
+    fn right_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.right_pressed) {
+            let mut modifiers = event.modifiers;
+            modifiers.shift = false;
+            self.mouse(event.position, 2, true, modifiers, cx);
+        }
+    }
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
-        if self.mouse(event.position, 0, false, event.modifiers, cx) {
+        self.left_pressed = self.mouse(event.position, 0, false, event.modifiers, cx);
+        if self.left_pressed {
             return;
         }
         let (col, row) = self.position(event.position);
@@ -412,22 +499,32 @@ impl TerminalView {
             }
         } else if let Some(button) = event.pressed_button {
             let code = match button {
-                MouseButton::Left => 32,
+                MouseButton::Left if self.left_pressed => 32,
                 MouseButton::Middle => 33,
-                MouseButton::Right => 34,
+                MouseButton::Right if self.right_pressed => 34,
+
                 _ => return,
             };
             self.mouse(event.position, code, false, event.modifiers, cx);
         }
     }
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selecting {
-            self.mouse(event.position, 0, true, event.modifiers, cx);
+        if std::mem::take(&mut self.left_pressed) {
+            let mut modifiers = event.modifiers;
+            modifiers.shift = false;
+            self.mouse(event.position, 0, true, modifiers, cx);
         }
         self.selecting = false;
     }
     fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.scroll_remainder += event.delta.pixel_delta(self.cell_height).y / self.cell_height;
+        let mouse = self.screen.as_ref().is_some_and(|s| s.modes.mouse) && !event.modifiers.shift;
+        let speed = if mouse {
+            1.
+        } else {
+            f32::from(settings::current(cx).general.scroll_speed)
+        };
+        self.scroll_remainder +=
+            speed * (event.delta.pixel_delta(self.cell_height).y / self.cell_height);
         let lines = self.scroll_remainder.trunc() as i32;
         if lines == 0 {
             return;
@@ -458,13 +555,13 @@ impl TerminalView {
         let theme = cx.theme();
         let family = theme.mono_font_family.clone();
         let font_size = theme.mono_font_size;
-        let dark = theme.mode.is_dark();
-        let palette = TerminalColors::new(dark).terminal_palette();
+        let prefs = settings::current(cx).terminal.clone();
+        let palette = settings::colors(cx).terminal_palette();
         if self.palette != Some(palette) && self.connection.send(Command::Palette(palette)).is_ok()
         {
             self.palette = Some(palette);
         }
-        if self.font.as_ref() != Some(&(family.clone(), font_size)) {
+        if self.font.as_ref() != Some(&(family.clone(), font_size, prefs.line_height)) {
             let text = window.text_system();
             let measure = text.shape_line(
                 "M".into(),
@@ -474,11 +571,11 @@ impl TerminalView {
             );
             let font_id = text.resolve_font(&font(family.clone()));
             self.cell_width = measure.width.max(px(1.));
-            self.cell_height = (font_size * 1.4)
+            self.cell_height = (font_size * (f32::from(prefs.line_height) / 100.))
                 .max(text.ascent(font_id, font_size) + text.descent(font_id, font_size))
                 .ceil();
             self.shapes.clear();
-            self.font = Some((family.clone(), font_size));
+            self.font = Some((family.clone(), font_size, prefs.line_height));
         }
         let geometry = Size {
             columns: ((bounds.size.width / self.cell_width).floor() as u16).clamp(1, 500),
@@ -503,13 +600,19 @@ impl TerminalView {
         } else {
             self.screen.clone()
         };
+        self.blink_active = prefs.blink
+            && window.is_window_active()
+            && self.connected
+            && self.focus.is_focused(window)
+            && screen.as_ref().is_some_and(|s| s.cursor.visible);
         let Some(screen) = screen else { return };
-        let colors = TerminalColors::new(dark || screen.color_sources.is_empty());
+        let colors = settings::colors(cx).clone();
         if self.shapes.len() > 4096 {
             self.shapes.clear();
         }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let columns = usize::from(screen.size.columns);
+            // Paint backgrounds first so a neighboring cell cannot erase a wide glyph.
             let sources = ColorSources::decode(&screen.color_sources)
                 .chain(std::iter::repeat(ColorSources::default()));
             for (index, (cell, source)) in screen.cells.iter().zip(sources).enumerate() {
@@ -519,8 +622,6 @@ impl TerminalView {
                     break;
                 }
                 let rect = Bounds::new(point(x, y), size(self.cell_width, self.cell_height));
-                let foreground =
-                    colors.resolve(source.foreground, cell.foreground, source.dim_foreground);
                 let background = colors.resolve(source.background, cell.background, false);
                 window.paint_quad(fill(rect, color(background)));
                 if let Some((a, b)) = self.selection
@@ -529,20 +630,58 @@ impl TerminalView {
                 {
                     window.paint_quad(fill(rect, colors.selection));
                 }
+            }
+            let sources = ColorSources::decode(&screen.color_sources)
+                .chain(std::iter::repeat(ColorSources::default()));
+            for (index, (cell, source)) in screen.cells.iter().zip(sources).enumerate() {
+                let x = bounds.left() + self.cell_width * (index % columns) as f32;
+                let y = bounds.top() + self.cell_height * (index / columns) as f32;
+                if y >= bounds.bottom() {
+                    break;
+                }
+                let foreground =
+                    colors.resolve(source.foreground, cell.foreground, source.dim_foreground);
                 if !cell.spacer && cell.text != " " && !cell.text.is_empty() {
+                    let extra = icon_overhang(
+                        &cell.text,
+                        index % columns,
+                        columns,
+                        screen.cells.get(index + 1).map(|c| c.text.as_str()),
+                    );
                     let key = (
                         cell.text.clone(),
                         rgb_number(foreground),
                         cell.bold,
                         cell.italic,
+                        extra,
                     );
                     let line = self.shapes.entry(key).or_insert_with(|| {
-                        window.text_system().shape_line(
-                            cell.text.clone().into(),
-                            font_size,
-                            &[run(&cell.text, &family, foreground, cell.bold, cell.italic)],
-                            None,
-                        )
+                        let shape = |size| {
+                            window.text_system().shape_line(
+                                cell.text.clone().into(),
+                                size,
+                                &[run(&cell.text, &family, foreground, cell.bold, cell.italic)],
+                                None,
+                            )
+                        };
+                        let line = shape(font_size);
+                        // Nerd Font glyph ink can exceed its one-column advance.
+                        // Preserve the full height of Powerline separators.
+                        if private_glyph(&cell.text)
+                            && !cell.wide
+                            && !extra
+                            && let Some(ch) = cell.text.chars().next()
+                            && !matches!(ch, '\u{e0b0}'..='\u{e0d7}')
+                            && let Some(run) = line.runs.first()
+                            && let Ok(ink) =
+                                cx.text_system()
+                                    .typographic_bounds(run.font_id, font_size, ch)
+                            && ink.right() > self.cell_width + px(0.25)
+                        {
+                            shape(font_size * ((self.cell_width - px(0.5)) / ink.right()))
+                        } else {
+                            line
+                        }
                     });
                     if let Err(error) = line.paint(
                         point(x, y),
@@ -577,27 +716,37 @@ impl TerminalView {
                 let cursor = &screen.cursor;
                 let x = bounds.left() + self.cell_width * cursor.column as f32;
                 let y = bounds.top() + self.cell_height * cursor.row as f32;
-                let rect = match cursor.shape {
-                    CursorShape::Beam => Bounds::new(point(x, y), size(px(2.), self.cell_height)),
-                    CursorShape::Underline => Bounds::new(
-                        point(x, y + self.cell_height - px(2.)),
-                        size(self.cell_width, px(2.)),
-                    ),
-                    CursorShape::Block => {
-                        Bounds::new(point(x, y), size(self.cell_width, self.cell_height))
-                    }
-                };
-                let cursor_color = screen
-                    .cursor_color
-                    .map_or_else(|| colors.foreground_hsla(), color);
-                window.paint_quad(fill(
-                    rect,
-                    cursor_color.opacity(if self.focus.is_focused(window) {
-                        0.45
-                    } else {
-                        0.23
-                    }),
-                ));
+                if !(self.blink_active && self.blink_hidden) {
+                    let shape = match prefs.cursor {
+                        Cursor::Default => cursor.shape,
+                        Cursor::Block => CursorShape::Block,
+                        Cursor::Beam => CursorShape::Beam,
+                        Cursor::Underline => CursorShape::Underline,
+                    };
+                    let rect = match shape {
+                        CursorShape::Beam => {
+                            Bounds::new(point(x, y), size(px(2.), self.cell_height))
+                        }
+                        CursorShape::Underline => Bounds::new(
+                            point(x, y + self.cell_height - px(2.)),
+                            size(self.cell_width, px(2.)),
+                        ),
+                        CursorShape::Block => {
+                            Bounds::new(point(x, y), size(self.cell_width, self.cell_height))
+                        }
+                    };
+                    let cursor_color = screen
+                        .cursor_color
+                        .map_or_else(|| color(colors.terminal_palette().cursor), color);
+                    window.paint_quad(fill(
+                        rect,
+                        cursor_color.opacity(if self.focus.is_focused(window) {
+                            0.45
+                        } else {
+                            0.23
+                        }),
+                    ));
+                }
                 if !self.composition.is_empty() {
                     let text = self.composition.replace(['\n', '\r'], " ");
                     let line = window.text_system().shape_line(
@@ -648,16 +797,9 @@ impl Focusable for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
-        let colors = TerminalColors::new(cx.theme().mode.is_dark());
-        let canvas_background = if self
-            .screen
-            .as_ref()
-            .is_some_and(|screen| screen.color_sources.is_empty())
-        {
-            rgb(0x1e2127).into()
-        } else {
-            colors.background_hsla()
-        };
+        let colors = settings::colors(cx);
+        let canvas_background = colors.background_hsla();
+        let padding = settings::current(cx).terminal.padding;
         let status = if !self.connected {
             "Disconnected".to_string()
         } else {
@@ -690,51 +832,53 @@ impl Render for TerminalView {
                     .on_action(cx.listener(|view, _: &Reconnect, _, cx| {
                         view.command(Command::Reconnect, cx)
                     }))
-                    .on_action(cx.listener(|view, _: &Terminate, _, cx| {
+                    .on_action(cx.listener(|view, _: &Terminate, window, cx| {
                         if let Some(id) = view.active.as_ref().map(|session| session.id) {
-                            view.command(Command::Request(Request::Terminate { id }), cx);
+                            view.terminate(id, window, cx);
                         }
                     }))
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Label::new(status).id("connection-status")),
-                    )
-                    .children((!self.embedded).then(|| {
-                        Button::new("new")
-                            .label("New session")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.command(Command::New, cx);
-                                view.focus.focus(window, cx);
-                            }))
-                    }))
-                    .children((!self.embedded || !self.connected).then(|| {
-                        Button::new("reconnect")
-                            .label("Reconnect")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.command(Command::Reconnect, cx);
-                                view.focus.focus(window, cx);
-                            }))
-                    }))
-                    .children((!self.embedded).then(|| {
-                        Button::new("terminate")
-                            .label("Terminate")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                if let Some(id) = view.active.as_ref().map(|s| s.id) {
-                                    view.command(Command::Request(Request::Terminate { id }), cx);
-                                }
-                            }))
-                    })),
+            .children(
+                (!self.embedded || !self.connected || self.exited()).then(|| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Label::new(status).id("connection-status")),
+                        )
+                        .children((!self.embedded).then(|| {
+                            Button::new("new")
+                                .label("New session")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.command(Command::New, cx);
+                                    view.focus.focus(window, cx);
+                                }))
+                        }))
+                        .children((!self.embedded || !self.connected).then(|| {
+                            Button::new("reconnect")
+                                .label("Reconnect")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.command(Command::Reconnect, cx);
+                                    view.focus.focus(window, cx);
+                                }))
+                        }))
+                        .children((!self.embedded).then(|| {
+                            Button::new("terminate")
+                                .label("Terminate")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    if let Some(id) = view.active.as_ref().map(|s| s.id) {
+                                        view.terminate(id, window, cx);
+                                    }
+                                }))
+                        }))
+                }),
             )
             .children(
                 (!self.message.is_empty())
@@ -760,7 +904,18 @@ impl Render for TerminalView {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
+                    .test_support()
+                    .role(Role::Group)
+                    .aria_label(if self.connected && self.snapshot_ready {
+                        "Terminal ready"
+                    } else {
+                        "Terminal pending"
+                    })
                     .bg(canvas_background)
+                    .p(px(f32::from(padding)))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))
+                    .on_mouse_up(MouseButton::Right, cx.listener(Self::right_up))
+                    .on_mouse_up_out(MouseButton::Right, cx.listener(Self::right_up))
                     .key_context("Terminal")
                     .track_focus(&self.focus)
                     .cursor(CursorStyle::IBeam)
@@ -811,5 +966,29 @@ fn run(text: &str, family: &SharedString, rgb: Rgb, bold: bool, italic: bool) ->
         background_color: None,
         underline: None,
         strikethrough: None,
+    }
+}
+
+// Nerd Fonts may draw a private-use icon with a two-cell advance even though
+// the terminal protocol assigns one column. Never change the PTY grid.
+fn private_glyph(text: &str) -> bool {
+    matches!(
+        text.chars().next(),
+        Some('\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}')
+    )
+}
+fn icon_overhang(text: &str, col: usize, columns: usize, next: Option<&str>) -> bool {
+    private_glyph(text) && col + 1 < columns && next == Some(" ")
+}
+#[cfg(test)]
+mod tests {
+    use super::icon_overhang;
+    #[test]
+    fn nerd_icons_can_use_a_space_but_not_text_or_the_next_row() {
+        assert!(icon_overhang("", 1, 5, Some(" ")));
+        assert!(icon_overhang("󰈺", 1, 5, Some(" ")));
+        assert!(!icon_overhang("", 1, 5, Some("X")));
+        assert!(!icon_overhang("", 4, 5, Some(" ")));
+        assert!(!icon_overhang("界", 1, 5, Some(" ")));
     }
 }

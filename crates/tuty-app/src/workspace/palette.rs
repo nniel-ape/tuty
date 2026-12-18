@@ -6,9 +6,10 @@ use gpui_kit::{
 };
 use tuty_protocol::{LayoutAction, SessionId, SurfaceId, TabId, WorkspaceId};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Builtin {
     Settings,
+    ToggleSidebar,
     OpenProject,
     CloseProject,
     NewTab,
@@ -28,6 +29,7 @@ pub(super) enum Builtin {
     Reconnect,
 }
 const COMMANDS: &[(Builtin, &str, &str)] = &[
+    (Builtin::ToggleSidebar, "Toggle sidebar", ""),
     (Builtin::Settings, "Settings", "⌘,"),
     (Builtin::OpenProject, "Open project folder", "⌘O"),
     (Builtin::CloseProject, "Close empty workspace", ""),
@@ -48,11 +50,16 @@ const COMMANDS: &[(Builtin, &str, &str)] = &[
     (Builtin::Reconnect, "Reconnect", ""),
 ];
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Builtin(Builtin),
     Navigate(LayoutAction),
     User { workspace: WorkspaceId, id: String },
+}
+impl Target {
+    fn element_id(&self) -> String {
+        format!("palette-result-{self:?}")
+    }
 }
 struct Row {
     title: String,
@@ -72,8 +79,15 @@ pub(super) struct Origin {
 pub(super) struct Palette {
     pub origin: Origin,
     pub query: SharedString,
-    pub selected: usize,
+    selected: Option<Target>,
     rename: Option<TabId>,
+}
+
+impl Palette {
+    fn selected_index(&self, rows: &[Row]) -> Option<usize> {
+        let target = self.selected.as_ref()?;
+        rows.iter().position(|row| &row.target == target)
+    }
 }
 
 impl WorkspaceView {
@@ -104,15 +118,19 @@ impl WorkspaceView {
         self.palette = Some(Palette {
             origin: self.origin(),
             query: query.into(),
-            selected: 0,
+            selected: None,
             rename: rename.map(|(id, _)| id),
         });
+        self.select_first(cx);
         cx.focus_view(&self.palette_input, window);
         cx.notify();
     }
 
-    fn available(&self, command: Builtin) -> bool {
-        if matches!(command, Builtin::Reconnect | Builtin::Settings) {
+    pub(super) fn available(&self, command: Builtin) -> bool {
+        if matches!(
+            command,
+            Builtin::Reconnect | Builtin::Settings | Builtin::ToggleSidebar
+        ) {
             return true;
         }
         if matches!(command, Builtin::OpenProject) {
@@ -171,7 +189,14 @@ impl WorkspaceView {
         }
     }
 
-    fn rows(&self) -> Vec<Row> {
+    pub(super) fn select_first(&mut self, cx: &App) {
+        let first = self.rows(cx).into_iter().next().map(|r| r.target);
+        if let Some(palette) = &mut self.palette {
+            palette.selected = first;
+        }
+    }
+
+    fn rows(&self, cx: &App) -> Vec<Row> {
         let Some(palette) = &self.palette else {
             return Vec::new();
         };
@@ -246,7 +271,7 @@ impl WorkspaceView {
                         "Tab"
                     };
                     add(
-                        &tab.name,
+                        &self.tab_title(tab, cx),
                         format!(
                             "{kind}  ·  {}  ·  {}",
                             workspace.name,
@@ -282,21 +307,21 @@ impl WorkspaceView {
                         );
                     }
                 } else {
-                    let rows = self.rows();
-                    if let Some(row) = rows.get(palette.selected.min(rows.len().saturating_sub(1)))
-                    {
+                    let rows = self.rows(cx);
+                    if let Some(row) = palette.selected_index(&rows).and_then(|i| rows.get(i)) {
                         self.target(row.target.clone(), window, cx);
                     }
                 }
             }
             "up" | "down" if palette.rename.is_none() => {
-                let count = self.rows().len();
+                let rows = self.rows(cx);
+                let next = match palette.selected_index(&rows) {
+                    Some(i) if event.keystroke.key == "up" => i.saturating_sub(1),
+                    Some(i) => (i + 1).min(rows.len() - 1),
+                    None => 0,
+                };
                 if let Some(palette) = &mut self.palette {
-                    palette.selected = if event.keystroke.key == "up" {
-                        palette.selected.saturating_sub(1)
-                    } else {
-                        (palette.selected + 1).min(count.saturating_sub(1))
-                    };
+                    palette.selected = rows.get(next).map(|row| row.target.clone());
                 }
             }
             _ => return,
@@ -307,8 +332,9 @@ impl WorkspaceView {
 
     pub(super) fn palette_element(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let palette = self.palette.as_ref()?;
-        let rows = self.rows();
-        let start = palette.selected.saturating_sub(7);
+        let rows = self.rows(cx);
+        let selected = palette.selected_index(&rows);
+        let start = selected.unwrap_or_default().saturating_sub(7);
         let theme = cx.theme();
         Some(
             div()
@@ -351,7 +377,7 @@ impl WorkspaceView {
                         .children(rows.into_iter().enumerate().skip(start).take(8).map(
                             |(index, row)| {
                                 div()
-                                    .id(("palette-result", index))
+                                    .id(row.target.element_id())
                                     .role(Role::ListBoxOption)
                                     .aria_label(row.title.clone())
                                     .flex()
@@ -363,7 +389,7 @@ impl WorkspaceView {
                                     .rounded_sm()
                                     .text_sm()
                                     .cursor_pointer()
-                                    .when(index == palette.selected, |item| item.bg(theme.accent))
+                                    .when(Some(index) == selected, |item| item.bg(theme.accent))
                                     .hover(|style| style.bg(theme.accent))
                                     .child(div().truncate().child(row.title))
                                     .child(
@@ -391,4 +417,43 @@ fn fuzzy(query: &str, value: &str) -> Option<usize> {
         penalty += chars.find(|(_, actual)| *actual == wanted)?.0;
     }
     Some(penalty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Builtin, LayoutAction, Origin, Palette, Row, TabId, Target, WorkspaceId};
+    #[test]
+    fn changing_titles_cannot_retarget_selection() {
+        let workspace = WorkspaceId::new();
+        let target = Target::Navigate(LayoutAction::ActivateTab {
+            workspace,
+            tab: TabId::new(),
+        });
+        let palette = Palette {
+            origin: Origin {
+                workspace: Some(workspace),
+                session: None,
+                surface: None,
+                tab: None,
+            },
+            query: "shell".into(),
+            selected: Some(target.clone()),
+            rename: None,
+        };
+        let row = |target| Row {
+            title: "Shell".into(),
+            detail: String::new(),
+            score: 0,
+            target,
+        };
+        let mut rows = vec![row(target), row(Target::Builtin(Builtin::NewTab))];
+        assert_eq!(palette.selected_index(&rows), Some(0));
+        let pressed = rows[0].target.element_id();
+        rows.reverse();
+        assert_ne!(pressed, rows[0].target.element_id());
+        assert_eq!(pressed, rows[1].target.element_id());
+        assert_eq!(palette.selected_index(&rows), Some(1));
+        rows.pop();
+        assert_eq!(palette.selected_index(&rows), None);
+    }
 }

@@ -241,9 +241,7 @@ impl Connection {
     }
 }
 fn set_palette(client: &mut Client, id: SessionId, palette: TerminalPalette) -> Result<()> {
-    if client.terminal_palette {
-        client.request(Request::SetTerminalPalette { id, palette })?;
-    }
+    client.request(Request::SetTerminalPalette { id, palette })?;
     Ok(())
 }
 

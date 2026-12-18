@@ -52,6 +52,9 @@ impl Workspace {
 pub struct Tab {
     pub id: TabId,
     pub name: String,
+    /// Only unnamed launches follow the focused terminal's title.
+    #[serde(default)]
+    pub automatic_title: bool,
     pub left: SurfaceId,
     pub right: Option<SurfaceId>,
     pub focus: SurfaceId,
@@ -85,7 +88,7 @@ pub struct SurfaceInfo {
     pub directory: PathBuf,
     pub session: Option<SessionId>,
 }
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(tag = "placement", rename_all = "snake_case")]
 pub enum Placement {
     Tab,
@@ -94,7 +97,7 @@ pub enum Placement {
     Right { tab: TabId },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LayoutAction {
     CreateWorkspace {

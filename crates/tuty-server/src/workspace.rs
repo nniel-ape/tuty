@@ -202,6 +202,7 @@ impl Model {
                     .find(|tab| tab.id == source)
                     .context("unknown source tab")?;
                 let name = tab.name.clone();
+                let automatic_title = tab.automatic_title;
                 if let Placement::Left { tab } | Placement::Right { tab } = placement
                     && tab == source
                 {
@@ -218,7 +219,7 @@ impl Model {
                     return Ok(false);
                 }
                 remove(item, surface)?;
-                let tab = place(item, surface, name, placement)?;
+                let tab = place(item, surface, name, automatic_title, placement)?;
                 self.activate_tab(workspace, tab)?;
             }
             LayoutAction::Resize { tab, ratio } => {
@@ -232,7 +233,8 @@ impl Model {
             LayoutAction::RenameTab { tab, name } => {
                 let name = valid_name(name)?;
                 let tab = self.tab_mut(tab)?;
-                let changed = tab.name != name;
+                let changed = tab.name != name || tab.automatic_title;
+                tab.automatic_title = false;
                 tab.name = name;
                 return Ok(changed);
             }
@@ -275,7 +277,7 @@ impl Model {
         let name = valid_name(launch.name.clone().unwrap_or_else(|| "Terminal".into()))?;
         let surface = SurfaceId::new();
         let item = self.workspace_mut(launch.workspace)?;
-        let tab = place(item, surface, name, launch.placement)?;
+        let tab = place(item, surface, name, launch.name.is_none(), launch.placement)?;
         self.surfaces.insert(
             surface,
             Surface {
@@ -358,6 +360,7 @@ fn place(
     workspace: &mut Workspace,
     surface: SurfaceId,
     name: String,
+    automatic_title: bool,
     placement: Placement,
 ) -> Result<TabId> {
     match placement {
@@ -371,6 +374,7 @@ fn place(
             tabs.push(Tab {
                 id,
                 name,
+                automatic_title,
                 left: surface,
                 right: None,
                 focus: surface,
@@ -426,4 +430,43 @@ fn remove(workspace: &mut Workspace, surface: SurfaceId) -> Result<()> {
         return Ok(());
     }
     bail!("unknown surface")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_terminal_name_stops_following_the_shell() {
+        let mut model = Model::default();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_path_buf();
+        model
+            .apply(LayoutAction::EnsureWorkspace { root: path.clone() })
+            .unwrap();
+        let mut launch = Launch {
+            workspace: model.tree.active.unwrap(),
+            placement: Placement::Tab,
+            name: None,
+            program: None,
+            args: vec![],
+        };
+        model.add(&launch, path.clone()).unwrap();
+        let tab = &model.tree.workspaces[0].tabs[0];
+        assert!(tab.automatic_title);
+        let rename = LayoutAction::RenameTab {
+            tab: tab.id,
+            name: "Terminal".into(),
+        };
+        assert!(model.apply(rename.clone()).unwrap());
+        assert!(!model.apply(rename).unwrap());
+        launch.name = Some("Terminal".into());
+        model.add(&launch, path).unwrap();
+        assert!(
+            model.tree.workspaces[0]
+                .tabs
+                .iter()
+                .all(|tab| !tab.automatic_title)
+        );
+    }
 }

@@ -98,7 +98,6 @@ async fn process_survives_disconnect_and_replies_without_gui() {
 async fn controlling_view_sets_the_palette_reported_by_the_pty() {
     with_server(|path| {
         let mut controller = Client::connect(path).unwrap();
-        assert!(controller.terminal_palette);
         let program = r#"import os, tty
 tty.setraw(0)
 os.write(1, b'READY\r\n')
