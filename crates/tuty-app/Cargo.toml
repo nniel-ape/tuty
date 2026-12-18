@@ -17,3 +17,7 @@ tuty-protocol.workspace = true
 
 [features]
 ui-driver = ["gpui-kit/driver"]
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+tuty-terminal.workspace = true

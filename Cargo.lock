@@ -7565,6 +7565,7 @@ dependencies = [
  "gpui-kit",
  "tuty-client",
  "tuty-protocol",
+ "tuty-terminal",
 ]
 
 [[package]]

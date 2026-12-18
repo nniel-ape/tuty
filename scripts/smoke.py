@@ -4,6 +4,7 @@
 Build first: cargo build --workspace --features tuty-app/ui-driver
 No third-party Python packages, foreground activation, or clipboard changes.
 """
+import argparse
 import json
 import os
 from pathlib import Path
@@ -11,10 +12,12 @@ import shlex
 import shutil
 import signal
 import socket
+import statistics
 import struct
 import subprocess
 import tempfile
 import time
+from xml.etree import ElementTree
 
 BIN = Path(__file__).resolve().parents[1] / "target/debug"
 
@@ -63,13 +66,14 @@ class Wire:
 
 
 class Window:
-    def __init__(self, root, session):
+    def __init__(self, root, session, foreground=False):
         self.path = root / "driver.sock"
         self.path.unlink(missing_ok=True)
         self.log = open(root / "gui.log", "a")
         self.process = subprocess.Popen(
             [BIN / "tuty-app", "--socket", root / "control.sock", "--session", session],
-            env=dict(os.environ, GPUI_KIT_DRIVER="socket:" + str(self.path)),
+            env=dict(os.environ, GPUI_KIT_DRIVER="socket:" + str(self.path),
+                     GPUI_KIT_DRIVER_FOREGROUND="1" if foreground else "0"),
             stdout=self.log, stderr=subprocess.STDOUT,
         )
         until(self.path.exists)
@@ -108,8 +112,12 @@ class Window:
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--trace", action="store_true", help="record an Instruments trace during live terminal output")
+    options = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="tuty-smoke-", dir="/tmp"))
     root.chmod(0o700)
+    print(f"Native artifacts: {root}", flush=True)
     server_log = open(root / "server.log", "w")
     server = subprocess.Popen([BIN / "tuty-server", "--socket", root / "control.sock"], stdout=server_log, stderr=subprocess.STDOUT)
     windows = []
@@ -203,12 +211,14 @@ def main():
         until(lambda: int(heartbeat.read_text() or "0") > before + 2)
         current = wire.request("list")["value"]
         assert next(s for s in current if s["id"] == session)["pid"] == pid
-        window = Window(root, session)
+        window = Window(root, session, foreground=options.trace)
         windows.append(window)
         start = time.perf_counter()
         window.command("screenshot " + str(root / "build-reattached.png"))
         measurements["driver_screenshot_ms"] = round((time.perf_counter() - start) * 1000, 1)
         measurements["active_processes"] = sample_processes(server.pid, window.process.pid)
+        if options.trace:
+            measurements["instruments"] = capture_frames(root, window.process.pid)
         before = int(heartbeat.read_text())
         window.close()
         until(lambda: int(heartbeat.read_text() or "0") > before + 2)
@@ -272,6 +282,53 @@ def main():
         for owner in own_servers(root / "race/control.sock"):
             os.kill(owner, signal.SIGTERM)
         server_log.close()
+
+
+def capture_frames(root, pid):
+    trace = root / "terminal.trace"
+    table = root / "instruments-toc.xml"
+    log = root / "instruments.log"
+    with log.open("w") as output:
+        subprocess.run(
+            ["xcrun", "xctrace", "record", "--no-prompt", "--template", "Metal System Trace",
+             "--attach", str(pid), "--time-limit", "5s", "--output", trace],
+            stdout=output, stderr=subprocess.STDOUT, check=True, timeout=30,
+        )
+    subprocess.run(
+        ["xcrun", "xctrace", "export", "--input", trace, "--toc", "--output", table],
+        check=True, timeout=20,
+    )
+    requests = root / "present-requests.xml"
+    subprocess.run(
+        ["xcrun", "xctrace", "export", "--input", trace, "--xpath",
+         '/trace-toc/run/data/table[@schema="ca-client-present-request"]', "--output", requests],
+        check=True, timeout=30,
+    )
+    samples = presentation_requests(requests, pid)
+    intervals = [(b - a) / 1_000_000 for a, b in zip(samples, samples[1:])]
+    return {
+        "trace": str(trace), "tables": str(table), "present_requests": len(samples),
+        "present_request_interval_median_ms": round(statistics.median(intervals), 2) if intervals else None,
+        "present_request_interval_max_ms": round(max(intervals), 2) if intervals else None,
+    }
+
+
+def presentation_requests(path, pid):
+    root = ElementTree.parse(path)
+    processes = {node.get("id") for node in root.findall(".//process")
+                 if node.findtext("pid") == str(pid) and node.get("id")}
+    timestamps = {node.get("id"): int(node.text) for node in root.findall(".//start-time")
+                  if node.get("id") and node.text}
+    samples = []
+    for row in root.findall(".//row"):
+        if row[-1].tag != "process" or (row[-1].get("ref") or row[-1].get("id")) not in processes:
+            continue
+        timestamp = row[0]
+        if timestamp.text:
+            samples.append(int(timestamp.text))
+        elif timestamp.get("ref") in timestamps:
+            samples.append(timestamps[timestamp.get("ref")])
+    return sorted(set(samples))
 
 
 def screen_with(wire, session, marker):

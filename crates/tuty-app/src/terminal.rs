@@ -43,7 +43,14 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let connection = Connection::start(path, id, cwd);
+        Self::with_connection(Connection::start(path, id, cwd), window, cx)
+    }
+
+    fn with_connection(
+        connection: Connection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let updates = connection.updates.clone();
         cx.spawn(async move |view, cx| {
             loop {

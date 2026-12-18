@@ -166,3 +166,134 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod workflows {
+    use crate::{
+        Copy, Paste,
+        connection::{Command, Connection, Updates},
+        terminal::TerminalView,
+    };
+    use gpui_kit::{ClipboardItem, EntityInputHandler, TestAppContext, WindowHandle};
+    use std::{
+        path::PathBuf,
+        sync::{
+            Arc,
+            mpsc::{Receiver, TryRecvError},
+        },
+    };
+    use tuty_protocol::{Input, Request, SessionId, SessionInfo, Size, Status};
+    use tuty_terminal::Terminal;
+
+    fn terminal(
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<TerminalView>, Receiver<Command>, SessionId) {
+        cx.update(gpui_kit::init);
+        let (connection, requests) = Connection::for_test();
+        let id = SessionId::new();
+        let mut emulator = Terminal::new(Size::default());
+        emulator.advance("界e\u{301}\r\nnext".as_bytes());
+        let screen = Arc::new(emulator.screen(0, Status::Running));
+        let handle = cx.add_window(|window, cx| {
+            let mut view = TerminalView::with_connection(connection, window, cx);
+            view.apply(
+                Updates {
+                    active: Some(SessionInfo {
+                        id,
+                        pid: 1,
+                        cwd: PathBuf::from("/tmp"),
+                        title: "Test".into(),
+                        status: Status::Running,
+                    }),
+                    connected: Some(true),
+                    screen: Some(screen),
+                    ..Updates::default()
+                },
+                cx,
+            );
+            view
+        });
+        (handle, requests, id)
+    }
+
+    fn next_text_input(requests: &Receiver<Command>) -> Result<Command, TryRecvError> {
+        loop {
+            let command = requests.try_recv()?;
+            if matches!(
+                command,
+                Command::Request(Request::Input {
+                    input: Input::Text(_) | Input::Paste(_),
+                    ..
+                })
+            ) {
+                return Ok(command);
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn composition_sends_only_committed_text(cx: &mut TestAppContext) {
+        let (handle, requests, id) = terminal(cx);
+        cx.update(|cx| {
+            handle
+                .update(cx, |view, window, cx| {
+                    view.replace_and_mark_text_in_range(None, "に😀", Some(3..3), window, cx);
+                    assert_eq!(view.marked_text_range(window, cx), Some(0..3));
+                    assert_eq!(view.composition, "に😀");
+                    assert!(matches!(
+                        next_text_input(&requests),
+                        Err(TryRecvError::Empty)
+                    ));
+
+                    view.replace_and_mark_text_in_range(None, "", None, window, cx);
+                    assert!(view.marked_text_range(window, cx).is_none());
+                    assert!(view.composition.is_empty());
+                    assert!(matches!(
+                        next_text_input(&requests),
+                        Err(TryRecvError::Empty)
+                    ));
+
+                    view.replace_and_mark_text_in_range(None, "にほん", None, window, cx);
+                    view.replace_text_in_range(None, "日本", window, cx);
+                    assert!(view.composition.is_empty());
+                    assert!(
+                        matches!(next_text_input(&requests), Ok(Command::Request(Request::Input {
+                id: target, input: Input::Text(text),
+            })) if target == id && text == "日本")
+                    );
+                    assert!(matches!(
+                        next_text_input(&requests),
+                        Err(TryRecvError::Empty)
+                    ));
+                })
+                .unwrap()
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clipboard_round_trip_preserves_selected_terminal_text(cx: &mut TestAppContext) {
+        let (handle, requests, id) = terminal(cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+        cx.update(|cx| {
+            handle
+                .update(cx, |view, window, cx| {
+                    view.selection = Some((0, 83));
+                    view.selection_screen = view.screen.clone();
+                    view.copy(&Copy, window, cx);
+                    assert_eq!(
+                        cx.read_from_clipboard()
+                            .and_then(|item| item.text())
+                            .as_deref(),
+                        Some("界e\u{301}\nnext")
+                    );
+                    view.paste(&Paste, window, cx);
+                    assert!(
+                        matches!(next_text_input(&requests), Ok(Command::Request(Request::Input {
+                id: target, input: Input::Paste(text),
+            })) if target == id && text == "界e\u{301}\nnext")
+                    );
+                })
+                .unwrap()
+        });
+    }
+}
