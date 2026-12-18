@@ -131,11 +131,7 @@ impl EntityInputHandler for TerminalView {
         cx.notify();
     }
     fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
-        self.connected
-            && self
-                .screen
-                .as_ref()
-                .is_some_and(|s| matches!(s.status, tuty_protocol::Status::Running))
+        self.running()
     }
 }
 /// Snap surrogate-interior positions to a character boundary, including reversed ranges.
@@ -170,7 +166,7 @@ mod tests {
 #[cfg(test)]
 mod workflows {
     use crate::{
-        Copy, Paste,
+        Copy, Paste, SelectScreen,
         connection::{Command, Connection, Updates},
         terminal::TerminalView,
     };
@@ -393,6 +389,74 @@ mod workflows {
                     assert_eq!(view.selection, None);
                 })
                 .unwrap();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn multi_click_and_select_all_copy_the_highlighted_text(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, point, px};
+
+        let (handle, requests, _) = terminal(cx);
+        cx.update(|cx| {
+            handle
+                .update(cx, |view, window, cx| {
+                    let position = view.bounds.origin + point(view.cell_width + px(1.), px(0.));
+                    for (click_count, range) in [(2, (0, 2)), (3, (0, 79))] {
+                        view.mouse_down(
+                            &MouseDownEvent {
+                                button: MouseButton::Left,
+                                position,
+                                click_count,
+                                ..Default::default()
+                            },
+                            window,
+                            cx,
+                        );
+                        view.mouse_up(
+                            &MouseUpEvent {
+                                button: MouseButton::Left,
+                                position,
+                                click_count,
+                                ..Default::default()
+                            },
+                            window,
+                            cx,
+                        );
+                        assert_eq!(view.selection, Some(range));
+                        view.copy(&Copy, window, cx);
+                        assert_eq!(
+                            cx.read_from_clipboard()
+                                .and_then(|item| item.text())
+                                .as_deref(),
+                            Some("界e\u{301}")
+                        );
+                    }
+                    view.select_screen(&SelectScreen, window, cx);
+                    assert_eq!(view.selection, Some((0, 83)));
+                    view.copy(&Copy, window, cx);
+                    assert_eq!(
+                        cx.read_from_clipboard()
+                            .and_then(|item| item.text())
+                            .as_deref(),
+                        Some("界e\u{301}\nnext")
+                    );
+                    let mut changed = view.screen.as_deref().unwrap().clone();
+                    changed.cells[0].text = "中".into();
+                    view.apply(
+                        Updates {
+                            screen: Some(Arc::new(changed)),
+                            ..Updates::default()
+                        },
+                        cx,
+                    );
+                    assert!(view.selection.is_none());
+                    assert!(view.selection_screen.is_none());
+                    assert!(matches!(
+                        next_text_input(&requests),
+                        Err(TryRecvError::Empty)
+                    ));
+                })
+                .unwrap()
         });
     }
 

@@ -28,8 +28,8 @@ impl WorkspaceView {
         if let Some(keys) = list.palette_shortcut {
             match binding(&keys, cx) {
                 Ok(binding) => {
+                    commands.palette_label = shortcut_label(&binding).unwrap_or(keys);
                     commands.palette = binding;
-                    commands.palette_label = keys;
                 }
                 Err(error) => commands.error = Some(error),
             }
@@ -80,6 +80,8 @@ impl WorkspaceView {
         } else if self.navigation.is_none()
             && self.connected
             && self.palette.is_none()
+            && self.rename.is_none()
+            && self.menu.is_none()
             && let Some(workspace) = self.active().map(|workspace| workspace.id)
             && let Some((command, _)) = self.custom.items.iter().find(|(_, binding)| {
                 binding
@@ -98,4 +100,13 @@ impl WorkspaceView {
 fn binding(keys: &str, cx: &App) -> Result<KeyBinding, String> {
     KeyBinding::load(keys, Box::new(OpenPalette), None, false, None, cx)
         .map_err(|error| format!("Invalid shortcut {keys}: {error}"))
+}
+
+pub(super) fn shortcut_label(binding: &KeyBinding) -> Option<String> {
+    let key = binding.keystrokes().first()?;
+    Some(gpui_kit::component::kbd::Kbd::format(&Keystroke {
+        modifiers: *key.modifiers(),
+        key: key.key().into(),
+        key_char: None,
+    }))
 }

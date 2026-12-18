@@ -6,19 +6,19 @@ use gpui_kit::{assets::IconName, component::switch::Switch};
 use gpui_kit::{
     base::Selectable,
     component::{
-        ActiveTheme, Disableable, IndexPath, Theme, ThemeMode, WindowExt,
+        ActiveTheme, Disableable, IndexPath, Sizable, Theme, ThemeMode, WindowExt,
         button::{Button, ButtonVariants},
+        scroll::ScrollableElement,
         searchable_list::SearchableVec,
         select::{Select, SelectEvent, SelectState},
     },
+    prelude::FluentBuilder,
     *,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use storage::{Edit, Writer, load};
 use themes::Catalog;
-
-actions!(settings, [OpenSettings]);
 
 const SYSTEM_FONT: &str = "System Default";
 const TERMINAL_FONT: &str = "Menlo";
@@ -99,7 +99,6 @@ preferences!(Interface {
     session_name: bool = true,
     split: bool = true,
     overlay: bool = true,
-    new_terminal: bool = true,
     new_workspace: bool = true,
     new_tab: bool = true,
     workspace_icons: bool = true,
@@ -110,6 +109,24 @@ preferences!(Interface {
 
 pub(crate) fn current(cx: &App) -> &Appearance {
     &cx.global::<Settings>().0.read(cx).appearance
+}
+
+pub(crate) fn symbol_fallback(cx: &App) -> Option<FontFallbacks> {
+    cx.global::<Settings>().0.read(cx).symbol_fallback.clone()
+}
+
+fn symbol_font(names: &[String]) -> Option<&str> {
+    names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| name.ends_with("Nerd Font Mono") || name.ends_with("Nerd Font"))
+        .min_by_key(|name| {
+            (
+                !name.ends_with(" Mono"),
+                !name.starts_with("Symbols "),
+                *name,
+            )
+        })
 }
 pub(crate) fn colors(cx: &App) -> &TerminalColors {
     cx.global::<TerminalColors>()
@@ -164,6 +181,8 @@ impl Startup {
         } = self;
         let text = cx.text_system();
         let fonts = text.all_font_names();
+        let symbol_fallback =
+            symbol_font(&fonts).map(|name| FontFallbacks::from_fonts(vec![name.to_owned()]));
         if !fonts.contains(&appearance.appearance.interface_font) {
             appearance.appearance.interface_font = SYSTEM_FONT.into();
         }
@@ -178,6 +197,7 @@ impl Startup {
             path,
             writer,
             appearance,
+            symbol_fallback,
             error,
             revision: 0,
         });
@@ -244,6 +264,7 @@ struct Store {
     path: Option<PathBuf>,
     writer: Option<Writer>,
     appearance: Appearance,
+    symbol_fallback: Option<FontFallbacks>,
     error: Option<String>,
     revision: u64,
 }
@@ -349,7 +370,15 @@ fn apply(appearance: &Appearance, window: &mut Window, cx: &mut App) {
         theme.mono_font_size = px(f32::from(appearance.terminal.terminal_size));
     });
     cx.refresh_windows();
-    window.set_rem_size(px(f32::from(appearance.appearance.interface_size)));
+    fit_controls(window, cx);
+}
+
+/// Keep compact windows usable at large interface sizes. This affects
+/// rem-based controls only. Terminal cells and sidebar text keep their own sizes.
+pub(super) fn fit_controls(window: &mut Window, cx: &App) {
+    let size = window.viewport_size();
+    let limit = (size.width / 20.).min(size.height / 16.).max(px(15.));
+    window.set_rem_size(cx.theme().font_size.min(limit));
 }
 
 pub(super) fn is_open(window: &mut Window, cx: &mut App) -> bool {
@@ -363,6 +392,7 @@ pub(super) fn show(
 ) {
     let store = cx.global::<Settings>().0.clone();
     let panel = cx.new(|cx| Panel::new(store, window, cx));
+    let selected = panel.read(cx).pages[panel.read(cx).page].clone();
     window.open_dialog(cx, move |dialog, window, _| {
         let workspace = workspace.clone();
         let height = (window.viewport_size().height - px(100.)).clamp(px(140.), px(680.));
@@ -384,12 +414,13 @@ pub(super) fn show(
             })
             .child(div().h(height).child(panel.clone()))
     });
+    selected.focus(window, cx);
 }
 
 type FontSelect = SelectState<SearchableVec<SharedString>>;
 
 struct Panel {
-    focus: FocusHandle,
+    pages: [FocusHandle; 3],
     page: usize,
     themes: [Entity<FontSelect>; 3],
     store: Entity<Store>,
@@ -465,7 +496,7 @@ impl Panel {
             },
         )
         .detach();
-        let focus = cx.focus_handle();
+
         cx.observe_global_in::<Catalog>(window, |panel, window, cx| {
             let prefs = panel.store.read(cx).appearance.clone();
             let selected = [
@@ -513,62 +544,13 @@ impl Panel {
             select
         });
         Self {
-            focus,
+            pages: std::array::from_fn(|_| cx.focus_handle()),
             page: 1,
             themes,
             store,
             interface,
             terminal,
         }
-    }
-
-    fn size_control(
-        &self,
-        terminal: bool,
-        size: u16,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let name = if terminal { "terminal" } else { "interface" };
-        div()
-            .flex()
-            .gap_1()
-            .items_center()
-            .children([-1i16, 0, 1].map(|step| {
-                if step == 0 {
-                    return div()
-                        .w(px(58.))
-                        .text_center()
-                        .text_sm()
-                        .child(format!("{size} px"))
-                        .into_any_element();
-                }
-                let verb = if step < 0 { "decrease" } else { "increase" };
-                let next = size.saturating_add_signed(step);
-                crate::hint(
-                    format!("hint-{name}-{verb}"),
-                    format!("{verb} {name} font size"),
-                )
-                .child(
-                    Button::new(format!("{name}-size-{verb}"))
-                        .label(if step < 0 { "−" } else { "+" })
-                        .outline()
-                        .disabled(!(MIN_SIZE..=MAX_SIZE).contains(&next))
-                        .on_click(cx.listener(move |panel, _, window, cx| {
-                            panel.store.update(cx, |store, cx| {
-                                store.change(window, cx, |appearance| {
-                                    let size = if terminal {
-                                        &mut appearance.terminal.terminal_size
-                                    } else {
-                                        &mut appearance.appearance.interface_size
-                                    };
-                                    *size =
-                                        size.saturating_add_signed(step).clamp(MIN_SIZE, MAX_SIZE);
-                                });
-                            });
-                        })),
-                )
-                .into_any_element()
-            }))
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -593,30 +575,44 @@ impl Panel {
 impl Panel {
     fn toggle(
         &self,
-        label: &'static str,
+        option: Setting,
         field: fn(&mut Appearance) -> &mut bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let mut value = self.store.read(cx).appearance.clone();
+        let checked = *field(&mut self.store.read(cx).appearance.clone());
         let store = self.store.clone();
-        row(
-            label,
-            div().flex().justify_end().child(
-                Switch::new(label)
-                    .accessibility_label(label)
-                    .checked(*field(&mut value))
-                    .on_change(move |next, window, cx| {
-                        store.update(cx, |store, cx| {
-                            store.change(window, cx, |a| *field(a) = *next)
-                        })
-                    }),
-            ),
-        )
-        .into_any_element()
+        let change = move |next, window: &mut Window, cx: &mut App| {
+            store.update(cx, |store, cx| {
+                store.change(window, cx, |a| *field(a) = next)
+            });
+        };
+        let click = change.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                option
+                    .caption()
+                    .flex_1()
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(cx.theme().primary))
+                    .on_click(move |_, w, cx| click(!checked, w, cx)),
+            )
+            .child(
+                Switch::new(option.label)
+                    .accessibility_label(option.label)
+                    .checked(checked)
+                    .tooltip(option.help)
+                    .tooltip_show_delay(std::time::Duration::from_millis(500))
+                    .on_change(move |next, w, cx| change(*next, w, cx)),
+            )
+            .into_any_element()
     }
+
     fn step(
         &self,
-        label: &'static str,
+        option: Setting,
         range: std::ops::RangeInclusive<u16>,
         step: i16,
         unit: &'static str,
@@ -629,32 +625,44 @@ impl Panel {
                 .saturating_add_signed(amount)
                 .clamp(*range.start(), *range.end());
             let store = self.store.clone();
-            Button::new(format!("{label}-{amount}"))
-                .label(if amount < 0 { "−" } else { "+" })
-                .outline()
-                .disabled(value == next)
-                .on_click(move |_, window, cx| {
-                    store.update(cx, |store, cx| {
-                        store.change(window, cx, |a| *field(a) = next)
-                    })
-                })
+            let verb = if amount < 0 { "Decrease" } else { "Increase" };
+            let id = format!("{}-{}", option.id(), verb.to_lowercase());
+            let label = format!("{verb} {}", option.label.to_lowercase());
+            let hint = if value == next {
+                let bound = if amount < 0 { "Minimum" } else { "Maximum" };
+                format!("{bound} {} · {value}{unit}", option.label.to_lowercase())
+            } else {
+                format!("{label} to {next}{unit}")
+            };
+            crate::hint(format!("hint-{id}"), hint).child(
+                Button::new(id)
+                    .label(if amount < 0 { "−" } else { "+" })
+                    .accessibility_label(label)
+                    .outline()
+                    .disabled(value == next)
+                    .on_click(move |_, window, cx| {
+                        store.update(cx, |store, cx| {
+                            store.change(window, cx, |a| *field(a) = next)
+                        })
+                    }),
+            )
         };
-        row(
-            label,
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .child(button(-step))
-                .child(
-                    div()
-                        .w(px(76.))
-                        .text_center()
-                        .child(format!("{value}{unit}")),
-                )
-                .child(button(step)),
-        )
-        .into_any_element()
+        option
+            .row(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(button(-step))
+                    .child(
+                        div()
+                            .w(px(76.))
+                            .text_sm()
+                            .text_center()
+                            .child(format!("{value}{unit}")),
+                    )
+                    .child(button(step)),
+            )
+            .into_any_element()
     }
 }
 impl Render for Panel {
@@ -662,8 +670,11 @@ impl Render for Panel {
         let store = self.store.read(cx);
         let appearance = &store.appearance;
         let theme = cx.theme();
-        window.set_rem_size(theme.font_size);
+        fit_controls(window, cx);
         let colors = colors(cx);
+        let width = window.viewport_size().width.min(px(680.));
+        let compact = width < px(90.) + window.rem_size() * 23.;
+        let narrow = width < px(100.) + window.rem_size() * 16.;
         let group = |name: &'static str| {
             div()
                 .flex()
@@ -679,11 +690,11 @@ impl Render for Panel {
         let pick = |i: usize, id: &'static str| {
             Select::new(&self.themes[i])
                 .id(id)
-                .accessibility_label(id)
+                .accessibility_label(["Dark theme", "Light theme", "Terminal colors"][i])
                 .search_placeholder("Find a theme…")
         };
         let body = div().flex().flex_col().gap_4().p_4();
-        let mode_control = div().flex().gap_1().children(
+        let mode_control = div().flex().flex_wrap().gap_1().children(
             [
                 (ColorMode::System, "System", "theme-system"),
                 (ColorMode::Light, "Light", "theme-light"),
@@ -716,6 +727,7 @@ impl Render for Panel {
                     .label(label)
                     .ghost()
                     .selected(appearance.terminal.cursor == shape)
+                    .aria_selected(appearance.terminal.cursor == shape)
                     .on_click(cx.listener(move |panel, _, w, cx| {
                         panel
                             .store
@@ -725,164 +737,243 @@ impl Render for Panel {
         );
         const SESSION_HELP: &str = "Closing the window keeps sessions running. After a server restart, visible terminals start new shells in their saved folders.";
         let body = match self.page {
-            0 => body
-                .child(
-                    group("Mouse")
-                        .child(self.step(
-                            "Scroll speed",
-                            1..=10,
-                            1,
-                            "×",
-                            |a| &mut a.general.scroll_speed,
-                            cx,
-                        ))
-                        .child(toggle("Right-click pastes", |a| {
-                            &mut a.general.right_click_paste
-                        }))
-                        .child(toggle("Click workspace row to expand", |a| {
-                            &mut a.general.click_to_expand
-                        })),
-                )
-                .child(
-                    group("Sessions")
-                        .child(toggle("Confirm before terminating", |a| {
-                            &mut a.general.confirm_terminate
-                        }))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(SESSION_HELP),
+            0 => {
+                let mouse = group("Mouse")
+                    .child(self.step(
+                        setting("Scroll speed", "Multiply the distance of each local scroll through terminal history."),
+                        1..=10,
+                        1,
+                        "×",
+                        |a| &mut a.general.scroll_speed,
+                        cx,
+                    ))
+                    .child(toggle(
+                        setting(
+                            "Right-click pastes",
+                            "Paste instead of opening the terminal menu. When a program handles the mouse, hold Shift for the local action.",
                         ),
-                ),
-            1 => body
-                .child(
-                    group("Appearance")
-                        .child(row("Theme", mode_control))
-                        .child(row("Dark theme", pick(0, "dark-theme")))
-                        .child(row("Light theme", pick(1, "light-theme")))
-                        .child(row(
-                            "Interface font",
-                            Select::new(&self.interface)
-                                .id("interface-font")
-                                .accessibility_label("Interface font"),
-                        ))
-                        .child(row(
-                            "Interface size",
-                            self.size_control(false, appearance.appearance.interface_size, cx),
-                        )),
-                )
-                .child(
-                    group("Terminal")
-                        .child(row(
-                            "Terminal font",
-                            Select::new(&self.terminal)
-                                .id("terminal-font")
-                                .accessibility_label("Terminal font"),
-                        ))
-                        .child(row(
-                            "Terminal size",
-                            self.size_control(true, appearance.terminal.terminal_size, cx),
-                        ))
-                        .child(row("Colors", pick(2, "terminal-theme")))
-                        .child(
-                            div()
-                                .rounded_md()
-                                .px_3()
-                                .py_2()
-                                .mt_1()
-                                .border_1()
-                                .border_color(theme.border)
-                                .bg(colors.background_hsla())
-                                .text_color(colors.foreground_hsla())
-                                .font_family(appearance.terminal.terminal_font.clone())
-                                .text_size(px(f32::from(appearance.terminal.terminal_size)))
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(div().text_color(colors.ansi_hsla(2)).child("$"))
-                                .child("echo ‘Hello, Tuty’")
-                                .child(div().text_color(colors.ansi_hsla(4)).child("Aa  0O  1l")),
+                        |a| &mut a.general.right_click_paste,
+                    ))
+                    .child(toggle(
+                        setting(
+                            "Click workspace row to expand",
+                            "Click the active workspace name to collapse or expand its tabs. The disclosure arrow always works.",
+                        ),
+                        |a| &mut a.general.click_to_expand,
+                    ));
+                let sessions = group("Sessions")
+                    .child(toggle(
+                        setting(
+                            "Confirm before terminating",
+                            "Ask before using Terminate Session. Closing a tab or pane always checks for running processes.",
+                        ),
+                        |a| &mut a.general.confirm_terminate,
+                    ))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(SESSION_HELP));
+                body.child(mouse).child(sessions)
+            }
+            1 => {
+                let appearance_group = group("Appearance")
+                    .child(setting("Theme", "System follows the light or dark appearance of macOS.").row(mode_control))
+                    .child(setting("Dark theme", "The interface palette used in dark mode.").row(pick(0, "dark-theme")))
+                    .child(setting("Light theme", "The interface palette used in light mode.").row(pick(1, "light-theme")))
+                    .child(
+                        setting("Interface font", "The font for menus, controls and workspace labels.")
+                            .row(Select::new(&self.interface).id("interface-font").accessibility_label("Interface font")),
+                    )
+                    .child(self.step(
+                        setting("Interface size", "Adjust text and spacing in the interface. Terminal text has a separate size."),
+                        MIN_SIZE..=MAX_SIZE,
+                        1,
+                        " px",
+                        |a| &mut a.appearance.interface_size,
+                        cx,
+                    ));
+                let terminals = group("Terminal")
+                    .child(
+                        setting("Terminal font", "Choose a monospaced font for the terminal grid.")
+                            .row(Select::new(&self.terminal).id("terminal-font").accessibility_label("Terminal font")),
+                    )
+                    .child(self.step(
+                        setting("Terminal size", "Change the size of terminal cells. Programs receive the updated window size."),
+                        MIN_SIZE..=MAX_SIZE,
+                        1,
+                        " px",
+                        |a| &mut a.terminal.terminal_size,
+                        cx,
+                    ))
+                    .child(
+                        setting(
+                            "Colors",
+                            "Inherit follows the interface theme. Choose a separate palette to keep the same terminal colors.",
                         )
-                        .child(self.step(
-                            "Line height",
-                            100..=200,
-                            5,
-                            "%",
-                            |a| &mut a.terminal.line_height,
-                            cx,
-                        ))
-                        .child(self.step(
-                            "Padding",
-                            0..=32,
-                            1,
-                            " px",
-                            |a| &mut a.terminal.padding,
-                            cx,
-                        ))
-                        .child(row("Cursor", cursor_control))
-                        .child(toggle("Blink cursor", |a| &mut a.terminal.blink)),
-                )
-                .child(
-                    group("Sidebar and panes")
-                        .child(self.step(
-                            "Sidebar font",
-                            10..=22,
-                            1,
-                            " px",
-                            |a| &mut a.appearance.sidebar_size,
-                            cx,
-                        ))
-                        .child(self.step(
-                            "Row height",
-                            22..=40,
-                            2,
-                            " px",
-                            |a| &mut a.appearance.row_height,
-                            cx,
-                        ))
-                        .child(toggle("Bold workspace names", |a| &mut a.appearance.bold))
-                        .child(self.step(
+                        .row(pick(2, "terminal-theme")),
+                    )
+                    .child(
+                        div()
+                            .rounded_md()
+                            .px_3()
+                            .py_2()
+                            .mt_1()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(colors.background_hsla())
+                            .text_color(colors.foreground_hsla())
+                            .font_family(appearance.terminal.terminal_font.clone())
+                            .text_size(px(f32::from(appearance.terminal.terminal_size)))
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(div().text_color(colors.ansi_hsla(2)).child("$"))
+                            .child("echo ‘Hello, Tuty’")
+                            .child(div().text_color(colors.ansi_hsla(4)).child("Aa  0O  1l")),
+                    )
+                    .child(self.step(
+                        setting("Line height", "Adjust space between terminal rows. The minimum depends on the selected font."),
+                        100..=200,
+                        5,
+                        "%",
+                        |a| &mut a.terminal.line_height,
+                        cx,
+                    ))
+                    .child(self.step(
+                        setting("Padding", "Set the space between terminal text and the edge of each pane."),
+                        0..=32,
+                        1,
+                        " px",
+                        |a| &mut a.terminal.padding,
+                        cx,
+                    ))
+                    .child(setting("Cursor", "Auto follows the cursor shape requested by the running program.").row(cursor_control))
+                    .child(toggle(
+                        setting("Blink cursor", "Allow the terminal cursor to blink in the focused pane."),
+                        |a| &mut a.terminal.blink,
+                    ));
+                let sidebar = group("Sidebar and panes")
+                    .child(self.step(
+                        setting("Sidebar font", "Set the size of workspace and tab names."),
+                        10..=22,
+                        1,
+                        " px",
+                        |a| &mut a.appearance.sidebar_size,
+                        cx,
+                    ))
+                    .child(self.step(
+                        setting("Row height", "Set the minimum height of a sidebar row. Large text can make rows taller."),
+                        22..=40,
+                        2,
+                        " px",
+                        |a| &mut a.appearance.row_height,
+                        cx,
+                    ))
+                    .child(toggle(
+                        setting("Bold workspace names", "Use a heavier weight for project names in the sidebar."),
+                        |a| &mut a.appearance.bold,
+                    ))
+                    .child(self.step(
+                        setting(
                             "Dim inactive pane",
-                            0..=80,
-                            5,
-                            "%",
-                            |a| &mut a.appearance.inactive_mute,
-                            cx,
-                        )),
-                ),
-            _ => body
-                .child(
-                    group("Title bar")
-                        .child(toggle("Sidebar toggle", |a| {
-                            &mut a.interface.sidebar_toggle
-                        }))
-                        .child(toggle("Workspace name", |a| {
-                            &mut a.interface.workspace_name
-                        }))
-                        .child(toggle("Session name", |a| &mut a.interface.session_name))
-                        .child(toggle("Split view", |a| &mut a.interface.split))
-                        .child(toggle("Overlay", |a| &mut a.interface.overlay))
-                        .child(toggle("New terminal", |a| &mut a.interface.new_terminal)),
-                )
-                .child(
-                    group("Sidebar")
-                        .child(toggle("New workspace", |a| &mut a.interface.new_workspace))
-                        .child(toggle("New tab", |a| &mut a.interface.new_tab))
-                        .child(toggle("Workspace icons", |a| {
-                            &mut a.interface.workspace_icons
-                        }))
-                        .child(toggle("Session icons", |a| &mut a.interface.session_icons))
-                        .child(toggle("Activity indicators", |a| &mut a.interface.activity))
-                        .child(toggle("Command palette", |a| &mut a.interface.palette)),
-                ),
+                            "Darken the unfocused half of a split. Set to 0% to keep both panes equally bright.",
+                        ),
+                        0..=80,
+                        5,
+                        "%",
+                        |a| &mut a.appearance.inactive_mute,
+                        cx,
+                    ));
+                body.child(appearance_group).child(terminals).child(sidebar)
+            }
+            _ => {
+                let titlebar = group("Title bar")
+                    .child(toggle(
+                        setting(
+                            "Sidebar toggle",
+                            "Show the button above the sidebar. You can also press ⌃⌘S.",
+                        ),
+                        |a| &mut a.interface.sidebar_toggle,
+                    ))
+                    .child(toggle(
+                        setting(
+                            "Workspace name",
+                            "Show the active project name in the title bar.",
+                        ),
+                        |a| &mut a.interface.workspace_name,
+                    ))
+                    .child(toggle(
+                        setting(
+                            "Session name",
+                            "Show the current tab name or live terminal title in the title bar.",
+                        ),
+                        |a| &mut a.interface.session_name,
+                    ))
+                    .child(toggle(
+                        setting(
+                            "Split view",
+                            "Show the button to split a tab or switch between its two panes.",
+                        ),
+                        |a| &mut a.interface.split,
+                    ))
+                    .child(toggle(
+                        setting(
+                            "Overlay",
+                            "Show the button to open or hide the shared workspace overlay.",
+                        ),
+                        |a| &mut a.interface.overlay,
+                    ));
+                let sidebar = group("Sidebar")
+                    .child(toggle(
+                        setting("New workspace", "Show the button to open a project folder in the sidebar."),
+                        |a| &mut a.interface.new_workspace,
+                    ))
+                    .child(toggle(
+                        setting(
+                            "New tab",
+                            "Show terminal options in the sidebar footer and a plus button on hovered workspaces.",
+                        ),
+                        |a| &mut a.interface.new_tab,
+                    ))
+                    .child(toggle(
+                        setting(
+                            "Workspace icons",
+                            "Show project icons beside the disclosure arrows. Click an icon to expand or collapse.",
+                        ),
+                        |a| &mut a.interface.workspace_icons,
+                    ))
+                    .child(toggle(setting("Session icons", "Show terminal and split icons beside tab names."), |a| {
+                        &mut a.interface.session_icons
+                    }))
+                    .child(toggle(
+                        setting(
+                            "Activity indicators",
+                            "Show session status, progress and notifications in the sidebar and overlay.",
+                        ),
+                        |a| &mut a.interface.activity,
+                    ))
+                    .child(toggle(
+                        setting("Command palette", "Show the search button for commands, workspaces and tabs in the sidebar."),
+                        |a| &mut a.interface.palette,
+                    ));
+                body.child(titlebar).child(sidebar)
+            }
         };
         div()
             .id("appearance-settings")
             .test_support()
             .role(Role::Group)
             .aria_label("Settings")
-            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|panel, event: &KeyDownEvent, w, cx| {
+                if let Some(i) = panel.pages.iter().position(|f| f.is_focused(w)) {
+                    let len = panel.pages.len();
+                    panel.page = match event.keystroke.key.as_str() {
+                        "left" => (i + len - 1) % len,
+                        "right" => (i + 1) % len,
+                        _ => return,
+                    };
+                    panel.pages[panel.page].focus(w, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_action(|_: &crate::CloseWindow, window, cx| {
                 window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
             })
@@ -908,15 +999,22 @@ impl Render for Panel {
                         .into_iter()
                         .enumerate()
                         .map(|(i, (label, icon))| {
-                            Button::new(label)
-                                .icon(icon)
-                                .label(label)
-                                .ghost()
-                                .selected(self.page == i)
-                                .on_click(cx.listener(move |panel, _, _, cx| {
-                                    panel.page = i;
-                                    cx.notify();
-                                }))
+                            crate::hint(format!("hint-{label}"), label).child(
+                                Button::new(label)
+                                    .icon(icon)
+                                    .accessibility_label(label)
+                                    .track_focus(&self.pages[i])
+                                    .when(!compact, |b| b.label(label))
+                                    .when(compact, |b| b.small())
+                                    .ghost()
+                                    .selected(self.page == i)
+                                    .aria_selected(self.page == i)
+                                    .on_click(cx.listener(move |panel, _, w, cx| {
+                                        panel.page = i;
+                                        panel.pages[i].focus(w, cx);
+                                        cx.notify();
+                                    })),
+                            )
                         }),
                     ),
             )
@@ -925,8 +1023,8 @@ impl Render for Panel {
                     .id(format!("settings-page-{}", self.page))
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .child(body),
+                    .child(body)
+                    .overflow_y_scrollbar(),
             )
             .children(
                 store
@@ -943,13 +1041,18 @@ impl Render for Panel {
                     .border_color(theme.border)
                     .child(
                         Button::new("reset-appearance")
-                            .label("Reset to Defaults")
+                            .label(if narrow { "Reset" } else { "Reset to Defaults" })
+                            .accessibility_label("Reset to Defaults")
+                            .tooltip("Restore defaults across all settings pages")
+                            .tooltip_show_delay(std::time::Duration::from_millis(500))
                             .ghost()
                             .on_click(cx.listener(|panel, _, w, cx| panel.reset(w, cx))),
                     )
                     .child(
                         Button::new("done-appearance")
                             .label("Done")
+                            .tooltip("Close Settings  Esc")
+                            .tooltip_show_delay(std::time::Duration::from_millis(500))
                             .primary()
                             .on_click(|_, w, cx| {
                                 w.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx)
@@ -966,22 +1069,50 @@ fn section_title(label: &'static str) -> impl IntoElement {
         .child(label)
 }
 
-fn row(label: &'static str, field: impl IntoElement) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(div().w(px(214.)).text_sm().child(label))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(180.))
-                .flex()
-                .justify_end()
-                .child(div().w_full().max_w(px(306.)).child(field)),
-        )
+#[derive(Clone, Copy)]
+struct Setting {
+    label: &'static str,
+    help: &'static str,
+}
+
+fn setting(label: &'static str, help: &'static str) -> Setting {
+    Setting { label, help }
+}
+
+impl Setting {
+    fn id(self) -> String {
+        self.label.to_ascii_lowercase().replace(' ', "-")
+    }
+
+    fn caption(self) -> impl StatefulInteractiveElement + Styled + IntoElement {
+        crate::hint(format!("help-{}", self.id()), self.help)
+            .test_support()
+            .role(Role::Label)
+            .aria_label(self.label)
+            .aria_description(self.help)
+            .min_w_0()
+            .text_sm()
+            .child(self.label)
+    }
+
+    fn row(self, field: impl IntoElement) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(self.caption().w(px(214.)).max_w_full())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(174.))
+                    .max_w_full()
+                    .flex()
+                    .justify_end()
+                    .child(div().w_full().max_w(px(306.)).child(field)),
+            )
+    }
 }
 
 fn font_select(
@@ -1054,4 +1185,22 @@ fn prompt_terminate<V: 'static>(
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::symbol_font;
+
+    #[test]
+    fn icon_fallback_prefers_fixed_width_symbols_and_is_optional() {
+        let mut names = vec!["Menlo".to_string(), "Example Nerd Font Propo".into()];
+        assert_eq!(symbol_font(&names), None);
+        names.push("Example Nerd Font".into());
+        assert_eq!(symbol_font(&names), Some("Example Nerd Font"));
+        names.push("Example Nerd Font Mono".into());
+        assert_eq!(symbol_font(&names), Some("Example Nerd Font Mono"));
+        names.push("Symbols Nerd Font Mono".into());
+        names.reverse();
+        assert_eq!(symbol_font(&names), Some("Symbols Nerd Font Mono"));
+    }
 }

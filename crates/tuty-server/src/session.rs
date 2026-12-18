@@ -23,11 +23,20 @@ pub(super) struct State {
     pub status: Status,
     directory: PathBuf,
 }
+#[derive(PartialEq, Eq)]
+pub(super) enum CloseState {
+    Idle,
+    Busy,
+    /// Input in flight or a shell still drawing its prompt.
+    Recheck,
+}
+
 pub(super) struct Session {
     pub id: SessionId,
     pub pid: u32,
     pub target: EventTarget,
     pub state: Arc<Mutex<State>>,
+    interactive: bool,
     tx: SyncSender<Action>,
     stop: Arc<AtomicBool>,
     input_bytes: Arc<AtomicUsize>,
@@ -162,6 +171,13 @@ impl Session {
             id,
             pid,
             target,
+            // A shell invoked with a script or -c can itself be the job.
+            interactive: create.args.iter().all(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "-i" | "-l" | "--login" | "-f" | "--no-config" | "--norc" | "--noprofile"
+                )
+            }),
             state,
             tx,
             stop,
@@ -205,6 +221,17 @@ impl Session {
             .unwrap_or_else(|e| e.into_inner())
             .status
             .clone()
+    }
+    pub fn close_state(&self) -> CloseState {
+        if !matches!(self.status(), Status::Running) {
+            CloseState::Idle
+        } else if !self.interactive {
+            CloseState::Busy
+        } else if self.input_bytes.load(Ordering::Acquire) > 0 {
+            CloseState::Recheck
+        } else {
+            pty::close_state(self.pid)
+        }
     }
     pub fn text(&self, offset: usize) -> String {
         self.state

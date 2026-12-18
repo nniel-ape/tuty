@@ -32,6 +32,9 @@ def main():
         project = root / "Project"
         project.mkdir()
         workspace = cli("workspace", "create", str(project), json_result=True)
+        cli("workspace", "rename", workspace, "Project alias")
+        renamed = cli("tree", json_result=True)["tree"]["workspaces"][0]
+        assert renamed["name"] == "Project alias" and Path(renamed["root"]).samefile(project)
         other = cli("tab", "new", "--workspace", workspace, "--name", "Shell", json_result=True)
         build = cli("terminal", "run", "printf 'HEADLESS_BUILD\n'; exec /bin/sh", "--workspace", workspace,
                     "--name", "Build", json_result=True)

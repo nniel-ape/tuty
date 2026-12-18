@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 5;
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT: usize = 64 * 1024;
 
@@ -44,8 +44,8 @@ pub use automation::{
     Activity, ActivityUpdate, CommandList, Event, EventBatch, EventKind, EventTarget, UserCommand,
 };
 pub use workspace::{
-    Launch, LaunchInfo, Layout, LayoutAction, Placement, SurfaceId, SurfaceInfo, Tab, TabId, Tree,
-    Workspace, WorkspaceId,
+    CloseTarget, Launch, LaunchInfo, Layout, LayoutAction, Placement, SurfaceId, SurfaceInfo, Tab,
+    TabId, Tree, Workspace, WorkspaceId,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -313,6 +313,10 @@ pub enum Request {
         activity_revision: Option<u64>,
     },
     Layout(LayoutAction),
+    CloseTerminals {
+        target: CloseTarget,
+        confirmed: bool,
+    },
     Launch(Launch),
     EnsureMainTab {
         workspace: WorkspaceId,
@@ -355,9 +359,16 @@ pub enum Request {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "result", content = "value", rename_all = "snake_case")]
 pub enum Response {
-    Hello { version: u32, server: Uuid },
+    Hello {
+        version: u32,
+        server: Uuid,
+    },
     Created(SessionInfo),
     Layout(Layout),
+    ConfirmClose {
+        target: CloseTarget,
+        busy: Vec<SessionId>,
+    },
     Workspace(WorkspaceId),
     Launched(LaunchInfo),
     EventBatch(EventBatch),
@@ -367,7 +378,10 @@ pub enum Response {
     Text(String),
     Unchanged,
     Ok,
-    Error { code: ErrorCode, message: String },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

@@ -58,7 +58,10 @@ fn launch(client: &mut Client, workspace: WorkspaceId, placement: Placement) -> 
 fn live_surface(layout: &Layout, surface: SurfaceId) -> tuty_protocol::SessionId {
     layout.surface(surface).unwrap().session.unwrap()
 }
-async fn serve(socket: &Path, workflow: impl FnOnce(&Path) + Send + 'static) {
+async fn serve<T: Send + 'static>(
+    socket: &Path,
+    workflow: impl FnOnce(&Path) -> T + Send + 'static,
+) -> T {
     let socket = socket.to_path_buf();
     std::fs::set_permissions(
         socket.parent().unwrap(),
@@ -73,7 +76,7 @@ async fn serve(socket: &Path, workflow: impl FnOnce(&Path) + Send + 'static) {
     let result = tokio::task::spawn_blocking(move || workflow(&socket)).await;
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
-    result.unwrap();
+    result.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -493,6 +496,282 @@ async fn whole_tab_moves_preserve_split_and_detach_both_panes_on_close() {
                 && session.pid == saved.pid
                 && session.status == Status::Running));
         }
+    })
+    .await;
+}
+fn status(client: &mut Client, id: tuty_protocol::SessionId) -> Status {
+    let Response::Sessions(sessions) = client.request(Request::List).unwrap() else {
+        panic!("expected sessions");
+    };
+    sessions
+        .into_iter()
+        .find(|info| info.id == id)
+        .unwrap()
+        .status
+}
+
+fn wait_exit(client: &mut Client, id: tuty_protocol::SessionId) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match status(client, id) {
+            Status::Exited { .. } => return,
+            Status::Running if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            other => panic!("expected {id} to exit, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_a_split_checks_all_jobs_and_removes_only_that_tab_on_restart() {
+    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = runtime.path().join("control.sock");
+    let survivor = serve(&socket, move |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let workspace = workspace(&mut client, socket.parent().unwrap());
+        let left = launch(&mut client, workspace, Placement::Tab);
+        let tab = tree(&mut client)
+            .tree
+            .active_workspace()
+            .unwrap()
+            .active_tab
+            .unwrap();
+        let right = launch(&mut client, workspace, Placement::Right { tab });
+        let other = launch(&mut client, workspace, Placement::Tab);
+
+        // A foreground job in a hidden split protects the whole tab, including
+        // its idle sibling, until the user expressly confirms.
+        type_line(
+            &mut client,
+            right.session.id,
+            "sh -c 'printf \"JOB_%s\\n\" READY; exec sleep 15'",
+        );
+        wait_text(&mut client, right.session.id, "JOB_READY");
+        let before = tree(&mut client);
+        let target = before.close_target(workspace, tab, None).unwrap();
+        let reply = client
+            .request(Request::CloseTerminals {
+                target: target.clone(),
+                confirmed: false,
+            })
+            .unwrap();
+        assert!(
+            matches!(reply, Response::ConfirmClose {target: ref echoed, busy}
+            if *echoed == target && busy == [right.session.id])
+        );
+        assert_eq!(tree(&mut client).tree.revision, before.tree.revision);
+        for id in [left.session.id, right.session.id, other.session.id] {
+            assert!(matches!(status(&mut client, id), Status::Running));
+        }
+        let Response::Layout(after) = client
+            .request(Request::CloseTerminals {
+                target,
+                confirmed: true,
+            })
+            .unwrap()
+        else {
+            panic!("expected a committed close");
+        };
+        assert_eq!(after.surfaces.len(), 1);
+        assert_eq!(live_surface(&after, other.surface), other.session.id);
+        wait_exit(&mut client, left.session.id);
+        wait_exit(&mut client, right.session.id);
+        assert!(matches!(
+            status(&mut client, other.session.id),
+            Status::Running
+        ));
+        other.surface
+    })
+    .await;
+    serve(&socket, move |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let after = tree(&mut client);
+        assert_eq!(after.surfaces.len(), 1);
+        assert_eq!(after.surfaces[0].id, survivor);
+        assert_eq!(after.surfaces[0].session, None);
+    })
+    .await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_rechecks_prompt_helpers_without_ignoring_long_running_work() {
+    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = runtime.path().join("control.sock");
+    serve(&socket, move |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let workspace = workspace(&mut client, socket.parent().unwrap());
+        for duration in ["0.12", "15"] {
+            let shell = launch(&mut client, workspace, Placement::Tab);
+            let layout = tree(&mut client);
+            let tab = layout.tree.active_workspace().unwrap().active_tab.unwrap();
+            let target = layout.close_target(workspace, tab, None).unwrap();
+            // Prompt renderers run in the shell's process group. Disable job
+            // control to reproduce that shape without any user shell config.
+            type_line(&mut client, shell.session.id,
+                &format!("set +m; sleep {duration} & printf 'HELPER_%s\\n' STARTED"));
+            wait_text(&mut client, shell.session.id, "HELPER_STARTED");
+            let response = client.request(Request::CloseTerminals {
+                target: target.clone(), confirmed: false,
+            }).unwrap();
+            if duration == "0.12" {
+                assert!(matches!(response, Response::Layout(_)));
+            } else {
+                assert!(matches!(response, Response::ConfirmClose {busy, ..} if busy == [shell.session.id]));
+                client.request(Request::CloseTerminals { target, confirmed: true }).unwrap();
+            }
+            wait_exit(&mut client, shell.session.id);
+        }
+    }).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_pane_closes_at_once_and_a_background_job_requires_confirmation() {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = runtime.path().join("control.sock");
+    serve(&socket, move |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let workspace = workspace(&mut client, socket.parent().unwrap());
+        let left = launch(&mut client, workspace, Placement::Tab);
+        let tab = tree(&mut client)
+            .tree
+            .active_workspace()
+            .unwrap()
+            .active_tab
+            .unwrap();
+        let right = launch(&mut client, workspace, Placement::Right { tab });
+        type_line(&mut client, left.session.id, "printf 'SHELL_%s\\n' READY");
+        wait_text(&mut client, left.session.id, "SHELL_READY");
+        type_line(
+            &mut client,
+            right.session.id,
+            "sleep 15 & echo $! > bg.pid; printf 'JOB_%s\\n' READY",
+        );
+        wait_text(&mut client, right.session.id, "JOB_READY");
+        let pid = Pid::from_raw(
+            std::fs::read_to_string(socket.with_file_name("bg.pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+        );
+        let pane = tree(&mut client)
+            .close_target(workspace, tab, Some(left.surface))
+            .unwrap();
+        let Response::Layout(after) = client
+            .request(Request::CloseTerminals {
+                target: pane,
+                confirmed: false,
+            })
+            .unwrap()
+        else {
+            panic!("idle shell should close without a prompt");
+        };
+        wait_exit(&mut client, left.session.id);
+        assert_eq!(
+            after.tree.active_workspace().unwrap().focused(),
+            Some(right.surface)
+        );
+        let target = after.close_target(workspace, tab, None).unwrap();
+        let reply = client
+            .request(Request::CloseTerminals {
+                target: target.clone(),
+                confirmed: false,
+            })
+            .unwrap();
+        assert!(matches!(reply, Response::ConfirmClose { busy, .. } if busy == [right.session.id]));
+        kill(pid, None).expect("background job must survive a canceled close");
+        client
+            .request(Request::CloseTerminals {
+                target,
+                confirmed: true,
+            })
+            .unwrap();
+        wait_exit(&mut client, right.session.id);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while kill(pid, None) != Err(Errno::ESRCH) {
+            assert!(
+                Instant::now() < deadline,
+                "background job survived a confirmed close"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_rejects_replaced_sessions_and_failed_saves_without_stopping_jobs() {
+    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = runtime.path().join("control.sock");
+    serve(&socket, move |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let workspace = workspace(&mut client, socket.parent().unwrap());
+        let shell = launch(&mut client, workspace, Placement::Overlay);
+        let before = tree(&mut client);
+        let tab = before.tree.active_workspace().unwrap().overlay_tab.unwrap();
+        let stale = before.close_target(workspace, tab, None).unwrap();
+        client
+            .request(Request::Terminate {
+                id: shell.session.id,
+            })
+            .unwrap();
+        let Response::Launched(new) = client
+            .request(Request::Restore {
+                surface: shell.surface,
+            })
+            .unwrap()
+        else {
+            panic!("expected replacement session");
+        };
+        assert!(
+            client
+                .request(Request::CloseTerminals {
+                    target: stale,
+                    confirmed: true
+                })
+                .is_err()
+        );
+        let current = tree(&mut client);
+        assert_eq!(live_surface(&current, shell.surface), new.session.id);
+        let target = current.close_target(workspace, tab, None).unwrap();
+        // An existing directory cannot be replaced with a layout file.
+        let path = socket.with_file_name("layout.json");
+        let backup = path.with_extension("backup");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let result = client.request(Request::CloseTerminals {
+            target,
+            confirmed: true,
+        });
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(backup, path).unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("save workspace layout")
+        );
+        assert_eq!(
+            live_surface(&tree(&mut client), shell.surface),
+            new.session.id
+        );
+        type_line(&mut client, new.session.id, "printf 'STILL_%s\\n' ALIVE");
+        wait_text(&mut client, new.session.id, "STILL_ALIVE");
+        type_line(&mut client, new.session.id, "exit");
+        wait_exit(&mut client, new.session.id);
+        let target = current.close_target(workspace, tab, None).unwrap();
+        let reply = client
+            .request(Request::CloseTerminals {
+                target,
+                confirmed: false,
+            })
+            .unwrap();
+        assert!(matches!(reply, Response::Layout(layout) if layout.surfaces.is_empty()));
     })
     .await;
 }

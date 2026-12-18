@@ -10,7 +10,8 @@ use std::{
 };
 use tuty_client::{Client, RemoteError};
 use tuty_protocol::{
-    CommandList, Layout, LayoutAction, Request, Response, SessionId, SurfaceId, WorkspaceId,
+    CloseTarget, CommandList, Layout, LayoutAction, Request, Response, SessionId, SurfaceId,
+    WorkspaceId,
 };
 
 pub(super) enum Command {
@@ -33,6 +34,7 @@ pub(super) struct Update {
     pub message: Option<String>,
     pub navigation: Option<u64>,
     pub commands: Option<CommandList>,
+    pub confirm_close: Option<(CloseTarget, Vec<SessionId>)>,
     pub restores: Option<HashMap<SurfaceId, ShellRestore>>,
 }
 
@@ -205,6 +207,12 @@ impl Worker {
         }
         match response {
             Response::Layout(layout) => self.prepare_layout(layout)?,
+            Response::ConfirmClose { target, busy } => {
+                self.update
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .confirm_close = Some((target, busy));
+            }
             Response::Commands(commands) => {
                 self.commands_revision = Some(commands.revision);
                 self.update

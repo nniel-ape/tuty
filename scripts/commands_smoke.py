@@ -86,9 +86,10 @@ args = [{json.dumps(str(hook))}]
         config.write_text(original + '\n[[commands]]\nid="user.print-root"\ntitle="Duplicate"\nprogram="/bin/pwd"\n')
         assert "duplicate command" in cli("reload-config", invalid=True)
         assert cli("commands", json_result=True) == commands
-        config.write_text(original.replace("cmd-shift-r", "secondary-q"))
-        assert "conflicts" in cli("reload-config", invalid=True)
-        assert cli("commands", json_result=True) == commands
+        for chord in ("secondary-q", "cmd-a", "cmd-alt-left", "cmd-ctrl-s"):
+            config.write_text(original.replace("cmd-shift-r", chord))
+            assert "conflicts" in cli("reload-config", invalid=True)
+            assert cli("commands", json_result=True) == commands
         config.write_text(original)
         assert cli("reload-config", json_result=True)["revision"] == commands["revision"] + 1
         launched = cli("run", "user.print-root", "--workspace", alpha, json_result=True)
@@ -101,7 +102,10 @@ args = [{json.dumps(str(hook))}]
         cli("terminal", "run", "true", "--workspace", beta)
         cli("workspace", "select", alpha)
         window = Window(root, None)
-        until(lambda: window.command('find label:"Commands  cmd-shift-l"')["elements"])
+        until(lambda: window.command("find id:open-palette")["elements"])
+        window.command("move id:open-palette")
+        until(lambda: any(element["label"] == "Command Palette  ⇧⌘L"
+                          for element in window.command("find id:hint-content")["elements"]))
         old = sessions()
         window.command("key cmd-shift-p")
         assert not window.command("find role:textinput within=command-palette")["elements"]

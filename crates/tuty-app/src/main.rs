@@ -17,18 +17,9 @@ struct Options {
     #[arg(long)]
     session: Option<SessionId>,
 }
-actions!(
-    tuty,
-    [
-        Quit,
-        CloseWindow,
-        Copy,
-        Paste,
-        NewSession,
-        Reconnect,
-        Terminate
-    ]
-);
+actions!(tuty, [Quit, CloseWindow]);
+use gpui_kit::component::input::{Copy, Paste, SelectAll as SelectScreen};
+use workspace::{NewTab as NewSession, Reconnect, Terminate};
 // Keep native verification windows off the desktop. GPUI still renders
 // their frames on demand through the debug driver.
 fn background_test() -> bool {
@@ -54,10 +45,10 @@ fn main() -> Result<()> {
         init(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-,", settings::OpenSettings, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-c", Copy, Some("Terminal")),
             KeyBinding::new("cmd-v", Paste, Some("Terminal")),
+            KeyBinding::new("cmd-a", SelectScreen, Some("Terminal")),
         ]);
         workspace::bind(cx);
         cx.on_action(|_: &Quit, cx| settings::quit(cx));
@@ -67,31 +58,7 @@ fn main() -> Result<()> {
             }
         })
         .detach();
-        cx.set_menus(vec![
-            Menu {
-                disabled: false,
-                name: "Tuty".into(),
-                items: vec![
-                    MenuItem::action("Settings…", settings::OpenSettings),
-                    MenuItem::separator(),
-                    MenuItem::action("Open Project…", workspace::OpenProject),
-                    MenuItem::action("New Session", NewSession),
-                    MenuItem::action("Command Palette", workspace::OpenPalette),
-                    MenuItem::action("Reconnect", Reconnect),
-                    MenuItem::separator(),
-                    MenuItem::action("Close Window", CloseWindow),
-                    MenuItem::action("Quit Tuty", Quit),
-                ],
-            },
-            Menu {
-                disabled: false,
-                name: "Edit".into(),
-                items: vec![
-                    MenuItem::action("Copy", Copy),
-                    MenuItem::action("Paste", Paste),
-                ],
-            },
-        ]);
+        cx.set_menus(workspace::menus(options.session.is_some()));
         open_window(
             WindowOptions {
                 show: !background_test(),
@@ -104,10 +71,11 @@ fn main() -> Result<()> {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Tuty".into()),
                     appears_transparent: options.session.is_none(),
-                    traffic_light_position: options
-                        .session
-                        .is_none()
-                        .then(|| point(px(12.), px(10.))),
+                    traffic_light_position: options.session.is_none().then(|| {
+                        // Center the 14 pt macOS buttons above the title bar's 1 pt rule.
+                        let top = (workspace::TITLE_BAR_HEIGHT - 1. - 14.) / 2.;
+                        point(px(12.), px(top))
+                    }),
                 }),
                 ..Default::default()
             },
@@ -144,21 +112,35 @@ struct AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_rem_size(px(settings::current(cx).appearance.interface_size.into()));
+        settings::fit_controls(window, cx);
         div()
             .size_full()
-            .on_action(cx.listener(|view, _: &settings::OpenSettings, window, cx| {
-                if settings::is_open(window, cx) {
-                    return;
-                }
-                let workspace = view.workspace.clone();
-                if let Some(workspace) = &workspace {
-                    workspace.update(cx, |view, cx| view.prepare_settings(window, cx));
-                }
-                settings::show(workspace.as_ref().map(Entity::downgrade), window, cx);
-            }))
+            .on_action(
+                cx.listener(|view, _: &workspace::OpenSettings, window, cx| {
+                    if settings::is_open(window, cx) {
+                        return;
+                    }
+                    let workspace = view.workspace.clone();
+                    if let Some(workspace) = &workspace {
+                        workspace.update(cx, |view, cx| view.prepare_settings(window, cx));
+                    }
+                    settings::show(workspace.as_ref().map(Entity::downgrade), window, cx);
+                }),
+            )
             .child(self.content.clone())
     }
+}
+
+fn fit_menu(
+    menu: gpui_kit::component::menu::PopupMenu,
+    window: &Window,
+) -> gpui_kit::component::menu::PopupMenu {
+    let viewport = window.viewport_size();
+    let max_width = (viewport.width - px(16.)).clamp(px(84.), px(520.));
+    menu.min_w(px(212.).min(max_width))
+        .max_w(max_width)
+        .max_h((viewport.height - px(16.)).max(px(64.)))
+        .scrollable(true)
 }
 
 // Each control owns its delay. The shared component overlay otherwise slides
@@ -169,6 +151,16 @@ fn hint(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Di
         .id(id)
         .tooltip_show_delay(std::time::Duration::from_millis(500))
         .tooltip(move |w, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
+            let content = label.clone();
+            gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+                div()
+                    .id("hint-content")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(content.clone())
+                    .child(content.clone())
+            })
+            .max_w((w.viewport_size().width - px(36.)).clamp(px(84.), px(460.)))
+            .build(w, cx)
         })
 }

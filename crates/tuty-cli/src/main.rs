@@ -84,6 +84,10 @@ enum WorkspaceOperation {
     Select {
         id: WorkspaceId,
     },
+    Rename {
+        id: WorkspaceId,
+        name: String,
+    },
     Close {
         id: WorkspaceId,
     },
@@ -242,6 +246,10 @@ fn main() -> Result<()> {
                 WorkspaceOperation::Select { id } => {
                     LayoutAction::ActivateWorkspace { workspace: id }
                 }
+                WorkspaceOperation::Rename {
+                    id: workspace,
+                    name,
+                } => LayoutAction::RenameWorkspace { workspace, name },
                 WorkspaceOperation::Close { id } => LayoutAction::CloseWorkspace { workspace: id },
             };
             let created = matches!(action, LayoutAction::CreateWorkspace { .. });

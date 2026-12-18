@@ -16,8 +16,11 @@ struct DragLabel(String);
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .max_w(px(280.))
+            .truncate()
+            .bg(cx.theme().popover)
+            .shadow_md()
+            .text_color(cx.theme().popover_foreground)
             .border_1()
             .border_color(cx.theme().border)
             .rounded_md()
@@ -114,31 +117,20 @@ impl WorkspaceView {
                 .flex_shrink_0()
                 .rounded_md()
                 .border_1()
-                .border_color(cx.theme().border)
+                .bg(cx.theme().list_active)
+                .border_color(cx.theme().primary)
                 .px_2()
                 .text_sm()
                 .child(label)
-                .drag_over::<TabDrag>(|style, _, _, cx| style.border_color(cx.theme().primary))
+                .drag_over::<TabDrag>(|style, _, _, cx| {
+                    style
+                        .bg(cx.theme().primary)
+                        .text_color(cx.theme().button_primary_foreground)
+                })
                 .on_drop(cx.listener(|view, drag: &TabDrag, window, cx| {
                     view.move_tab(*drag, !drag.overlay, None, false, window, cx);
                 })),
         )
-    }
-
-    pub(super) fn close_tab(
-        &mut self,
-        source: TabDrag,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.navigate(
-            Request::Layout(LayoutAction::CloseTab {
-                workspace: source.workspace,
-                tab: source.tab,
-            }),
-            window,
-            cx,
-        );
     }
 
     pub(super) fn move_tab(

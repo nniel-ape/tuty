@@ -21,5 +21,6 @@ cargo build --workspace --locked --features tuty-app/ui-driver
 python3 -B scripts/smoke.py "$@"
 python3 -B scripts/terminal_load.py
 python3 -B scripts/workspace_smoke.py
+python3 -B scripts/interaction_smoke.py
 python3 -B scripts/automation_smoke.py
 python3 -B scripts/commands_smoke.py

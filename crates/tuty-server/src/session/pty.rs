@@ -1,5 +1,5 @@
-//! Unix process boundary. Descriptor duplication is the only unsafe operation here.
-use super::State;
+//! Unix process boundary for PTY descriptors and process inspection.
+use super::{CloseState, State};
 use anyhow::{Context, Result};
 use nix::{
     errno::Errno,
@@ -18,6 +18,110 @@ use std::{
     time::{Duration, Instant},
 };
 use tuty_protocol::{Create, EventTarget, Size};
+
+/// Only a recognized interactive shell in control of its own terminal with
+/// no foreground or background children can close without prompting. Never
+/// inspect command lines or screen contents to infer activity.
+#[cfg(target_os = "macos")]
+pub(super) fn close_state(pid: u32) -> CloseState {
+    use nix::libc::{PROC_PIDTASKALLINFO, SRUN, SSLEEP, proc_pidinfo, proc_taskallinfo};
+    let mut info = std::mem::MaybeUninit::<proc_taskallinfo>::uninit();
+    let size = std::mem::size_of::<proc_taskallinfo>() as i32;
+    // SAFETY: this buffer has the alignment and length required by PROC_PIDTASKALLINFO.
+    let copied = unsafe {
+        proc_pidinfo(
+            pid as i32,
+            PROC_PIDTASKALLINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if copied != size {
+        return CloseState::Busy;
+    }
+    // SAFETY: a complete result initialized the C structure.
+    let task = unsafe { info.assume_init() };
+    let info = task.pbsd;
+    if info.pbi_pid != pid
+        || info.pbi_pgid != pid
+        || info.e_tpgid != pid
+        || !matches!(info.pbi_status, SRUN | SSLEEP)
+    {
+        return CloseState::Busy;
+    }
+    let name = info.pbi_comm.map(|byte| byte as u8);
+    let name = name.split(|&byte| byte == 0).next().unwrap_or_default();
+    if !matches!(
+        name,
+        b"sh" | b"zsh" | b"bash" | b"fish" | b"dash" | b"ksh" | b"tcsh" | b"csh"
+    ) {
+        return CloseState::Busy;
+    }
+    let Some(children) = children(pid) else {
+        return CloseState::Busy;
+    };
+    if children.is_empty() && task.ptinfo.pti_numrunning == 0 {
+        return CloseState::Idle;
+    }
+    // A job in a separate process group is active even when the shell
+    // owns the foreground. Short prompt helpers often share its group.
+    let shell = Pid::from_raw(pid as i32);
+    if children.into_iter().any(|id| {
+        id > 1 && nix::unistd::getpgid(Some(Pid::from_raw(id))).is_ok_and(|group| group != shell)
+    }) {
+        CloseState::Busy
+    } else {
+        CloseState::Recheck
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn children(pid: u32) -> Option<Vec<i32>> {
+    let mut pids = vec![0i32; 16];
+    loop {
+        // SAFETY: libproc writes PIDs up to the supplied buffer size in bytes.
+        // proc_listchildpids returns the number of PIDs, or -1 on error.
+        let count = unsafe {
+            nix::libc::proc_listchildpids(
+                pid as i32,
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(pids.as_slice()) as i32,
+            )
+        };
+        let count = usize::try_from(count).ok()?;
+        if count < pids.len() || pids.len() >= 65536 {
+            pids.truncate(count);
+            return Some(pids);
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+}
+
+/// Job control gives background pipelines their own process groups. Restrict
+/// signals to jobs in this PTY's session, leaving independent daemons alone.
+#[cfg(target_os = "macos")]
+fn stop_jobs(pid: Pid) {
+    use nix::unistd::{getpgid, getsid};
+    for child in children(pid.as_raw() as u32).unwrap_or_default() {
+        if child <= 1 {
+            continue;
+        }
+        let child = Pid::from_raw(child);
+        if let Ok(group) = getpgid(Some(child))
+            && group.as_raw() > 1
+            && group != pid
+            && getsid(Some(child)) == Ok(pid)
+        {
+            let _ = killpg(group, Signal::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn close_state(_: u32) -> CloseState {
+    CloseState::Busy
+}
 
 pub(super) struct Process {
     pub pid: u32,
@@ -154,6 +258,8 @@ impl Process {
     pub fn terminate(&mut self) -> Result<u32> {
         let deadline = Instant::now() + Duration::from_secs(1);
         let pid = Pid::from_raw(self.pid as i32);
+        #[cfg(target_os = "macos")]
+        stop_jobs(pid);
         loop {
             // Signal before reaping so this PID cannot be reused between the two operations.
             if let Some(group) = self

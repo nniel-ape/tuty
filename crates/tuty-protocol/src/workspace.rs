@@ -52,7 +52,7 @@ impl Workspace {
 pub struct Tab {
     pub id: TabId,
     pub name: String,
-    /// Only unnamed launches follow the focused terminal's title.
+    /// Follow the focused terminal's title, falling back to the stored name.
     #[serde(default)]
     pub automatic_title: bool,
     pub left: SurfaceId,
@@ -81,7 +81,43 @@ impl Layout {
     pub fn surface(&self, id: SurfaceId) -> Option<&SurfaceInfo> {
         self.surfaces.iter().find(|surface| surface.id == id)
     }
+
+    /// Capture every binding before a destructive command leaves the UI.
+    /// A dormant pane has a surface but no live process to stop.
+    pub fn close_target(
+        &self,
+        workspace: WorkspaceId,
+        tab: TabId,
+        pane: Option<SurfaceId>,
+    ) -> Option<CloseTarget> {
+        let project = self.tree.workspace(workspace)?;
+        let row = project.tabs().find(|item| item.id == tab)?;
+        let bindings = row
+            .surfaces()
+            .filter(|&id| pane.is_none_or(|only| only == id))
+            .map(|id| Some((id, self.surface(id)?.session)))
+            .collect::<Option<Vec<_>>>()?;
+        (!bindings.is_empty()).then_some(CloseTarget {
+            workspace,
+            tab,
+            pane,
+            bindings,
+            overlay: project.overlay.iter().any(|item| item.id == tab),
+        })
+    }
 }
+
+/// A pending close is valid only for the same placement and process IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CloseTarget {
+    pub workspace: WorkspaceId,
+    pub tab: TabId,
+    pub overlay: bool,
+    /// None means the entire tab, including both sides of a split.
+    pub pane: Option<SurfaceId>,
+    pub bindings: Vec<(SurfaceId, Option<SessionId>)>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SurfaceInfo {
     pub id: SurfaceId,
@@ -109,6 +145,10 @@ pub enum LayoutAction {
     },
     CloseWorkspace {
         workspace: WorkspaceId,
+    },
+    RenameWorkspace {
+        workspace: WorkspaceId,
+        name: String,
     },
     ActivateWorkspace {
         workspace: WorkspaceId,
@@ -147,6 +187,9 @@ pub enum LayoutAction {
     RenameTab {
         tab: TabId,
         name: String,
+    },
+    UseTerminalTitle {
+        tab: TabId,
     },
     Close {
         surface: SurfaceId,

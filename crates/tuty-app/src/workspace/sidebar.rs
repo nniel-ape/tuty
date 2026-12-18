@@ -1,87 +1,180 @@
-use super::{Builtin, LayoutAction, Request, TabDrag, WorkspaceView};
+//! Sidebar rows and the overlay strip share tab identity, actions and feedback.
+use super::{
+    Builtin, Divider, DividerDrag, LayoutAction, Origin, Request, TabDrag, WorkspaceView,
+    menus::MenuFor,
+};
 use crate::settings;
-use gpui_kit::assets::IconName;
 use gpui_kit::{
-    base::Selectable,
+    assets::IconName,
     component::{
-        ActiveTheme, Icon, Sizable,
-        button::{Button, ButtonVariants},
+        ActiveTheme, Disableable, Icon, Sizable,
+        menu::{ContextMenuExt, DropdownMenu},
+        scroll::ScrollableElement,
     },
     prelude::FluentBuilder,
     *,
 };
-use tuty_protocol::{Placement, Tab, Workspace};
+use tuty_protocol::{Activity, Tab, Workspace, WorkspaceId};
 
 impl WorkspaceView {
-    pub(super) fn sidebar(&self, viewport: Pixels, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn sidebar_allowed(&self, window: &Window) -> bool {
+        !self.active().is_some_and(|item| item.overlay_visible)
+            && window.viewport_size().width >= px(350.)
+    }
+
+    /// The title bar and workspace must project the same width, including
+    /// the live drag preview and the point where it snaps shut.
+    pub(super) fn sidebar_extent(&self, window: &Window) -> Option<Pixels> {
+        if self.sidebar_hidden || !self.sidebar_allowed(window) {
+            return None;
+        }
+        let width = match self.divider_preview() {
+            Some(Divider::Sidebar { width }) => width,
+            _ => self.sidebar_width,
+        };
+        (width > 0.).then(|| px(width).min(window.viewport_size().width - px(200.)))
+    }
+
+    pub(super) fn set_expanded(&mut self, id: WorkspaceId, expanded: bool, cx: &mut Context<Self>) {
+        self.pending_fold = None;
+        if expanded {
+            self.expanded.insert(id);
+        } else {
+            self.expanded.remove(&id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn reveal_active(&self) {
+        self.reveal(self.origin());
+    }
+
+    /// The scroll handle addresses direct children. A tab and its status lines
+    /// form one row so progress updates cannot change the index of a later tab.
+    pub(super) fn reveal(&self, target: Origin) {
+        let Some(layout) = &self.layout else { return };
+        let mut index = 0;
+        for workspace in &layout.tree.workspaces {
+            let expanded = self.expanded.contains(&workspace.id);
+            if Some(workspace.id) == target.workspace {
+                if target.overlay {
+                    if let Some(i) = workspace
+                        .overlay
+                        .iter()
+                        .position(|tab| Some(tab.id) == target.tab)
+                    {
+                        self.overlay_scroll.scroll_to_item(i);
+                    }
+                } else {
+                    if expanded
+                        && let Some(i) = workspace
+                            .tabs
+                            .iter()
+                            .position(|tab| Some(tab.id) == target.tab)
+                        && (i != 0 || self.sidebar_scroll.top_item() <= index)
+                    {
+                        index += i + 1;
+                    }
+                    self.sidebar_scroll.scroll_to_item(index);
+                }
+                return;
+            }
+            index += 1 + if expanded { workspace.tabs.len() } else { 0 };
+        }
+    }
+
+    pub(super) fn sidebar(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let active = self.active().map(|workspace| workspace.id);
         let opts = &settings::current(cx).interface;
+        let mut rows = Vec::new();
+        if let Some(layout) = &self.layout {
+            for workspace in &layout.tree.workspaces {
+                let active = Some(workspace.id) == layout.tree.active;
+                rows.push(self.workspace_row(workspace, active, cx).into_any_element());
+                if self.expanded.contains(&workspace.id) {
+                    for tab in &workspace.tabs {
+                        let source = TabDrag {
+                            workspace: workspace.id,
+                            tab: tab.id,
+                            overlay: false,
+                        };
+                        let selected = active
+                            && !workspace.overlay_visible
+                            && workspace.active_tab == Some(tab.id);
+                        rows.push(self.tab_row(source, tab, selected, cx));
+                    }
+                }
+            }
+        }
+        let menu = self.menu_for(MenuFor::Window, self.origin(), cx);
         div()
             .relative()
-            .w(px(self.sidebar_width).min(viewport - px(200.)))
+            .w(width)
             .h_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(theme.sidebar)
+            .text_color(theme.sidebar_foreground)
             .border_r_1()
-            .border_color(theme.border)
+            .border_color(theme.sidebar_border)
             .child(
                 div()
                     .id("workspace-list")
+                    .test_support()
+                    .role(Role::Tree)
+                    .aria_label("Workspaces")
                     .min_h_0()
                     .flex_1()
                     .overflow_y_scroll()
-                    .p_2()
-                    .children(
-                        self.layout
-                            .iter()
-                            .flat_map(|layout| &layout.tree.workspaces)
-                            .map(|item| self.workspace_branch(item, active == Some(item.id), cx)),
-                    ),
+                    .track_scroll(&self.sidebar_scroll)
+                    .px(px(8.))
+                    .py_1()
+                    .children(rows)
+                    .vertical_scrollbar(&self.sidebar_scroll)
+                    .context_menu(menu)
+                    .occlude(true),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .p_1()
+                    .gap(px(4.))
+                    .p(px(4.))
+                    .flex_shrink_0()
                     .border_t_1()
-                    .border_color(theme.border)
+                    .border_color(theme.sidebar_border)
                     .children(opts.new_workspace.then(|| {
                         self.tool(
                             "open-project",
                             IconName::FolderPlus,
-                            "Open project  ⌘O",
+                            "Open Project…",
                             Builtin::OpenProject,
                             cx,
                         )
                     }))
                     .children(opts.new_tab.then(|| {
-                        self.tool(
-                            "new-tab",
-                            IconName::Plus,
-                            "New terminal tab  ⌘T",
-                            Builtin::NewTab,
-                            cx,
+                        self.hint("hint-new-tab", "New terminal options").child(
+                            super::icon_button("new-tab")
+                                .icon(Icon::new(IconName::Plus))
+                                .accessibility_label("New terminal options")
+                                .disabled(!self.available(Builtin::NewTab, cx))
+                                .dropdown_menu_with_anchor(
+                                    Anchor::BottomLeft,
+                                    self.menu_for(MenuFor::New, self.origin(), cx),
+                                ),
                         )
                     }))
                     .child(div().flex_1())
                     .children(opts.palette.then(|| {
-                        crate::hint(
+                        self.hint(
                             "hint-palette",
-                            format!("Commands  {}", self.custom.palette_label),
+                            format!("Command Palette  {}", self.custom.palette_label),
                         )
                         .child(
-                            Button::new("open-palette")
-                                .small()
+                            super::icon_button("open-palette")
                                 .icon(Icon::new(IconName::Command))
-                                .accessibility_label(format!(
-                                    "Commands  {}",
-                                    self.custom.palette_label
-                                ))
-                                .ghost()
+                                .accessibility_label("Command Palette")
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(super::OpenPalette), cx)
                                 }),
@@ -90,32 +183,38 @@ impl WorkspaceView {
                     .child(self.tool(
                         "open-settings",
                         IconName::Settings,
-                        "Settings  ⌘,",
+                        "Settings…",
                         Builtin::Settings,
                         cx,
                     )),
             )
             .child(
-                div()
-                    .id("sidebar-divider")
-                    .absolute()
-                    .right_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(4.))
-                    .cursor_col_resize()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|view, _, _, cx| {
-                            view.resizing = true;
-                            cx.notify();
-                            cx.stop_propagation();
-                        }),
-                    ),
+                self.hint(
+                    "sidebar-divider",
+                    "Drag to resize. Drag to the left edge to hide the sidebar.",
+                )
+                .test_support()
+                .role(Role::Splitter)
+                .aria_label("Sidebar width")
+                .absolute()
+                .right_0()
+                .top_0()
+                .bottom_0()
+                .w(px(4.))
+                .cursor_col_resize()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                        let width = f32::from(width);
+                        view.drag = Some(DividerDrag::new(Divider::Sidebar { width }, event));
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                ),
             )
     }
 
-    fn workspace_branch(
+    fn workspace_row(
         &self,
         item: &Workspace,
         active: bool,
@@ -124,237 +223,556 @@ impl WorkspaceView {
         let theme = cx.theme();
         let workspace = item.id;
         let prefs = settings::current(cx);
-        let opts = &prefs.interface;
         let style = &prefs.appearance;
         let height = px(f32::from(style.row_height.max(style.sidebar_size + 6)));
-        let font = px(f32::from(style.sidebar_size));
         let expanded = self.expanded.contains(&workspace);
+        let target = Origin::workspace(workspace);
+        let editing = self
+            .rename
+            .as_ref()
+            .is_some_and(|edit| edit.target == target);
+        let selected = active && (!expanded || item.active_tab.is_none() || item.overlay_visible);
+        let fold = if expanded {
+            "Collapse Workspace"
+        } else {
+            "Expand Workspace"
+        };
+        let group = format!("workspace-row-{workspace}");
+        let hidden_notifications = item
+            .overlay
+            .iter()
+            .chain(item.tabs.iter().filter(|_| !expanded))
+            .flat_map(Tab::surfaces)
+            .filter_map(|s| self.activity(s))
+            .filter(|a| a.notification.is_some())
+            .count();
+        let hint = format!("{}\n{}", item.name, item.root.display());
         div()
-            .mb_1()
+            .id(group.clone())
+            .group(group.clone())
+            .mt_1()
+            .flex()
+            .items_center()
+            .rounded_md()
+            .min_w_0()
+            .h(height)
+            .when(selected, |d| d.bg(theme.sidebar_accent))
+            .when(self.menu_row() == Some(target), |d| d.bg(theme.list_hover))
+            .when(!selected, |d| d.hover(|style| style.bg(theme.list_hover)))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .rounded_md()
-                    .group(format!("workspace-row-{workspace}"))
-                    .min_w_0()
-                    .child(
-                        crate::hint(
-                            format!("hint-expand-{workspace}"),
-                            if expanded {
-                                "Collapse workspace"
-                            } else {
-                                "Expand workspace"
-                            },
-                        )
-                        .child(
-                            Button::new(format!("expand-{workspace}"))
-                                .small()
-                                .icon(Icon::new(if expanded {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                }))
-                                .accessibility_label(if expanded {
-                                    "Collapse workspace"
-                                } else {
-                                    "Expand workspace"
-                                })
-                                .ghost()
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    if !view.expanded.remove(&workspace) {
-                                        view.expanded.insert(workspace);
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .child(
-                        crate::hint(
-                            format!("hint-workspace-{workspace}"),
-                            item.root.display().to_string(),
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            Button::new(format!("workspace-{workspace}"))
-                                .small()
-                                .h(height)
-                                .when(opts.workspace_icons, |b| {
-                                    b.icon(Icon::new(IconName::LayoutGrid))
-                                })
-                                .w_full()
-                                .justify_start()
-                                .px_1()
-                                .ghost()
-                                .accessibility_label(item.name.clone())
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(font)
-                                        .font_weight(if style.bold {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .child(item.name.clone()),
-                                )
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if active
-                                        && settings::current(cx).general.click_to_expand
-                                        && view.expanded.remove(&workspace)
-                                    {
-                                        cx.notify();
-                                        return;
-                                    }
-                                    if !active || settings::current(cx).general.click_to_expand {
-                                        view.expanded.insert(workspace);
-                                    }
-                                    view.navigate(
-                                        Request::Layout(LayoutAction::ActivateWorkspace {
-                                            workspace,
-                                        }),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                    )
-                    .children(opts.new_tab.then(|| {
-                        crate::hint(format!("hint-new-tab-{workspace}"), "New terminal tab")
-                            .invisible()
-                            .group_hover(format!("workspace-row-{workspace}"), |this| {
-                                this.visible()
-                            })
-                            .child(
-                                Button::new(format!("new-tab-{workspace}"))
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::new(IconName::Plus))
-                                    .accessibility_label("New terminal tab")
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.launch_in(workspace, Placement::Tab, window, cx);
-                                    })),
-                            )
-                    })),
+                self.hint(format!("hint-expand-{workspace}"), fold).child(
+                    super::icon_button(format!("expand-{workspace}"))
+                        .icon(Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        }))
+                        .accessibility_label(fold)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.set_expanded(workspace, !expanded, cx)
+                        })),
+                ),
             )
-            .child(div().pl_7().pr_2().when(opts.activity, |d| {
-                d.children(self.workspace_activity(item, cx))
-            }))
-            .children(expanded.then(|| {
-                div()
-                    .id(format!("workspace-tabs-{workspace}"))
-                    .role(Role::Group)
-                    .aria_label(format!("{} tabs", item.name))
-                    .ml(px(17.))
-                    .my_1()
-                    .pl_2()
-                    .border_l_1()
-                    .border_color(theme.border)
-                    .children(item.tabs.iter().map(|tab| {
-                        let id = tab.id;
-                        let selected =
-                            active && !item.overlay_visible && item.active_tab == Some(id);
-                        let title = self.tab_title(tab, cx);
-                        self.tab_drag_source(
-                            TabDrag {
-                                workspace,
-                                tab: id,
-                                overlay: false,
-                            },
-                            title.clone(),
-                            cx,
-                        )
-                        .child(
-                            crate::hint(format!("hint-tab-{id}"), title.clone())
-                                .w_full()
-                                .child(
-                                    Button::new(format!("tab-{id}"))
-                                        .small()
-                                        .h(height)
-                                        .w_full()
-                                        .justify_start()
-                                        .ghost()
-                                        .selected(selected)
-                                        .aria_selected(selected)
-                                        .accessibility_label(title.clone())
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .w_full()
-                                                .gap_2()
-                                                .items_center()
-                                                .min_w_0()
-                                                .children(opts.session_icons.then(|| {
-                                                    Icon::new(if tab.right.is_some() {
-                                                        IconName::Columns2
-                                                    } else {
-                                                        IconName::SquareTerminal
-                                                    })
-                                                    .flex_shrink_0()
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_size(font)
-                                                        .child(title.clone()),
-                                                ),
-                                        )
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.navigate(
-                                                Request::Layout(LayoutAction::ActivateTab {
-                                                    workspace,
-                                                    tab: id,
-                                                }),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        )
+            .children(prefs.interface.workspace_icons.then(|| {
+                self.hint(format!("workspace-icon-{workspace}"), fold)
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .mr_1()
+                    .text_color(if active {
+                        theme.primary
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(Icon::new(IconName::LayoutGrid).with_size(px(14.)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_expanded(workspace, !expanded, cx)
                     }))
             }))
+            .children(editing.then(|| self.rename_field(cx)))
+            .children((!editing).then(|| {
+                self.hint(format!("workspace-{workspace}"), hint)
+                    .test_support()
+                    .role(Role::TreeItem)
+                    .aria_label(item.name.clone())
+                    .aria_selected(selected)
+                    .aria_expanded(expanded)
+                    .min_w_0()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .truncate()
+                            .min_w_0()
+                            .text_size(px(f32::from(style.sidebar_size)))
+                            .font_weight(if style.bold {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .child(item.name.clone()),
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                    .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                        if event.click_count() == 2 {
+                            view.start_rename(target, window, cx);
+                        } else if active {
+                            if settings::current(cx).general.click_to_expand {
+                                // Only the name competes with double-click rename.
+                                // The disclosure button and folder icon act immediately.
+                                view.pending_fold = Some(cx.spawn(async move |view, cx| {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_millis(350))
+                                        .await;
+                                    let _ = view.update(cx, |view, cx| {
+                                        if view.origin().workspace == Some(workspace) {
+                                            view.set_expanded(workspace, !expanded, cx);
+                                        }
+                                    });
+                                }));
+                            }
+                            view.restore_focus(window, cx);
+                        } else {
+                            view.expanded.insert(workspace);
+                            view.navigate(
+                                Request::Layout(LayoutAction::ActivateWorkspace { workspace }),
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
+            }))
+            .children(
+                (!editing && prefs.interface.activity && hidden_notifications > 0).then(|| {
+                    self.hint(
+                        format!("notifications-{workspace}"),
+                        format!("Hidden notifications · {hidden_notifications}"),
+                    )
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(f32::from(
+                        prefs
+                            .appearance
+                            .sidebar_size
+                            .saturating_sub(2)
+                            .clamp(10, 15),
+                    )))
+                    .text_color(theme.primary)
+                    .child(Icon::new(IconName::BellDot).with_size(px(12.)))
+                    .child(hidden_notifications.to_string())
+                }),
+            )
+            .children((!editing && prefs.interface.new_tab).then(|| {
+                self.hint(
+                    format!("hint-new-tab-{workspace}"),
+                    format!("New Terminal Tab in {}", item.name),
+                )
+                .invisible()
+                .group_hover(group, |this| this.visible())
+                .child(
+                    super::icon_button(format!("new-tab-{workspace}"))
+                        .icon(Icon::new(IconName::Plus))
+                        .accessibility_label(format!("New Terminal Tab in {}", item.name))
+                        .disabled(!self.available_at(Builtin::NewTab, target, cx))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.perform_at(Builtin::NewTab, target, window, cx);
+                        })),
+                )
+            }))
+            .context_menu(self.menu_for(MenuFor::Workspace, target, cx))
+            .occlude(true)
     }
 
-    fn workspace_activity(&self, workspace: &Workspace, cx: &Context<Self>) -> Vec<AnyElement> {
-        let Some(layout) = &self.layout else {
-            return Vec::new();
-        };
-        workspace
-            .tabs()
-            .flat_map(Tab::surfaces)
+    fn activity(&self, surface: tuty_protocol::SurfaceId) -> Option<&Activity> {
+        let layout = self.layout.as_ref()?;
+        layout.activity.get(&layout.surface(surface)?.session?)
+    }
+
+    fn tab_activity(&self, tab: &Tab, cx: &Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let prefs = settings::current(cx);
+        tab.surfaces()
             .filter_map(|surface| {
-                let session = layout.surface(surface)?.session?;
-                let activity = layout.activity.get(&session)?;
-                let message = activity
-                    .notification
-                    .as_ref()
-                    .or(activity.status.as_ref())
-                    .cloned();
-                if message.is_none() && activity.progress.is_none() {
+                let activity = self.activity(surface)?;
+                let message = activity.notification.as_ref().or(activity.status.as_ref());
+                let alert = activity.notification.is_some();
+                let percent = activity.progress;
+                if message.is_none() && percent.is_none() {
                     return None;
                 }
-                let theme = cx.theme();
+                let side = pane_label(tab, surface);
+                let text = format!("{}{}", side, message.map_or("", String::as_str));
+                let title = format!("{side}{}", activity_detail(activity));
                 Some(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .items_center()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                    self.hint(format!("activity-{surface}"), title.clone())
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(title)
+                        .pl(px(23.))
+                        .pr(px(8.))
+                        .pb_1()
                         .min_w_0()
-                        .children(message.map(|message| div().truncate().child(message)))
-                        .children(
-                            activity
-                                .progress
-                                .map(|percent| div().flex_shrink_0().child(format!("{percent}%"))),
+                        .text_size(px(f32::from(
+                            prefs
+                                .appearance
+                                .sidebar_size
+                                .saturating_sub(2)
+                                .clamp(10, 15),
+                        )))
+                        .text_color(if alert {
+                            theme.primary
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .gap_1()
+                                .items_center()
+                                .children(alert.then(|| {
+                                    Icon::new(IconName::BellDot)
+                                        .with_size(px(12.))
+                                        .flex_shrink_0()
+                                }))
+                                .child(div().truncate().min_w_0().flex_1().child(text))
+                                .children(
+                                    percent.map(|p| div().flex_shrink_0().child(format!("{p}%"))),
+                                ),
                         )
+                        .children(percent.map(|p| {
+                            div()
+                                .mt_0p5()
+                                .w_full()
+                                .h(px(2.))
+                                .rounded_full()
+                                .bg(theme.border)
+                                .child(
+                                    div()
+                                        .w(relative(f32::from(p) / 100.))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(theme.primary),
+                                )
+                        }))
                         .into_any_element(),
                 )
             })
             .collect()
     }
+
+    pub(super) fn tab_hint(&self, title: &str, tab: &Tab, activity: bool) -> String {
+        let mut hint = title.to_owned();
+        if let Some(layout) = &self.layout {
+            for surface in tab.surfaces() {
+                if let Some(info) = layout.surface(surface) {
+                    hint.push_str(&format!(
+                        "\n{}{}",
+                        pane_label(tab, surface),
+                        info.directory.display()
+                    ));
+                }
+                if activity && let Some(a) = self.activity(surface) {
+                    hint.push_str(&format!("\n{}", activity_detail(a)));
+                }
+            }
+        }
+        hint
+    }
+
+    fn tab_row(
+        &self,
+        source: TabDrag,
+        tab: &Tab,
+        selected: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let prefs = settings::current(cx);
+        let style = &prefs.appearance;
+        let target = self.tab_origin(source, tab.focus);
+        let overlay = source.overlay;
+        let max_width = (self.viewport.width - px(104.)).clamp(px(96.), px(240.));
+        let id = tab.id;
+        let title = self.tab_title(tab, cx);
+        let height = if overlay {
+            px(28.)
+        } else {
+            px(f32::from(style.row_height.max(style.sidebar_size + 6)))
+        };
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|edit| edit.target.tab == Some(id))
+        {
+            return div()
+                .min_w_0()
+                .when(overlay, |d| d.w(max_width.min(px(180.))).flex_shrink_0())
+                .when(!overlay, |d| d.ml(px(19.)).my_0p5())
+                .child(
+                    div()
+                        .h(height)
+                        .flex()
+                        .items_center()
+                        .child(self.rename_field(cx)),
+                )
+                .when(!overlay && prefs.interface.activity, |d| {
+                    d.children(self.tab_activity(tab, cx))
+                })
+                .into_any_element();
+        }
+        let group = format!("tab-row-{id}");
+        let hint = self.tab_hint(&title, tab, overlay && prefs.interface.activity);
+        let menu = self.menu_row().is_some_and(|target| target.tab == Some(id));
+        let has_notice = prefs.interface.activity
+            && tab
+                .surfaces()
+                .any(|id| self.activity(id).is_some_and(|a| a.notification.is_some()));
+        let exited = self
+            .panes
+            .get(&tab.focus)
+            .is_some_and(|pane| pane.view.read(cx).exited());
+        let icon = if exited {
+            IconName::CircleStop
+        } else if tab.right.is_some() {
+            IconName::Columns2
+        } else {
+            IconName::SquareTerminal
+        };
+        let action = if tab.right.is_some() {
+            "Close tab and stop both sessions"
+        } else if exited || target.session.is_none() {
+            "Close tab"
+        } else {
+            "Close tab and stop the session"
+        };
+        let row =
+            self.tab_drag_source(source, title.clone(), cx)
+                .when(overlay, |d| d.max_w(max_width).flex_shrink_0())
+                .when(!overlay, |d| d.ml(px(19.)).my_0p5())
+                .group(group.clone())
+                .rounded_md()
+                .when(selected, |d| d.bg(theme.sidebar_accent))
+                .when(menu && !selected, |d| d.bg(theme.list_hover))
+                .when(!selected && !menu, |d| {
+                    d.hover(|style| style.bg(theme.list_hover))
+                })
+                .when(self.dragged_tab(cx) == Some(source), |d| d.opacity(0.55))
+                .on_aux_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                    if matches!(event, ClickEvent::Mouse(e) if e.up.button == MouseButton::Middle) {
+                        view.perform_at(Builtin::CloseTab, target, window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .h(height)
+                        .pl(px(8.))
+                        .pr(px(4.))
+                        .child(
+                            self.hint(format!("tab-{id}"), hint)
+                                .test_support()
+                                .role(if overlay { Role::Tab } else { Role::TreeItem })
+                                .aria_selected(selected)
+                                .aria_label(title.clone())
+                                .cursor_pointer()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .when(!overlay, |d| d.flex_1())
+                                .children((prefs.interface.session_icons || exited).then(|| {
+                                    Icon::new(icon)
+                                        .with_size(px(14.))
+                                        .flex_shrink_0()
+                                        .text_color(if selected {
+                                            theme.primary
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                }))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(f32::from(style.sidebar_size)))
+                                        .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+                                        .child(title),
+                                )
+                                .children((overlay && has_notice).then(|| {
+                                    Icon::new(IconName::BellDot)
+                                        .with_size(px(12.))
+                                        .text_color(theme.primary)
+                                }))
+                                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                                .on_click(cx.listener(move |view, e: &ClickEvent, window, cx| {
+                                    if e.click_count() == 2 {
+                                        view.start_rename(target, window, cx);
+                                    } else {
+                                        view.activate_tab(source, window, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            self.hint(format!("hint-close-{id}"), action)
+                                .when(!overlay, |d| {
+                                    d.invisible().group_hover(group, |d| d.visible())
+                                })
+                                .flex_shrink_0()
+                                .child(
+                                    super::icon_button(format!("close-tab-{id}"))
+                                        .accessibility_label(action)
+                                        .icon(Icon::new(IconName::X).xsmall())
+                                        .disabled(!self.available_at(Builtin::CloseTab, target, cx))
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.perform_at(Builtin::CloseTab, target, window, cx);
+                                            cx.stop_propagation();
+                                        })),
+                                ),
+                        ),
+                )
+                .children((!overlay && prefs.interface.activity).then(|| {
+                    div()
+                        .id(format!("tab-info-{id}"))
+                        .cursor_pointer()
+                        .children(self.tab_activity(tab, cx))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.activate_tab(source, window, cx)
+                        }))
+                }))
+                .children(selected.then(|| {
+                    div()
+                        .absolute()
+                        .rounded_full()
+                        .bg(theme.primary)
+                        .when(overlay, |d| d.bottom_0().left_2().right_2().h(px(2.)))
+                        .when(!overlay, |d| d.left_0().top_1().bottom_1().w(px(2.)))
+                }))
+                .context_menu(self.menu_for(MenuFor::Tab, target, cx))
+                .occlude(true);
+        row.into_any_element()
+    }
+    pub(super) fn activate_tab(
+        &mut self,
+        source: TabDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.origin().source() == Some(source) {
+            self.restore_focus(window, cx);
+            return;
+        }
+        self.navigate(
+            Request::Layout(LayoutAction::ActivateTab {
+                workspace: source.workspace,
+                tab: source.tab,
+            }),
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn overlay_tabs(
+        &self,
+        item: &Workspace,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        div()
+            .flex()
+            .w_full()
+            .min_w_0()
+            .h(px(40.))
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px(px(8.))
+            .bg(theme.sidebar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .id("overlay-tabs")
+                    .test_support()
+                    .role(Role::TabList)
+                    .aria_label("Overlay tabs")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.overlay_scroll)
+                    .children(item.overlay.iter().map(|tab| {
+                        self.tab_row(
+                            TabDrag {
+                                workspace: item.id,
+                                tab: tab.id,
+                                overlay: true,
+                            },
+                            tab,
+                            item.overlay_tab == Some(tab.id),
+                            cx,
+                        )
+                    }))
+                    .horizontal_scrollbar(&self.overlay_scroll)
+                    .context_menu(self.menu_for(MenuFor::OverlayTabs, self.origin(), cx))
+                    .occlude(true),
+            )
+            .children((item.overlay.len() > 1).then(|| {
+                self.hint("hint-overlay-list", "All Overlay Tabs").child(
+                    super::icon_button("overlay-list")
+                        .icon(IconName::List)
+                        .accessibility_label("All Overlay Tabs")
+                        .dropdown_menu_with_anchor(
+                            Anchor::TopRight,
+                            self.menu_for(MenuFor::OverlayTabs, self.origin(), cx),
+                        ),
+                )
+            }))
+            .child(self.tool(
+                "new-overlay-tab",
+                IconName::Plus,
+                "New Overlay Terminal",
+                Builtin::NewOverlay,
+                cx,
+            ))
+            .child(div().w(px(1.)).h(px(16.)).bg(theme.border))
+            .child(self.tool(
+                "hide-overlay",
+                IconName::ChevronDown,
+                "Return to Workspace",
+                Builtin::ToggleOverlay,
+                cx,
+            ))
+    }
+}
+
+fn pane_label(tab: &Tab, surface: tuty_protocol::SurfaceId) -> &'static str {
+    if tab.right.is_none() {
+        ""
+    } else if surface == tab.left {
+        "Left · "
+    } else {
+        "Right · "
+    }
+}
+
+fn activity_detail(activity: &Activity) -> String {
+    [
+        activity.notification.clone(),
+        activity.status.clone(),
+        activity.progress.map(|p| format!("{p}%")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n")
 }

@@ -8,8 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use tuty_protocol::{
-    EventTarget, Launch, Layout, LayoutAction, Placement, SessionId, SurfaceId, SurfaceInfo, Tab,
-    TabId, Tree, Workspace, WorkspaceId,
+    CloseTarget, EventTarget, Launch, Layout, LayoutAction, Placement, SessionId, SurfaceId,
+    SurfaceInfo, Tab, TabId, Tree, Workspace, WorkspaceId,
 };
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -87,6 +87,7 @@ impl Model {
     pub fn layout_target(&self, action: &LayoutAction) -> EventTarget {
         match *action {
             LayoutAction::ActivateWorkspace { workspace }
+            | LayoutAction::RenameWorkspace { workspace, .. }
             | LayoutAction::CloseWorkspace { workspace }
             | LayoutAction::Overlay { workspace, .. }
             | LayoutAction::ActivateTab { workspace, .. }
@@ -105,7 +106,9 @@ impl Model {
                     .get(&surface)
                     .and_then(|surface| surface.session),
             },
-            LayoutAction::Resize { tab, .. } | LayoutAction::RenameTab { tab, .. } => EventTarget {
+            LayoutAction::Resize { tab, .. }
+            | LayoutAction::UseTerminalTitle { tab }
+            | LayoutAction::RenameTab { tab, .. } => EventTarget {
                 workspace: self
                     .tree
                     .workspaces
@@ -135,6 +138,40 @@ impl Model {
         self.tree.revision
     }
 
+    pub fn close_action(&self, target: &CloseTarget) -> Result<LayoutAction> {
+        let workspace = self
+            .tree
+            .workspace(target.workspace)
+            .context("workspace closed")?;
+        let tabs = if target.overlay {
+            &workspace.overlay
+        } else {
+            &workspace.tabs
+        };
+        let tab = tabs
+            .iter()
+            .find(|row| row.id == target.tab)
+            .context("tab closed or moved")?;
+        let surfaces = tab
+            .surfaces()
+            .filter(|&id| target.pane.is_none_or(|pane| pane == id));
+        ensure!(
+            !target.bindings.is_empty()
+                && surfaces.eq(target.bindings.iter().map(|(id, _)| *id))
+                && target.bindings.iter().all(|(id, session)| {
+                    self.surfaces.get(id).is_some_and(|s| s.session == *session)
+                }),
+            "The tab or session changed. Check it before closing again."
+        );
+        Ok(match target.pane {
+            Some(surface) => LayoutAction::Close { surface },
+            None => LayoutAction::CloseTab {
+                workspace: target.workspace,
+                tab: target.tab,
+            },
+        })
+    }
+
     pub fn projection(&self, revision: Option<u64>) -> Option<Layout> {
         (revision != Some(self.tree.revision)).then(|| Layout {
             tree: self.tree.clone(),
@@ -162,6 +199,13 @@ impl Model {
                 self.create(root, None)?;
             }
             LayoutAction::CreateWorkspace { root, name } => self.create(root, name)?,
+            LayoutAction::RenameWorkspace { workspace, name } => {
+                let name = valid_name(name)?;
+                let item = self.workspace_mut(workspace)?;
+                let changed = item.name != name;
+                item.name = name;
+                return Ok(changed);
+            }
             LayoutAction::CloseWorkspace { workspace } => {
                 let item = self.workspace(workspace)?;
                 ensure!(
@@ -301,6 +345,14 @@ impl Model {
                 tab.automatic_title = false;
                 tab.name = name;
                 return Ok(changed);
+            }
+            LayoutAction::UseTerminalTitle { tab } => {
+                let tab = self.tab_mut(tab)?;
+                if tab.automatic_title {
+                    return Ok(false);
+                }
+                tab.automatic_title = true;
+                tab.name = "Terminal".into();
             }
             LayoutAction::Close { surface } => {
                 let (workspace, _) = self.locate(surface)?;
@@ -538,6 +590,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn renaming_an_inactive_workspace_preserves_the_root_and_selection() {
+        let mut model = Model::default();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_path_buf();
+        model.create(path.clone(), Some("First".into())).unwrap();
+        let first = model.tree.active.unwrap();
+        model.create(path.clone(), Some("Second".into())).unwrap();
+        let selected = model.tree.active;
+        let rename = |name: &str| LayoutAction::RenameWorkspace {
+            workspace: first,
+            name: name.into(),
+        };
+        assert_eq!(model.layout_target(&rename("Build")).workspace, Some(first));
+        assert!(model.apply(rename("  Build  ")).unwrap());
+        assert!(!model.apply(rename("Build")).unwrap());
+        assert!(model.apply(rename("  ")).is_err());
+        assert!(model.apply(rename("a\nb")).is_err());
+        let item = model.workspace(first).unwrap();
+        assert_eq!(item.root, path.canonicalize().unwrap());
+        assert_eq!(item.name, "Build");
+        assert_eq!(model.tree.active, selected);
+        model
+            .apply(LayoutAction::CloseWorkspace { workspace: first })
+            .unwrap();
+        assert!(model.apply(rename("Missing")).is_err());
+        assert_eq!(model.tree.active_workspace().unwrap().name, "Second");
+    }
+
+    #[test]
     fn explicit_terminal_name_stops_following_the_shell() {
         let mut model = Model::default();
         let root = tempfile::tempdir().unwrap();
@@ -569,5 +650,11 @@ mod tests {
                 .iter()
                 .all(|tab| !tab.automatic_title)
         );
+        let tab = model.tree.workspaces[0].tabs[0].id;
+        let follow = LayoutAction::UseTerminalTitle { tab };
+        assert!(model.apply(follow.clone()).unwrap());
+        assert!(!model.apply(follow).unwrap());
+        assert!(model.tree.workspaces[0].tabs[0].automatic_title);
+        assert!(!model.tree.workspaces[0].tabs[1].automatic_title);
     }
 }

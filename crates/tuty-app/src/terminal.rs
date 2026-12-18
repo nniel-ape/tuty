@@ -1,15 +1,21 @@
 //! Terminal view and interaction. The only terminal state here is a projection.
 pub(super) mod colors;
 mod input;
+mod selection;
 use crate::settings::{self, Cursor};
 use crate::{
-    CloseWindow, Copy, NewSession, Paste, Reconnect, Terminate,
+    CloseWindow, Copy, NewSession, Paste, Reconnect, SelectScreen, Terminate,
     connection::{Command, Connection, Updates},
 };
-pub(super) struct TitleChanged;
-impl EventEmitter<TitleChanged> for TerminalView {}
 use gpui_kit::{
-    component::{ActiveTheme, button::Button, label::Label},
+    assets::IconName,
+    component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+};
+use gpui_kit::{
+    component::{
+        ActiveTheme, Disableable, Sizable,
+        button::{Button, ButtonVariants},
+    },
     prelude::FluentBuilder,
     *,
 };
@@ -18,6 +24,12 @@ use tuty_protocol::{
     ColorSources, CursorShape, Input, Key, Request, Rgb, Screen, SessionId, SessionInfo, Size,
     Status, TerminalPalette,
 };
+
+pub(super) enum PaneEvent {
+    Activated,
+    StateChanged,
+}
+impl EventEmitter<PaneEvent> for TerminalView {}
 
 pub(super) struct TerminalView {
     connection: Connection,
@@ -35,7 +47,7 @@ pub(super) struct TerminalView {
     cell_height: Pixels,
     last_size: Option<Size>,
     selection: Option<(usize, usize)>,
-    selection_anchor: Option<usize>,
+    selection_anchor: Option<selection::Anchor>,
     right_pressed: bool,
     left_pressed: bool,
     snapshot_ready: bool,
@@ -183,6 +195,25 @@ impl TerminalView {
         self.command(Command::Reconnect, cx);
     }
 
+    // A user picking a pane is distinct from the host restoring keyboard focus
+    // after a menu, dialog or window activation.
+    fn activate(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.embedded && !self.focus.is_focused(window) {
+            cx.emit(PaneEvent::Activated);
+        }
+        self.focus.focus(window, cx);
+    }
+
+    // Detaching a hidden pane is normal. Its cached frame uses the same
+    // geometry while reattaching. Only an actual error needs reconnect UI.
+    fn connection_failed(&self) -> bool {
+        !self.connected && !self.message.is_empty() && self.message != "Connecting…"
+    }
+
+    pub(super) fn running(&self) -> bool {
+        self.connected && self.snapshot_ready && !self.exited()
+    }
+
     pub fn exited(&self) -> bool {
         self.screen
             .as_ref()
@@ -223,14 +254,29 @@ impl TerminalView {
         }
         if let Some(screen) = updates.screen.take() {
             self.scroll_offset = screen.scroll_offset;
-            self.snapshot_ready = true;
-            if self.screen.as_ref().map(|s| &s.title) != Some(&screen.title) {
-                cx.emit(TitleChanged);
+            if !self.snapshot_ready
+                || self
+                    .screen
+                    .as_ref()
+                    .is_none_or(|old| old.title != screen.title || old.status != screen.status)
+                || !self.connected
+            {
+                cx.emit(PaneEvent::StateChanged);
             }
+            // The first snapshot on reattach reports the real PTY size.
+            // Avoid an unnecessary resize when it still matches this pane.
+            if !self.snapshot_ready {
+                self.last_size = Some(screen.size.clone());
+            }
+            self.snapshot_ready = true;
             self.screen = Some(screen);
+            self.update_selection();
             changed = true;
         }
         if let Some(connected) = updates.connected {
+            if self.connected != connected {
+                cx.emit(PaneEvent::StateChanged);
+            }
             self.connected = connected;
             if !connected {
                 self.snapshot_ready = false;
@@ -264,7 +310,7 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        if !self.connected && self.bound.is_none() {
+        if self.exited() || (!self.connected && self.bound.is_none()) {
             return;
         }
         if let Some(id) = self.bound.or_else(|| self.active.as_ref().map(|s| s.id)) {
@@ -279,46 +325,88 @@ impl TerminalView {
         }
     }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((start, end)) = self.selection else {
-            return;
-        };
-        let Some(screen) = self.selection_screen.as_ref() else {
-            return;
-        };
-        // Copy the exact projection the user selected, even while the live PTY advances.
-        let columns = usize::from(screen.size.columns);
-        let mut text = String::new();
-        let (start, end) = (start.min(end), start.max(end));
-        for row in start / columns..=end / columns {
-            let left = if row == start / columns {
-                start % columns
-            } else {
-                0
-            };
-            let right = if row == end / columns {
-                end % columns
-            } else {
-                columns - 1
-            };
-            let mut line = String::new();
-            for col in left..=right {
-                if let Some(cell) = screen.cells.get(row * columns + col)
-                    && !cell.spacer
-                {
-                    line.push_str(&cell.text);
-                }
-            }
-            text.push_str(line.trim_end());
-            if row < end / columns && !screen.cells[row * columns + columns - 1].wrapline {
-                text.push('\n');
-            }
+        if let (Some(range), Some(screen)) = (self.selection, &self.selection_screen) {
+            cx.write_to_clipboard(ClipboardItem::new_string(selection::text(screen, range)));
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.send_input(Input::Paste(text), cx);
         }
+    }
+    fn select_screen(&mut self, _: &SelectScreen, _: &mut Window, cx: &mut Context<Self>) {
+        self.clear_selection();
+        if let Some(screen) = &self.screen
+            && let Some(range) = selection::screen_text(screen)
+        {
+            self.selection = Some(range);
+            self.selection_screen = Some(screen.clone());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn edit_menu(menu: PopupMenu, entity: &Entity<Self>, cx: &App) -> PopupMenu {
+        let view = entity.read(cx);
+        let id = view.active.as_ref().map(|session| session.id);
+        let item = |name: &'static str,
+                    icon: IconName,
+                    action: Box<dyn Action>,
+                    enabled: bool,
+                    run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            let weak = entity.downgrade();
+            PopupMenuItem::new(name)
+                .icon(icon)
+                .disabled(!enabled)
+                .action(action)
+                .on_click(move |_, w, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.active.as_ref().map(|session| session.id) == id {
+                            run(view, w, cx);
+                        }
+                    });
+                })
+        };
+        let menu = menu
+            .item(item(
+                "Copy",
+                IconName::Copy,
+                Box::new(Copy),
+                view.selection.is_some(),
+                |v, w, cx| v.copy(&Copy, w, cx),
+            ))
+            .item(item(
+                "Paste",
+                IconName::Clipboard,
+                Box::new(Paste),
+                view.running(),
+                |v, w, cx| {
+                    if v.running() {
+                        v.activate(w, cx);
+                        v.paste(&Paste, w, cx);
+                    }
+                },
+            ))
+            .item(item(
+                "Select Visible Text",
+                IconName::ScanText,
+                Box::new(SelectScreen),
+                view.screen.is_some(),
+                |v, w, cx| {
+                    v.activate(w, cx);
+                    v.select_screen(&SelectScreen, w, cx);
+                },
+            ));
+        if view.scroll_offset == 0 {
+            return menu;
+        }
+        let weak = entity.downgrade();
+        menu.item(
+            PopupMenuItem::new("Scroll to Bottom")
+                .icon(IconName::ArrowDownToLine)
+                .on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |view, cx| view.scroll(0, cx));
+                }),
+        )
     }
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.composition.is_empty() {
@@ -384,6 +472,20 @@ impl TerminalView {
             cx.stop_propagation();
         }
     }
+    fn update_selection(&mut self) {
+        // A drag is painted against its original snapshot until mouse-up.
+        if self.selection_anchor.is_some() {
+            return;
+        }
+        if let (Some(range), Some(old), Some(current)) =
+            (self.selection, &self.selection_screen, &self.screen)
+            && !Arc::ptr_eq(old, current)
+        {
+            self.selection = selection::reproject(range, old, current);
+            self.selection_screen = self.selection.map(|_| current.clone());
+        }
+    }
+
     fn clear_selection(&mut self) {
         self.selection_anchor = None;
         self.selection = None;
@@ -422,7 +524,8 @@ impl TerminalView {
         modifiers: Modifiers,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !modifiers.shift && self.screen.as_ref().is_some_and(|s| s.modes.mouse) {
+        if self.running() && !modifiers.shift && self.screen.as_ref().is_some_and(|s| s.modes.mouse)
+        {
             let (column, row) = self.position(position);
             self.send_input(
                 Input::Mouse {
@@ -442,10 +545,16 @@ impl TerminalView {
         }
     }
     fn right_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window, cx);
-        if !self.connected || !self.snapshot_ready {
+        // The menu must capture the previously focused pane. Only a click
+        // that actually sends input should change the terminal focus.
+        window.prevent_default();
+        let reporting =
+            !event.modifiers.shift && self.screen.as_ref().is_some_and(|s| s.modes.mouse);
+        if !self.running() || (!reporting && !settings::current(cx).general.right_click_paste) {
             return;
         }
+        cx.stop_propagation();
+        self.activate(window, cx);
         self.right_pressed = self.mouse(event.position, 2, false, event.modifiers, cx);
         if !self.right_pressed && settings::current(cx).general.right_click_paste {
             if event.modifiers.shift {
@@ -473,27 +582,30 @@ impl TerminalView {
         }
     }
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window, cx);
+        self.activate(window, cx);
         self.clear_selection();
         self.left_pressed = self.mouse(event.position, 0, false, event.modifiers, cx);
         if !self.left_pressed
             && let Some(screen) = &self.screen
         {
             let (col, row) = self.position(event.position);
-            self.selection_anchor = Some(row * usize::from(screen.size.columns) + col);
+            let index = row * usize::from(screen.size.columns) + col;
+            let anchor = selection::Anchor::new(screen, index, event.click_count);
+            self.selection = anchor.extend(screen, index);
+            self.selection_anchor = Some(anchor);
             self.selection_screen = Some(screen.clone());
         }
         cx.notify();
     }
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let (Some(anchor), Some(screen)) = (self.selection_anchor, &self.selection_screen)
+        if let (Some(anchor), Some(screen)) = (&self.selection_anchor, &self.selection_screen)
             && event.pressed_button == Some(MouseButton::Left)
         {
             let columns = usize::from(screen.size.columns);
             let (col, row) =
                 self.cell_position(event.position, columns, usize::from(screen.size.rows));
             let end = row * columns + col;
-            let selection = (anchor != end).then_some((anchor, end));
+            let selection = anchor.extend(screen, end);
             if self.selection != selection {
                 self.selection = selection;
                 cx.notify();
@@ -518,12 +630,16 @@ impl TerminalView {
         if self.selection_anchor.take().is_some() {
             if self.selection.is_none() {
                 self.selection_screen = None;
+            } else {
+                self.update_selection();
             }
             cx.notify();
         }
     }
     fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let mouse = self.screen.as_ref().is_some_and(|s| s.modes.mouse) && !event.modifiers.shift;
+        let mouse = self.running()
+            && self.screen.as_ref().is_some_and(|s| s.modes.mouse)
+            && !event.modifiers.shift;
         let speed = if mouse {
             1.
         } else {
@@ -536,7 +652,7 @@ impl TerminalView {
             return;
         }
         self.scroll_remainder -= lines as f32;
-        if self.screen.as_ref().is_some_and(|s| s.modes.mouse) && !event.modifiers.shift {
+        if mouse {
             for _ in 0..lines.unsigned_abs().min(20) {
                 self.mouse(
                     event.position,
@@ -589,7 +705,7 @@ impl TerminalView {
             cell_width: f32::from(self.cell_width).round() as u16,
             cell_height: f32::from(self.cell_height) as u16,
         };
-        if self.connected && self.active.is_some() && self.last_size.as_ref() != Some(&geometry) {
+        if self.running() && self.active.is_some() && self.last_size.as_ref() != Some(&geometry) {
             self.last_size = Some(geometry.clone());
             let id = self.active.as_ref().unwrap().id;
             self.command(Command::Request(Request::Resize { id, size: geometry }), cx);
@@ -608,7 +724,7 @@ impl TerminalView {
         };
         self.blink_active = prefs.blink
             && window.is_window_active()
-            && self.connected
+            && self.running()
             && self.focus.is_focused(window)
             && screen.as_ref().is_some_and(|s| s.cursor.visible);
         let Some(screen) = screen else { return };
@@ -662,11 +778,18 @@ impl TerminalView {
                         extra,
                     );
                     let line = self.shapes.entry(key).or_insert_with(|| {
+                        let mut glyph =
+                            run(&cell.text, &family, foreground, cell.bold, cell.italic);
+                        // Keep the user's text face and cell metrics. Core Text
+                        // only needs an explicit fallback for private-use icons.
+                        if private_glyph(&cell.text) {
+                            glyph.font.fallbacks = settings::symbol_fallback(cx);
+                        }
                         let shape = |size| {
                             window.text_system().shape_line(
                                 cell.text.clone().into(),
                                 size,
-                                &[run(&cell.text, &family, foreground, cell.bold, cell.italic)],
+                                std::slice::from_ref(&glyph),
                                 None,
                             )
                         };
@@ -718,7 +841,11 @@ impl TerminalView {
                     ));
                 }
             }
-            if screen.cursor.visible && self.connected && self.focus.is_focused(window) {
+            if screen.cursor.visible
+                && (self.running()
+                    || (self.embedded && !self.connection_failed() && !self.exited()))
+                && self.focus.is_focused(window)
+            {
                 let cursor = &screen.cursor;
                 let x = bounds.left() + self.cell_width * cursor.column as f32;
                 let y = bounds.top() + self.cell_height * cursor.row as f32;
@@ -788,41 +915,129 @@ impl TerminalView {
         });
     }
 }
+impl TerminalView {
+    pub(super) fn status(&self) -> String {
+        if !self.connected {
+            return if self.message == "Connecting…" {
+                "Connecting…"
+            } else {
+                "Disconnected"
+            }
+            .into();
+        }
+        let Some(screen) = &self.screen else {
+            return "Connected".into();
+        };
+        match &screen.status {
+            Status::Running => self.title().unwrap_or("Terminal").to_owned(),
+            Status::Exited { code } => format!("Exited ({code})"),
+            Status::Failed { message } => format!("Failed · {message}"),
+        }
+    }
+
+    fn header(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let compact =
+            window.viewport_size().width < px(100.) + cx.theme().font_size * 23. || self.embedded;
+        let status = self.status();
+        let control = |id: &'static str, text: &'static str, icon: IconName| {
+            Button::new(id)
+                .small()
+                .ghost()
+                .accessibility_label(text)
+                .icon(icon)
+                .when(!compact, |button| button.label(text))
+        };
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                crate::hint("connection-status", status.clone())
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label("Session")
+                    .aria_value(status.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .child(status),
+            )
+            .children((!self.embedded).then(|| {
+                crate::hint("hint-new-session", "New Session  ⌘T").child(
+                    control("new", "New session", IconName::Plus).on_click(cx.listener(
+                        |view, _, window, cx| {
+                            view.command(Command::New, cx);
+                            view.activate(window, cx);
+                        },
+                    )),
+                )
+            }))
+            .child(
+                crate::hint("hint-reconnect", "Reconnect to this session").child(
+                    control("reconnect", "Reconnect", IconName::RefreshCw).on_click(cx.listener(
+                        |view, _, window, cx| {
+                            view.reconnect(cx);
+                            view.activate(window, cx);
+                        },
+                    )),
+                ),
+            )
+            .children((!self.embedded).then(|| {
+                let running = self.running();
+                crate::hint(
+                    "hint-terminate",
+                    if running {
+                        "Stop the running process"
+                    } else {
+                        "No running session"
+                    },
+                )
+                .child(
+                    control("terminate", "Terminate", IconName::CircleStop)
+                        .disabled(!running)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            if let Some(id) = view.active.as_ref().map(|s| s.id) {
+                                view.terminate(id, window, cx);
+                            }
+                        })),
+                )
+            }))
+    }
+}
 impl Focusable for TerminalView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
 }
 impl Render for TerminalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let colors = settings::colors(cx);
         let canvas_background = colors.background_hsla();
         let padding = settings::current(cx).terminal.padding;
-        let status = if !self.connected {
-            "Disconnected".to_string()
-        } else {
-            self.screen
-                .as_ref()
-                .map_or("Connected".into(), |s| match &s.status {
-                    Status::Running => s.title.clone(),
-                    Status::Exited { code } => format!("Exited ({code})"),
-                    Status::Failed { message } => format!("Failed: {message}"),
-                })
-        };
         let details = self
             .active
             .as_ref()
             .map_or(String::new(), |s| format!("{} · PID {}", s.id, s.pid));
         let items = self.sessions.clone();
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .on_action(cx.listener(Self::copy))
-            .on_action(cx.listener(Self::paste))
+            .when(self.selection.is_some(), |d| {
+                d.on_action(cx.listener(Self::copy))
+            })
+            .when(self.running(), |d| d.on_action(cx.listener(Self::paste)))
+            .on_action(cx.listener(Self::select_screen))
             .when(!self.embedded, |view| {
                 view.on_action(|_: &CloseWindow, window, _| window.remove_window())
                     .on_action(
@@ -831,57 +1046,25 @@ impl Render for TerminalView {
                     .on_action(cx.listener(|view, _: &Reconnect, _, cx| {
                         view.command(Command::Reconnect, cx)
                     }))
-                    .on_action(cx.listener(|view, _: &Terminate, window, cx| {
-                        if let Some(id) = view.active.as_ref().map(|session| session.id) {
-                            view.terminate(id, window, cx);
-                        }
-                    }))
+                    .when(self.running(), |view| {
+                        view.on_action(cx.listener(|view, _: &Terminate, window, cx| {
+                            if let Some(id) = view.active.as_ref().map(|session| session.id) {
+                                view.terminate(id, window, cx);
+                            }
+                        }))
+                    })
             })
+            .children((!self.embedded || self.connection_failed()).then(|| self.header(window, cx)))
             .children(
-                (!self.embedded || !self.connected || self.exited()).then(|| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
+                (!self.message.is_empty() && self.message != "Connecting…").then(|| {
+                    crate::hint("terminal-message", self.message.clone())
                         .px_3()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Label::new(status).id("connection-status")),
-                        )
-                        .children((!self.embedded).then(|| {
-                            Button::new("new")
-                                .label("New session")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.command(Command::New, cx);
-                                    view.focus.focus(window, cx);
-                                }))
-                        }))
-                        .children((!self.embedded || !self.connected).then(|| {
-                            Button::new("reconnect")
-                                .label("Reconnect")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.command(Command::Reconnect, cx);
-                                    view.focus.focus(window, cx);
-                                }))
-                        }))
-                        .children((!self.embedded).then(|| {
-                            Button::new("terminate")
-                                .label("Terminate")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    if let Some(id) = view.active.as_ref().map(|s| s.id) {
-                                        view.terminate(id, window, cx);
-                                    }
-                                }))
-                        }))
+                        .py_1()
+                        .truncate()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(self.message.clone())
                 }),
-            )
-            .children(
-                (!self.message.is_empty())
-                    .then(|| div().px_3().py_1().text_sm().child(self.message.clone())),
             )
             .children(items.into_iter().enumerate().map(|(index, session)| {
                 let id = session.id;
@@ -894,7 +1077,7 @@ impl Render for TerminalView {
                     ))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.command(Command::Attach(id), cx);
-                        view.focus.focus(window, cx);
+                        view.activate(window, cx);
                     }))
             }))
             .child(
@@ -905,7 +1088,9 @@ impl Render for TerminalView {
                     .overflow_hidden()
                     .test_support()
                     .role(Role::Group)
-                    .aria_label(if self.connected && self.snapshot_ready {
+                    .aria_label(if self.exited() {
+                        "Terminal exited"
+                    } else if self.running() {
                         "Terminal ready"
                     } else {
                         "Terminal pending"
@@ -932,10 +1117,45 @@ impl Render for TerminalView {
                             },
                         )
                         .size_full(),
-                    ),
+                    )
+                    .map(|terminal| {
+                        if self.embedded {
+                            return terminal.into_any_element();
+                        }
+                        let view = cx.weak_entity();
+                        terminal
+                            .context_menu(move |menu, window, cx| {
+                                let Some(view) = view.upgrade() else {
+                                    return menu;
+                                };
+                                Self::edit_menu(crate::fit_menu(menu, window), &view, cx)
+                            })
+                            .occlude(true)
+                            .into_any_element()
+                    }),
             )
+            .children((self.scroll_offset > 0).then(|| {
+                let rows = self.scroll_offset;
+                div().absolute().bottom_3().right_3().child(
+                    crate::hint("hint-scroll-bottom", "Return to live output").child(
+                        Button::new("scroll-bottom")
+                            .icon(IconName::ArrowDownToLine)
+                            .small()
+                            .label(if rows == 1 {
+                                "1 line up".into()
+                            } else {
+                                format!("{rows} lines up")
+                            })
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.scroll(0, cx);
+                                view.activate(window, cx);
+                            })),
+                    ),
+                )
+            }))
             .children((!self.embedded).then(|| {
-                div()
+                crate::hint("session-details", details.clone())
+                    .truncate()
                     .px_3()
                     .py_1()
                     .text_xs()

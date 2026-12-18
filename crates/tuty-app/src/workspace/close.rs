@@ -1,0 +1,146 @@
+//! An explicit close can stop jobs. The server checks for activity on the
+//! original sessions, and validates the same bindings again after consent.
+use super::WorkspaceView;
+use gpui_kit::{
+    component::{
+        ActiveTheme, WindowExt,
+        button::{Button, ButtonVariants},
+        dialog::DialogEntrance,
+    },
+    *,
+};
+use tuty_protocol::{CloseTarget, Request, SessionId, Tab};
+
+impl WorkspaceView {
+    fn closing_tab(&self, target: &CloseTarget) -> Option<&Tab> {
+        let layout = self.layout.as_ref()?;
+        let current = layout.close_target(target.workspace, target.tab, target.pane)?;
+        if current != *target {
+            return None;
+        }
+        layout
+            .tree
+            .workspace(target.workspace)?
+            .tabs()
+            .find(|t| t.id == target.tab)
+    }
+
+    pub(super) fn confirm_close(
+        &mut self,
+        target: CloseTarget,
+        busy: &[SessionId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .closing_tab(&target)
+            .filter(|_| !window.has_active_dialog(cx))
+        else {
+            self.message = "Close canceled. Check the tab and try again.".into();
+            cx.notify();
+            return;
+        };
+        let name = self.tab_title(tab, cx);
+        let (heading, label, detail) = if let Some(pane) = target.pane {
+            let side = if tab.right.is_none() {
+                "this pane"
+            } else if pane == tab.left {
+                "the left pane"
+            } else {
+                "the right pane"
+            };
+            (
+                "Close pane?",
+                "Close Pane",
+                format!("A process may still be running in {side}. Closing it stops its session."),
+            )
+        } else if tab.right.is_some() {
+            let activity = if busy.len() > 1 {
+                "Processes may still be running in both panes."
+            } else if target.bindings[0].1.is_some_and(|id| busy.contains(&id)) {
+                "A process may still be running in the left pane."
+            } else {
+                "A process may still be running in the right pane."
+            };
+            (
+                "Close tab?",
+                "Close Tab",
+                format!("{activity} Closing this tab stops both sessions."),
+            )
+        } else {
+            (
+                "Close tab?",
+                "Close Tab",
+                "A process may still be running. Closing this tab stops the session.".to_string(),
+            )
+        };
+
+        // Default to the safe action. Return must never confirm a close
+        // just because the user was still typing into the terminal.
+        let cancel = cx.focus_handle();
+        let initial_focus = cancel.clone();
+        let view = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let restore = view.clone();
+            let view = view.clone();
+            let target = target.clone();
+            dialog
+                .title(heading)
+                .width(px(436.))
+                .centered()
+                .close_button(false)
+                .overlay_closable(false)
+                .entrance(DialogEntrance::None)
+                .on_close(move |_, window, cx| {
+                    let restore = restore.clone();
+                    window.defer(cx, move |window, cx| {
+                        if !window.has_active_dialog(cx) {
+                            let _ = restore.update(cx, |view, cx| view.restore_focus(window, cx));
+                        }
+                    });
+                })
+                .child(div().truncate().child(name.clone()))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(detail.clone()),
+                )
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-close")
+                                .label("Cancel")
+                                .track_focus(&cancel)
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(Button::new("confirm-close").label(label).danger().on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let _ = view.update(cx, |view, cx| {
+                                    if view.closing_tab(&target).is_some() && view.connected {
+                                        view.navigate(
+                                            Request::CloseTerminals {
+                                                target: target.clone(),
+                                                confirmed: true,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        view.message =
+                                            "The tab or session changed. Close canceled.".into();
+                                        view.restore_focus(window, cx);
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        )),
+                )
+        });
+        initial_focus.focus(window, cx);
+    }
+}

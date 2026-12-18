@@ -5,7 +5,7 @@ mod workspace;
 use anyhow::{Context, Result};
 use automation::Automation;
 use fs2::FileExt;
-use session::Session;
+use session::{CloseState, Session};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -20,8 +20,8 @@ use tokio::{
     task::JoinSet,
 };
 use tuty_protocol::{
-    Create, ErrorCode, EventKind, EventTarget, Launch, LaunchInfo, Layout, LayoutAction, MAX_FRAME,
-    Request, Response, SessionId, Size, Status, SurfaceId, VERSION,
+    CloseTarget, Create, ErrorCode, EventKind, EventTarget, Launch, LaunchInfo, Layout,
+    LayoutAction, MAX_FRAME, Request, Response, SessionId, Size, Status, SurfaceId, VERSION,
 };
 use uuid::Uuid;
 use workspace::Store;
@@ -280,6 +280,18 @@ struct Connection {
     attached: Option<SessionId>,
     last_view: Option<(u64, usize)>,
 }
+enum LayoutEdit {
+    Apply(LayoutAction),
+    Present(LayoutAction),
+    Close {
+        target: CloseTarget,
+        confirmed: bool,
+    },
+}
+enum EditResult {
+    Done(Response),
+    Recheck(CloseTarget),
+}
 impl Connection {
     fn session(&self, id: SessionId, attached: bool) -> Result<Arc<Session>, Failure> {
         let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -305,18 +317,36 @@ impl Connection {
         }
         self.last_view = None;
     }
-    async fn change_layout(
+    async fn change_layout(&self, mut edit: LayoutEdit) -> Result<Response, Failure> {
+        // Losing focus can make an idle shell run a prompt helper. Recheck
+        // briefly without holding any locks. Each pass validates the target.
+        let deadline = std::time::Instant::now() + Duration::from_millis(320);
+        loop {
+            match self.try_edit(edit, deadline).await? {
+                EditResult::Done(reply) => return Ok(reply),
+                EditResult::Recheck(target) => {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    edit = LayoutEdit::Close {
+                        target,
+                        confirmed: false,
+                    };
+                }
+            }
+        }
+    }
+
+    async fn try_edit(
         &self,
-        action: LayoutAction,
-        presentation: bool,
-    ) -> Result<Response, Failure> {
+        edit: LayoutEdit,
+        deadline: std::time::Instant,
+    ) -> Result<EditResult, Failure> {
         let workspaces = self.workspaces.clone();
         let registry = self.registry.clone();
         let mutation = workspaces.mutation.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _mutation = mutation;
             let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
-            if presentation
+            if matches!(edit, LayoutEdit::Present(_))
                 && registry
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -328,11 +358,53 @@ impl Connection {
                     "open a workspace window to present the overlay",
                 ));
             }
+            let mut stop = Vec::new();
+            let action = match edit {
+                LayoutEdit::Apply(action) | LayoutEdit::Present(action) => action,
+                LayoutEdit::Close { target, confirmed } => {
+                    // A second client may have moved the tab or replaced a shell
+                    // while the first client was showing the confirmation.
+                    let action = store.model.close_action(&target).map_err(invalid)?;
+                    {
+                        let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                        for id in target.bindings.iter().filter_map(|(_, id)| *id) {
+                            let session = registry.sessions.get(&id).ok_or_else(|| {
+                                failure(ErrorCode::UnknownSession, "unknown session")
+                            })?;
+                            stop.push(session.clone());
+                        }
+                    }
+                    if !confirmed {
+                        let mut busy = Vec::new();
+                        let mut recheck = false;
+                        for session in &stop {
+                            match session.close_state() {
+                                CloseState::Idle => continue,
+                                CloseState::Recheck => recheck = true,
+                                CloseState::Busy => {}
+                            }
+                            busy.push(session.id);
+                        }
+                        if recheck && std::time::Instant::now() < deadline {
+                            return Ok(EditResult::Recheck(target));
+                        }
+                        if !busy.is_empty() {
+                            return Ok(EditResult::Done(Response::ConfirmClose { target, busy }));
+                        }
+                    }
+                    action
+                }
+            };
             let mut next = store.model.clone();
             let target = next.layout_target(&action);
             let changed = next.apply(action).map_err(invalid)?;
             if changed {
                 store.commit(next).map_err(internal)?;
+                // Persistence can fail. Don't touch any process until the entire
+                // edit has committed, including both sides of a split.
+                for session in stop {
+                    session.terminate();
+                }
             }
             let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
             if changed {
@@ -343,11 +415,13 @@ impl Connection {
                     },
                 );
             }
-            Ok(registry.project(
-                store
-                    .model
-                    .projection(None)
-                    .expect("unconditional projection"),
+            Ok(EditResult::Done(
+                registry.project(
+                    store
+                        .model
+                        .projection(None)
+                        .expect("unconditional projection"),
+                ),
             ))
         })
         .await
@@ -591,7 +665,11 @@ impl Connection {
                     .await
                     .map_err(internal)?
                 }
-                Request::Layout(action) => self.change_layout(action, false).await?,
+                Request::Layout(action) => self.change_layout(LayoutEdit::Apply(action)).await?,
+                Request::CloseTerminals { target, confirmed } => {
+                    self.change_layout(LayoutEdit::Close { target, confirmed })
+                        .await?
+                }
                 Request::Launch(launch) => self.launch(Some(launch), None, None).await?,
                 Request::EnsureMainTab { workspace } => {
                     self.launch(None, None, Some(workspace)).await?
@@ -649,8 +727,11 @@ impl Connection {
                     Response::Ok
                 }
                 Request::PresentOverlay { workspace, visible } => {
-                    self.change_layout(LayoutAction::Overlay { workspace, visible }, true)
-                        .await?
+                    self.change_layout(LayoutEdit::Present(LayoutAction::Overlay {
+                        workspace,
+                        visible,
+                    }))
+                    .await?
                 }
                 Request::SessionText { id, scroll_offset } => {
                     Response::Text(self.session(id, false)?.text(scroll_offset))

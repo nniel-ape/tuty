@@ -1,60 +1,11 @@
-use super::WorkspaceView;
+use super::{Builtin, Origin, WorkspaceView};
 use gpui_kit::{
-    component::{ActiveTheme, input::Input},
+    assets::IconName,
+    component::{ActiveTheme, Icon, Sizable, input::Input, scroll::ScrollableElement},
     prelude::FluentBuilder,
     *,
 };
-use tuty_protocol::{LayoutAction, SessionId, SurfaceId, TabId, WorkspaceId};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Builtin {
-    Settings,
-    ToggleSidebar,
-    OpenProject,
-    CloseProject,
-    NewTab,
-    NewOverlay,
-    SplitRight,
-    ToggleOverlay,
-    NextWorkspace,
-    NextTab,
-    NextPane,
-    MoveToTab,
-    MoveToOverlay,
-    MoveLeft,
-    MoveRight,
-    RenameTab,
-    ClosePane,
-    CloseTab,
-    MoveTabToOverlay,
-    MoveTabToWorkspace,
-    Terminate,
-    Reconnect,
-}
-const COMMANDS: &[(Builtin, &str, &str)] = &[
-    (Builtin::ToggleSidebar, "Toggle sidebar", ""),
-    (Builtin::Settings, "Settings", "⌘,"),
-    (Builtin::OpenProject, "Open project folder", "⌘O"),
-    (Builtin::CloseProject, "Close empty workspace", ""),
-    (Builtin::NewTab, "New terminal tab", "⌘T"),
-    (Builtin::NewOverlay, "New overlay terminal", ""),
-    (Builtin::SplitRight, "Split right", "⌘D"),
-    (Builtin::ToggleOverlay, "Toggle workspace overlay", "⇧⌘J"),
-    (Builtin::NextWorkspace, "Next workspace", "⌥⌘↓"),
-    (Builtin::NextTab, "Next tab", "⌥⌘→"),
-    (Builtin::NextPane, "Switch split pane", "⌥⌘↑"),
-    (Builtin::MoveToTab, "Move terminal to new tab", ""),
-    (Builtin::MoveToOverlay, "Move terminal to overlay", ""),
-    (Builtin::MoveLeft, "Move terminal to left pane", ""),
-    (Builtin::MoveRight, "Move terminal to right pane", ""),
-    (Builtin::RenameTab, "Rename tab", ""),
-    (Builtin::ClosePane, "Detach and close pane", ""),
-    (Builtin::CloseTab, "Detach and close tab", ""),
-    (Builtin::MoveTabToOverlay, "Move tab to overlay", ""),
-    (Builtin::MoveTabToWorkspace, "Move tab to workspace", ""),
-    (Builtin::Terminate, "Terminate session", ""),
-    (Builtin::Reconnect, "Reconnect", ""),
-];
+use tuty_protocol::{LayoutAction, WorkspaceId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -70,23 +21,17 @@ impl Target {
 struct Row {
     title: String,
     detail: String,
+    hint: String,
+    icon: IconName,
     target: Target,
-    score: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Origin {
-    workspace: Option<WorkspaceId>,
-    tab: Option<TabId>,
-    surface: Option<SurfaceId>,
-    session: Option<SessionId>,
+    score: (u8, usize),
 }
 
 pub(super) struct Palette {
     pub origin: Origin,
     pub query: SharedString,
     selected: Option<Target>,
-    rename: Option<TabId>,
+    scroll: ScrollHandle,
 }
 
 impl Palette {
@@ -97,103 +42,25 @@ impl Palette {
 }
 
 impl WorkspaceView {
-    pub(super) fn origin(&self) -> Origin {
-        let workspace = self.active();
-        let surface = workspace.and_then(|item| item.focused());
-        Origin {
-            workspace: workspace.map(|item| item.id),
-            tab: workspace
-                .and_then(|item| item.visible_tab())
-                .map(|tab| tab.id),
-            surface,
-            session: surface.and_then(|id| self.layout.as_ref()?.surface(id)?.session),
-        }
-    }
-
-    pub(super) fn show_palette(
-        &mut self,
-        rename: Option<(TabId, String)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let query = rename
-            .as_ref()
-            .map_or_else(String::new, |(_, name)| name.clone());
+    pub(super) fn show_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_input
-            .update(cx, |input, cx| input.set_value(query.clone(), window, cx));
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.palette = Some(Palette {
             origin: self.origin(),
-            query: query.into(),
+            query: "".into(),
             selected: None,
-            rename: rename.map(|(id, _)| id),
+            scroll: ScrollHandle::new(),
         });
         self.select_first(cx);
         cx.focus_view(&self.palette_input, window);
         cx.notify();
     }
 
-    pub(super) fn available(&self, command: Builtin) -> bool {
-        if matches!(
-            command,
-            Builtin::Reconnect | Builtin::Settings | Builtin::ToggleSidebar
-        ) {
-            return true;
-        }
-        if matches!(command, Builtin::OpenProject) {
-            return self.connected;
-        }
-        let Some(workspace) = self.active().filter(|_| self.connected) else {
-            return false;
-        };
-        let tab = workspace.visible_tab();
-        match command {
-            Builtin::CloseProject => workspace.tabs.is_empty() && workspace.overlay.is_empty(),
-            Builtin::SplitRight => {
-                !workspace.overlay_visible && tab.is_some_and(|tab| tab.right.is_none())
-            }
-            Builtin::NextWorkspace => self
-                .layout
-                .as_ref()
-                .is_some_and(|layout| layout.tree.workspaces.len() > 1),
-            Builtin::NextTab => {
-                if workspace.overlay_visible {
-                    workspace.overlay.len() > 1
-                } else {
-                    workspace.tabs.len() > 1
-                }
-            }
-            Builtin::NextPane => tab.is_some_and(|tab| tab.right.is_some()),
-            Builtin::MoveToOverlay => !workspace.overlay_visible && tab.is_some(),
-            Builtin::MoveToTab => {
-                tab.is_some_and(|tab| workspace.overlay_visible || tab.right.is_some())
-            }
-            Builtin::MoveLeft | Builtin::MoveRight => {
-                let Some(main) = workspace
-                    .tabs
-                    .iter()
-                    .find(|tab| Some(tab.id) == workspace.active_tab)
-                else {
-                    return false;
-                };
-                if workspace.overlay_visible {
-                    tab.is_some() && main.right.is_none()
-                } else {
-                    let desired = if matches!(command, Builtin::MoveLeft) {
-                        Some(main.left)
-                    } else {
-                        main.right
-                    };
-                    main.right.is_some() && Some(main.focus) != desired
-                }
-            }
-            Builtin::RenameTab | Builtin::ClosePane | Builtin::CloseTab => tab.is_some(),
-            Builtin::MoveTabToOverlay => !workspace.overlay_visible && tab.is_some(),
-            Builtin::MoveTabToWorkspace => workspace.overlay_visible && tab.is_some(),
-            Builtin::Terminate => workspace
-                .focused()
-                .and_then(|id| self.panes.get(&id))
-                .is_some(),
-            _ => true,
+    pub(super) fn reveal_palette_selection(&self, cx: &App) {
+        if let Some(palette) = &self.palette
+            && let Some(i) = palette.selected_index(&self.rows(cx))
+        {
+            palette.scroll.scroll_to_item(i);
         }
     }
 
@@ -201,6 +68,7 @@ impl WorkspaceView {
         let first = self.rows(cx).into_iter().next().map(|r| r.target);
         if let Some(palette) = &mut self.palette {
             palette.selected = first;
+            palette.scroll.scroll_to_top_of_item(0);
         }
     }
 
@@ -208,31 +76,39 @@ impl WorkspaceView {
         let Some(palette) = &self.palette else {
             return Vec::new();
         };
-        if palette.rename.is_some() {
-            return Vec::new();
-        }
-        let query = palette.query.to_lowercase();
+        let query = palette.query.trim().to_lowercase();
         let mut rows = Vec::new();
-        let mut add = |title: &str, detail: String, target| {
-            let haystack = format!("{title} {detail}").to_lowercase();
-            if let Some(score) = fuzzy(&query, &haystack) {
+        let mut add = |title: &str, detail: String, path: Option<&str>, icon: IconName, target| {
+            if let Some(score) = rank(&query, title, &detail, path) {
+                let mut hint = format!("{title}\n{detail}");
+                if let Some(path) = path
+                    && !detail.ends_with(path)
+                {
+                    hint.push('\n');
+                    hint.push_str(path);
+                }
                 rows.push(Row {
                     title: title.into(),
                     detail,
+                    hint,
+                    icon,
                     target,
                     score,
                 });
             }
         };
-        for &(builtin, label, keys) in COMMANDS {
-            if self.available(builtin) {
+        for &builtin in Builtin::ALL {
+            if self.available(builtin, cx) {
+                let keys = builtin.shortcut();
                 add(
-                    label,
+                    builtin.title(),
                     if keys.is_empty() {
                         "Command".into()
                     } else {
                         format!("Command  ·  {keys}")
                     },
+                    None,
+                    builtin.icon(),
                     Target::Builtin(builtin),
                 );
             }
@@ -245,10 +121,9 @@ impl WorkspaceView {
                     .is_some_and(|layout| layout.tree.workspace(*id).is_some())
         }) {
             for (command, binding) in &self.custom.items {
-                let detail = command
-                    .shortcut
+                let detail = binding
                     .as_ref()
-                    .filter(|_| binding.is_some())
+                    .and_then(super::custom::shortcut_label)
                     .map_or_else(
                         || "User command".into(),
                         |key| format!("User command  ·  {key}"),
@@ -256,6 +131,8 @@ impl WorkspaceView {
                 add(
                     &command.title,
                     detail,
+                    None,
+                    IconName::Play,
                     Target::User {
                         workspace,
                         id: command.id.clone(),
@@ -265,31 +142,36 @@ impl WorkspaceView {
         }
         if let Some(layout) = self.layout.as_ref().filter(|_| self.connected) {
             for workspace in &layout.tree.workspaces {
+                let path = workspace.root.to_string_lossy();
                 add(
                     &workspace.name,
-                    format!("Workspace  ·  {}", workspace.root.display()),
+                    format!("Workspace  ·  {path}"),
+                    Some(&path),
+                    IconName::Folder,
                     Target::Navigate(LayoutAction::ActivateWorkspace {
                         workspace: workspace.id,
                     }),
                 );
-                for tab in workspace.tabs() {
-                    let kind = if workspace.overlay.iter().any(|item| item.id == tab.id) {
-                        "Overlay tab"
-                    } else {
-                        "Tab"
-                    };
-                    add(
-                        &self.tab_title(tab, cx),
-                        format!(
-                            "{kind}  ·  {}  ·  {}",
-                            workspace.name,
-                            workspace.root.display()
-                        ),
-                        Target::Navigate(LayoutAction::ActivateTab {
-                            workspace: workspace.id,
-                            tab: tab.id,
-                        }),
-                    );
+                for (tabs, kind, icon) in [
+                    (&workspace.tabs, "Tab", IconName::SquareTerminal),
+                    (&workspace.overlay, "Overlay tab", IconName::Layers),
+                ] {
+                    for (n, tab) in tabs.iter().enumerate() {
+                        add(
+                            &self.tab_title(tab, cx),
+                            format!("{kind} {}  ·  {}", n + 1, workspace.name),
+                            Some(&path),
+                            if tab.right.is_some() {
+                                IconName::Columns2
+                            } else {
+                                icon
+                            },
+                            Target::Navigate(LayoutAction::ActivateTab {
+                                workspace: workspace.id,
+                                tab: tab.id,
+                            }),
+                        );
+                    }
                 }
             }
         }
@@ -297,39 +179,44 @@ impl WorkspaceView {
         rows
     }
 
+    fn dismiss_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
     fn palette_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(palette) = &self.palette else { return };
-        match event.keystroke.key.as_str() {
-            "escape" => {
-                self.palette = None;
-                self.restore_focus(window, cx);
-            }
+        let key = event.keystroke.key.as_str();
+        match key {
+            "escape" => self.dismiss_palette(window, cx),
             "enter" => {
-                if let Some(tab) = palette.rename {
-                    let name = self.palette_input.read(cx).value().to_string();
-                    if !name.trim().is_empty() {
-                        self.target(
-                            Target::Navigate(LayoutAction::RenameTab { tab, name }),
-                            window,
-                            cx,
-                        );
-                    }
-                } else {
-                    let rows = self.rows(cx);
-                    if let Some(row) = palette.selected_index(&rows).and_then(|i| rows.get(i)) {
-                        self.target(row.target.clone(), window, cx);
-                    }
+                let rows = self.rows(cx);
+                if let Some(i) = palette.selected_index(&rows) {
+                    self.target(rows[i].target.clone(), window, cx);
                 }
             }
-            "up" | "down" if palette.rename.is_none() => {
+            "up" | "down" | "pageup" | "pagedown" => {
                 let rows = self.rows(cx);
-                let next = match palette.selected_index(&rows) {
-                    Some(i) if event.keystroke.key == "up" => i.saturating_sub(1),
-                    Some(i) => (i + 1).min(rows.len() - 1),
-                    None => 0,
+                let current = palette.selected_index(&rows);
+                let page = palette
+                    .scroll
+                    .bottom_item()
+                    .saturating_sub(palette.scroll.top_item())
+                    .max(1);
+                let last = rows.len().saturating_sub(1);
+                let next = match (key, current) {
+                    ("up", Some(0) | None) => last,
+                    ("up", Some(i)) => i - 1,
+                    ("down", Some(i)) if i < last => i + 1,
+                    ("pageup", Some(i)) => i.saturating_sub(page),
+                    ("pagedown", Some(i)) => (i + page).min(last),
+                    _ => 0,
                 };
                 if let Some(palette) = &mut self.palette {
                     palette.selected = rows.get(next).map(|row| row.target.clone());
+                    palette.scroll.scroll_to_item(next);
                 }
             }
             _ => return,
@@ -338,12 +225,94 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(super) fn palette_element(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    fn result_row(
+        &self,
+        row: Row,
+        selected: bool,
+        query: &str,
+        height: Pixels,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let highlight = HighlightStyle {
+            color: Some(theme.primary),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let ranges = match_ranges(query, &row.title);
+        let label = StyledText::new(row.title.clone())
+            .with_highlights(ranges.into_iter().map(|range| (range, highlight)));
+        let id = row.target.element_id();
+        let detail = match &row.target {
+            Target::Builtin(command) if compact => command.shortcut().to_owned(),
+            _ => row.detail.clone(),
+        };
+        crate::hint(id, row.hint)
+            .test_support()
+            .role(Role::ListBoxOption)
+            .aria_label(row.title)
+            .aria_description(row.detail.clone())
+            .aria_selected(selected)
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(height)
+            .rounded_md()
+            .text_sm()
+            .cursor_pointer()
+            .when(selected, |item| item.bg(theme.list_active))
+            .when(!selected, |item| {
+                item.hover(|style| style.bg(theme.list_hover))
+            })
+            .child(
+                Icon::new(row.icon)
+                    .small()
+                    .flex_shrink_0()
+                    .text_color(if selected {
+                        theme.primary
+                    } else {
+                        theme.muted_foreground
+                    }),
+            )
+            .child(div().min_w_0().flex_1().truncate().child(label))
+            .children((!detail.is_empty()).then(|| {
+                div()
+                    .max_w(relative(if compact { 0.35 } else { 0.47 }))
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(detail)
+            }))
+            .on_click(
+                cx.listener(move |view, _, window, cx| view.target(row.target.clone(), window, cx)),
+            )
+    }
+
+    pub(super) fn palette_element(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let palette = self.palette.as_ref()?;
         let rows = self.rows(cx);
         let selected = palette.selected_index(&rows);
-        let start = selected.unwrap_or_default().saturating_sub(7);
         let theme = cx.theme();
+        let size = window.viewport_size();
+        let top = (size.height * 0.08).min(px(72.));
+        let scale = window.rem_size();
+        let compact = size.width.min(px(560.)) < scale * 24.;
+        let row_height = (scale * 1.6).max(px(34.));
+        let footer = size.height > px(230.).max(scale * 10.);
+        let padding = scale * if footer { 6. } else { 4. } + px(22.);
+        let visible_rows = ((size.height - top - padding) / row_height)
+            .floor()
+            .clamp(1., 9.);
+        let height = row_height * visible_rows;
+        let count = rows.len();
+        let query = palette.query.trim().to_lowercase();
         Some(
             div()
                 .absolute()
@@ -351,71 +320,149 @@ impl WorkspaceView {
                 .flex()
                 .justify_center()
                 .items_start()
-                .pt(px(54.))
+                .pt(top)
+                .px_2()
                 .bg(rgba(0x00000055))
                 .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .capture_key_down(cx.listener(Self::palette_key))
+                .on_action(cx.listener(|view, _: &crate::CloseWindow, window, cx| {
+                    view.dismiss_palette(window, cx)
+                }))
                 .child(
                     div()
                         .id("command-palette")
+                        .test_support()
                         .role(Role::Dialog)
                         .aria_label("Command palette")
                         .w(px(560.))
                         .max_w_full()
-                        .p_2()
-                        .rounded_md()
+                        .min_w_0()
+                        .rounded_lg()
                         .bg(theme.popover)
                         .text_color(theme.popover_foreground)
                         .border_1()
                         .border_color(theme.border)
                         .shadow_lg()
-                        .children(
-                            palette
-                                .rename
-                                .map(|_| div().p_2().text_sm().child("Rename tab")),
-                        )
-                        .child(Input::new(&self.palette_input))
-                        .children((palette.rename.is_none() && rows.is_empty()).then(|| {
-                            div()
-                                .p_3()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child("No matching commands or tabs")
+                        .on_mouse_down_out(cx.listener(|view, _, w, cx| {
+                            view.dismiss_palette(w, cx);
+                            cx.stop_propagation();
                         }))
-                        .children(rows.into_iter().enumerate().skip(start).take(8).map(
-                            |(index, row)| {
+                        .child(
+                            div().p_2().border_b_1().border_color(theme.border).child(
+                                Input::new(&self.palette_input)
+                                    .appearance(false)
+                                    .cleanable(true)
+                                    .prefix(
+                                        Icon::new(IconName::Search)
+                                            .small()
+                                            .text_color(theme.muted_foreground),
+                                    ),
+                            ),
+                        )
+                        .when(count == 0, |popup| {
+                            popup.child(
                                 div()
-                                    .id(row.target.element_id())
-                                    .role(Role::ListBoxOption)
-                                    .aria_label(row.title.clone())
+                                    .p_4()
+                                    .text_sm()
+                                    .text_center()
+                                    .text_color(theme.muted_foreground)
+                                    .child("No matching commands, tabs or workspaces"),
+                            )
+                        })
+                        .when(count > 0, |popup| {
+                            popup.child(
+                                div().p_1().child(
+                                    div()
+                                        .id("palette-list")
+                                        .test_support()
+                                        .role(Role::ListBox)
+                                        .max_h(height)
+                                        .overflow_y_scroll()
+                                        .track_scroll(&palette.scroll)
+                                        .children(rows.into_iter().enumerate().map(
+                                            |(index, row)| {
+                                                self.result_row(
+                                                    row,
+                                                    selected == Some(index),
+                                                    &query,
+                                                    row_height,
+                                                    compact,
+                                                    cx,
+                                                )
+                                            },
+                                        ))
+                                        .vertical_scrollbar(&palette.scroll),
+                                ),
+                            )
+                        })
+                        .when(footer, |popup| {
+                            popup.child(
+                                div()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
                                     .gap_3()
+                                    .items_center()
                                     .px_3()
                                     .py_2()
-                                    .rounded_sm()
-                                    .text_sm()
-                                    .cursor_pointer()
-                                    .when(Some(index) == selected, |item| item.bg(theme.accent))
-                                    .hover(|style| style.bg(theme.accent))
-                                    .child(div().truncate().child(row.title))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(row.detail),
-                                    )
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.target(row.target.clone(), window, cx)
-                                    }))
-                            },
-                        )),
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .when(count > 0, |footer| {
+                                        footer.child(format!(
+                                            "{} / {count}",
+                                            selected.map_or(0, |i| i + 1)
+                                        ))
+                                    })
+                                    .child(div().flex_1())
+                                    .when(count > 0 && !compact, |footer| {
+                                        footer.child("↑↓  Navigate").child("↵  Select")
+                                    })
+                                    .child("Esc  Close"),
+                            )
+                        }),
                 )
                 .into_any_element(),
         )
     }
+}
+
+// Use offsets from the original text. Lowercasing can change its byte length.
+fn match_ranges(query: &str, title: &str) -> Vec<std::ops::Range<usize>> {
+    let mut chars = title.char_indices();
+    let mut ranges = Vec::new();
+    for wanted in query.chars().filter(|c| !c.is_whitespace()) {
+        let Some((i, ch)) = chars.find(|(_, ch)| ch.to_lowercase().any(|c| c == wanted)) else {
+            break;
+        };
+        ranges.push(i..i + ch.len_utf8());
+    }
+    ranges
+}
+
+// Keep actual titles ahead of matches in their context. A path is useful as
+// a literal filter, but matching scattered letters across it creates noise.
+fn rank(query: &str, title: &str, detail: &str, path: Option<&str>) -> Option<(u8, usize)> {
+    if query.is_empty() {
+        return Some((0, 0));
+    }
+    let title = title.to_lowercase();
+    if title == query {
+        return Some((0, 0));
+    }
+    if let Some(i) = title.find(query) {
+        return Some((1, i));
+    }
+    if let Some(score) = fuzzy(query, &title) {
+        return Some((2, score));
+    }
+    let visible = path
+        .and_then(|path| detail.strip_suffix(path))
+        .unwrap_or(detail);
+    if let Some(score) = fuzzy(query, &format!("{title} {}", visible.to_lowercase())) {
+        return Some((3, score));
+    }
+    path?.to_lowercase().find(query).map(|score| (4, score))
 }
 
 fn fuzzy(query: &str, value: &str) -> Option<usize> {
@@ -429,7 +476,30 @@ fn fuzzy(query: &str, value: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Builtin, LayoutAction, Origin, Palette, Row, TabId, Target, WorkspaceId};
+    use super::{Builtin, LayoutAction, Origin, Palette, Row, Target, WorkspaceId};
+    use tuty_protocol::TabId;
+    #[test]
+    fn highlights_use_original_unicode_byte_boundaries() {
+        let title = "İş Привет 世界";
+        let parts: Vec<_> = super::match_ranges("iпт界", title)
+            .into_iter()
+            .map(|r| &title[r])
+            .collect();
+        assert_eq!(parts, ["İ", "П", "т", "界"]);
+    }
+
+    #[test]
+    fn search_prefers_titles_and_does_not_span_unrelated_path_fragments() {
+        use super::rank;
+        let path = Some("/private/tmp/tuty-interactions-t1lerz87/Juniper");
+        assert!(rank("compiler", "Documentation", "Workspace", path).is_none());
+        assert!(rank("juniper", "Documentation", "Workspace", path).is_some());
+        assert!(rank("build orch", "Build", "Tab 1 · Orchard", path).is_some());
+        let exact = rank("build", "Build", "Tab 1 · Orchard", None).unwrap();
+        let loose = rank("build", "Background UI load", "User command", None).unwrap();
+        assert!(exact < loose);
+    }
+
     #[test]
     fn changing_titles_cannot_retarget_selection() {
         let workspace = WorkspaceId::new();
@@ -440,18 +510,21 @@ mod tests {
         let palette = Palette {
             origin: Origin {
                 workspace: Some(workspace),
+                overlay: false,
                 session: None,
                 surface: None,
                 tab: None,
             },
             query: "shell".into(),
             selected: Some(target.clone()),
-            rename: None,
+            scroll: gpui_kit::ScrollHandle::new(),
         };
         let row = |target| Row {
             title: "Shell".into(),
             detail: String::new(),
-            score: 0,
+            hint: String::new(),
+            icon: super::IconName::SquareTerminal,
+            score: (0, 0),
             target,
         };
         let mut rows = vec![row(target), row(Target::Builtin(Builtin::NewTab))];
