@@ -11,19 +11,6 @@ Tuty is a terminal-first Rust application. The GUI can disappear while shells, a
 
 Write code, comments and project documentation in English. Keep unrelated edits out of the change.
 
-## Independent review in AGTerm
-
-When the user asks for Astra, a second review, or review in the right split, run `scripts/review-right.sh` from the implementation worktree. It opens the right AGTerm pane, runs a separate read-only Codex review with Astra at extra high reasoning effort (`xhigh`) on every round, and returns the report. Wait for the report before changing the diff. If AGTerm socket access is blocked by sandboxing, use the normal escalation path for the launcher.
-
-The default review covers staged, unstaged and untracked changes in the worktree. Use `--commit SHA` for a specific commit or `--base BRANCH` for a branch comparison when that is the requested scope. If unrelated work overlaps the review scope, account for it when validating the findings and keep fixes limited to the requested task.
-
-The implementing agent owns the review loop. Astra stays read-only and must never launch another review.
-
-1. Check each finding against the current code. Identify a realistic trigger and concrete impact. Reproduce it or run a targeted test where practical. Before editing, briefly report what you confirmed, rejected or left unresolved and why.
-2. Fix only confirmed, in-scope problems worth the cost and risk of the change. Skip speculative scenarios, style preferences and extremely rare, hard-to-reproduce cases with negligible impact. Investigate credible risks of data loss, security breaches or input reaching the wrong session even if rare. Revisit dismissed findings only when new evidence appears.
-3. For validation-only requests, stop after the first report. When fixes are requested, apply the worthwhile fixes, add regression coverage and run the relevant checks. Then rerun `scripts/review-right.sh` on the updated worktree and repeat the assessment. For a commit review, use the default worktree review for follow-up fixes to avoid reviewing the unchanged SHA again.
-4. Stop when no worthwhile fixes remain or after three review rounds by default. If the last round required fixes, run the checks and disclose that those edits received no further independent review. Report the round count, fixes, checks and any remaining risks.
-
 ## Version policy
 
 - Start new workspaces with the latest stable Rust toolchain and the newest edition it supports. Use the matching Cargo, rustfmt and Clippy. Prefer the latest stable releases of build, development and CI tools.
