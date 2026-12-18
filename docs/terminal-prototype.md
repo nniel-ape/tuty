@@ -9,7 +9,9 @@ sh scripts/check_terminal.sh
 sh scripts/check_terminal.sh --trace
 ```
 
-The first command runs formatting, type checks, Clippy, workspace tests, real macOS windows, the background load test, headless CLI scenarios and command and hook verification. The second runs the same suite and brings the isolated test window to the foreground for a five-second Metal System Trace. Each native run prints its own artifact directory with PNG screenshots and a JSON summary. The trace run also saves the Instruments recording and the exported event tables. Trace files can include system events from other apps. Keep them local unless reviewed before sharing.
+The first command runs formatting, type checks, Clippy, workspace tests, hidden native macOS windows, the background load test, headless CLI scenarios and command and hook verification. The second runs the same suite and brings the isolated test window to the foreground for a five-second Metal System Trace. Each native run prints its own artifact directory with PNG screenshots and a JSON summary. The trace run also saves the Instruments recording and the exported event tables. Trace files can include system events from other apps. Keep them local unless reviewed before sharing.
+
+Set `TUTY_TEST_DARK_THEME` to an installed Zed theme name to exercise the theme picker and capture its preview. Normal smoke runs request hidden windows and use the debug driver to render them offscreen. The trace scenario explicitly requests foreground presentation.
 
 The workspace scenario uses two projects with identically named tabs. It drags the divider, navigates through the palette, moves a live terminal through the split and overlay, and verifies the actual receiving session after reopening the window. Server integration tests restart the daemon with the same state directory to exercise cold restoration. They also change the live shell directory before restart and verify that the replacement shell starts in that directory with a fresh ID.
 

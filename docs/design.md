@@ -23,8 +23,26 @@ Support keyboard navigation across workspaces, main tabs, panes and overlay tabs
 
 Review a crowded sidebar, long tab names, a narrow split, a dirty editor and a running agent together. Verify that focus remains obvious, inactive work stays quiet and dismissing the overlay returns keyboard input to the expected pane.
 
-## Appearance settings
+## Window and settings
 
-Use **Tuty → Settings…** or **⌘,** to choose System, Light or Dark and set independent interface and terminal font families and sizes. The terminal picker shows fixed-width families. Settings apply to open panes as you edit them and are saved in `~/Library/Application Support/Tuty/appearance.toml`. **Reset to Defaults** restores Dark, the system interface font at 16 px and Menlo at 14 px.
+The workspace window combines native macOS window controls, the current workspace and session, and icon actions in a 32 px title bar. Each icon shows its own tooltip after 500 ms of hover. Moving to a neighbor dismisses the previous hint and restarts the delay. Main tabs live in the resizable sidebar. Drag its right edge to resize it, or use **Toggle sidebar** in the command palette. Below 350 px the sidebar temporarily hides to keep the terminal accessible. A tab launched without a name displays its live title when available. Explicit names, including `Terminal`, stay fixed.
 
-Terminal themes color the default foreground, background, cursor, selection and ANSI palette. Explicit RGB colors and palette entries set by terminal programs retain their values. While a themed view controls a session, the server reports its default palette to terminal programs. An older server that sends only RGB snapshots continues to supply the pane colors until a new server starts.
+**Tuty → Settings…** or **⌘,** opens one separate window. Changes apply immediately. **Reset to Defaults** resets all three sections.
+
+- **General** controls local scroll speed, optional right-click paste, workspace row expansion and confirmation before terminating a process. Skipping confirmation requires an explicit opt-out both in the current window and on disk. Terminal mouse reporting takes precedence over local actions unless Shift is held.
+- **Appearance** controls System, Light or Dark mode, a theme for each appearance, interface and terminal fonts, terminal colors, line height, padding and cursor, sidebar density and inactive pane dimming. Default sizes are 15 px for the system interface font and 14 px for Menlo. Terminal line height is a percentage with a minimum based on font metrics.
+- **Interface** controls title bar and sidebar actions, labels, icons and activity indicators. Hiding an action leaves its palette command available.
+
+Preferences are written atomically to `~/Library/Application Support/Tuty/settings.toml` under `[general]`, `[appearance]`, `[terminal]` and `[interface]`. The development build starts with fresh settings. It leaves the old `appearance.toml` untouched. Set `TUTY_SETTINGS` to isolate test settings.
+
+## Theme files
+
+At launch Tuty reads [Zed theme families](https://zed.dev/docs/extensions/themes) from JSON files (including comments and trailing commas) directly inside the following folders.
+
+- `~/Library/Application Support/Tuty/themes/`
+- `~/.config/zed/themes/`
+- `~/Library/Application Support/Zed/extensions/installed/*/themes/`
+
+No Zed installation or extension code is required. Search by theme name or source. Selecting a theme previews it live. Terminal colors inherit the active theme unless a separate theme is selected. Missing roles use the matching built-in palette. Invalid files are skipped with a diagnostic. The importer covers UI colors, terminal foreground, background, normal and bright ANSI colors, cursor and selection. Syntax highlighting and icon themes are outside this mapping.
+
+Explicit RGB colors and palette entries set by terminal programs retain their values. The controlling view sends the default palette to the server for terminal color queries. Use matching builds of the GUI, server and CLI. Wire protocol version 2 requires terminal palettes, workspaces and commands. Before restarting a development server, finish any running work in its sessions.
