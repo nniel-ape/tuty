@@ -9,11 +9,11 @@ Tuty is a native, terminal-first workspace for long-running shells, AI agents, c
 With full Xcode and its Metal Toolchain installed:
 
 ```sh
-cargo build --workspace --locked
-target/debug/tuty
+scripts/build-app.sh
+open target/Tuty.app
 ```
 
-Choose **New terminal tab** to start a shell. Use **Open Project…** to add another project, **⌘D** to split the active tab and **⇧⌘P** to find commands and tabs across projects. Closing the window leaves the server and its shells running.
+Open **Tuty.app** from Finder for direct launch. On first launch, Tuty opens a shell in your home directory. Use **⌘T** to add a terminal tab. Use **Open Project…** to add another project, **⌘D** to split the active tab and **⇧⌘P** to find commands and tabs across projects. Closing the window leaves the server and its shells running. This build requires a version 3 server. Finish running work before manually restarting a server from an older build.
 
 ```sh
 target/debug/tuty tree --json
