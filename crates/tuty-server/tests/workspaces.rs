@@ -230,6 +230,13 @@ async fn restored_surface_keeps_directory_and_gets_a_new_session() {
     let runtime = tempfile::tempdir_in("/tmp").unwrap();
     let project = tempfile::tempdir_in("/tmp").unwrap();
     let root = project.path().canonicalize().unwrap();
+    let expected = if cfg!(target_os = "macos") {
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        nested
+    } else {
+        root.clone()
+    };
     let given_root = root.clone();
     let socket = runtime.path().join("control.sock");
     let (send, receive) = std::sync::mpsc::channel();
@@ -237,6 +244,25 @@ async fn restored_surface_keeps_directory_and_gets_a_new_session() {
         let mut client = Client::connect(socket).unwrap();
         let workspace = workspace(&mut client, &given_root);
         let info = launch(&mut client, workspace, Placement::Tab);
+        if cfg!(target_os = "macos") {
+            type_line(&mut client, info.session.id, "cd nested");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let expected = given_root.join("nested");
+            loop {
+                let layout = tree(&mut client);
+                if layout.surface(info.surface).unwrap().directory == expected {
+                    let Response::EventBatch(events) = client.request(Request::Events { after: Some(0) }).unwrap() else {
+                        panic!("expected directory layout event");
+                    };
+                    assert!(events.events.iter().any(|event| matches!(event.kind,
+                        tuty_protocol::EventKind::Layout { revision } if revision == layout.tree.revision
+                    ) && event.target.surface == Some(info.surface)));
+                    break;
+                }
+                assert!(Instant::now() < deadline, "layout did not checkpoint the current directory");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         send.send((info.surface, info.session.id)).unwrap();
     })
     .await;
@@ -245,7 +271,7 @@ async fn restored_surface_keeps_directory_and_gets_a_new_session() {
         let mut client = Client::connect(socket).unwrap();
         assert!(client.request(Request::Attach { id: old_id }).is_err());
         let saved = tree(&mut client);
-        assert_eq!(saved.surface(surface).unwrap().directory, root);
+        assert_eq!(saved.surface(surface).unwrap().directory, expected);
         assert_eq!(saved.surface(surface).unwrap().session, None);
         let Response::Launched(first) = client.request(Request::Restore { surface }).unwrap()
         else {
@@ -257,35 +283,80 @@ async fn restored_surface_keeps_directory_and_gets_a_new_session() {
         };
         assert_ne!(first.session.id, old_id);
         assert_eq!(again.session.id, first.session.id);
-        assert_eq!(first.session.cwd, root);
+        assert_eq!(first.session.cwd, expected);
         let id = first.session.id;
-        client.request(Request::Attach { id }).unwrap();
-        client
-            .request(Request::Input {
-                id,
-                input: Input::Text("printf 'RESTORED_%s\\n' SHELL\r".into()),
-            })
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let Response::Screen(screen) = client
-                .request(Request::Screen {
-                    id,
-                    revision: None,
-                    scroll_offset: 0,
-                })
-                .unwrap()
-            else {
-                panic!("expected screen");
-            };
-            let content: String = screen.cells.iter().map(|cell| cell.text.as_str()).collect();
-            if content.contains("RESTORED_SHELL") {
-                break;
-            }
-            assert!(Instant::now() < deadline, "restored shell did not respond");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        type_line(&mut client, id, "printf 'RESTORED_%s\\n' SHELL");
+        wait_text(&mut client, id, "RESTORED_SHELL");
         client.request(Request::Terminate { id }).unwrap();
+        if expected != root {
+            std::fs::remove_dir(&expected).unwrap();
+            let Response::Launched(fallback) =
+                client.request(Request::Restore { surface }).unwrap()
+            else {
+                panic!("expected replacement shell at workspace root");
+            };
+            assert_eq!(fallback.session.cwd, root);
+        }
+    })
+    .await;
+}
+
+fn type_line(client: &mut Client, id: tuty_protocol::SessionId, command: &str) {
+    client
+        .request(Request::SessionInput {
+            id,
+            input: Input::Text(format!("{command}\r")),
+        })
+        .unwrap();
+}
+
+fn wait_text(client: &mut Client, id: tuty_protocol::SessionId, marker: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let Response::Text(text) = client
+            .request(Request::SessionText {
+                id,
+                scroll_offset: 0,
+            })
+            .unwrap()
+        else {
+            panic!("expected terminal text");
+        };
+        if text.contains(marker) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "shell did not produce {marker}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_shutdown_captures_directory_without_waiting_for_a_checkpoint() {
+    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let project = tempfile::tempdir_in("/tmp").unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let socket = runtime.path().join("control.sock");
+    serve(&socket, move |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let workspace = workspace(&mut client, &root);
+        let shell = launch(&mut client, workspace, Placement::Tab);
+        type_line(
+            &mut client,
+            shell.session.id,
+            "cd nested && printf 'DIRECTORY_%s\\n' CHANGED",
+        );
+        wait_text(&mut client, shell.session.id, "DIRECTORY_CHANGED");
+        // End the workflow immediately after the shell acknowledges the change.
+    })
+    .await;
+    serve(&socket, move |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let layout = tree(&mut client);
+        assert_eq!(layout.surfaces[0].directory, nested);
+        assert_eq!(layout.surfaces[0].session, None);
     })
     .await;
 }

@@ -3,13 +3,14 @@ mod pty;
 use anyhow::{Context, Result};
 use std::{
     collections::VecDeque,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use tuty_protocol::{
     Create, ErrorCode, EventTarget, Input, Screen, SessionId, SessionInfo, Size, Status,
@@ -19,17 +20,17 @@ use tuty_terminal::Terminal;
 pub(super) struct State {
     pub terminal: Terminal,
     pub status: Status,
+    directory: PathBuf,
 }
 pub(super) struct Session {
     pub id: SessionId,
     pub pid: u32,
-    pub cwd: std::path::PathBuf,
     pub target: EventTarget,
     pub state: Arc<Mutex<State>>,
     tx: SyncSender<Action>,
     stop: Arc<AtomicBool>,
     input_bytes: Arc<AtomicUsize>,
-    worker: Option<JoinHandle<()>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 enum Action {
     Input(Input, usize),
@@ -46,6 +47,7 @@ impl Session {
         let state = Arc::new(Mutex::new(State {
             terminal: Terminal::new(create.size),
             status: Status::Running,
+            directory: create.cwd,
         }));
         let (tx, rx) = mpsc::sync_channel(32);
         let stop = Arc::new(AtomicBool::new(false));
@@ -61,8 +63,12 @@ impl Session {
                     let mut accepted_cost = 0;
                     let mut output = [0; 8192];
                     let mut exit = None;
+                    let mut next_directory_check = Instant::now();
                     loop {
                         if stopping.load(Ordering::Acquire) {
+                            if target.surface.is_some() {
+                                Self::sample_directory(&process, &shared);
+                            }
                             exit = Some(process.terminate()?);
                         }
                         for _ in 0..32 {
@@ -119,6 +125,13 @@ impl Session {
                             outstanding.fetch_sub(accepted_cost, Ordering::AcqRel);
                             accepted_cost = 0;
                         }
+                        if exit.is_none()
+                            && target.surface.is_some()
+                            && Instant::now() >= next_directory_check
+                        {
+                            next_directory_check = Instant::now() + Duration::from_millis(500);
+                            Self::sample_directory(&process, &shared);
+                        }
                         if exit.is_none() {
                             exit = process.try_wait()?;
                         }
@@ -147,24 +160,43 @@ impl Session {
         Ok(Self {
             id,
             pid,
-            cwd: create.cwd,
             target,
             state,
             tx,
             stop,
-            worker: Some(worker),
+            worker: Mutex::new(Some(worker)),
             input_bytes,
         })
     }
+    fn sample_directory(process: &pty::Process, state: &Mutex<State>) {
+        if let Some(directory) = process.current_directory() {
+            state.lock().unwrap_or_else(|e| e.into_inner()).directory = directory;
+        }
+    }
+
+    pub fn join_worker(&self) {
+        let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
+
     pub fn info(&self) -> SessionInfo {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         SessionInfo {
             id: self.id,
             pid: self.pid,
-            cwd: self.cwd.clone(),
+            cwd: state.directory.clone(),
             title: state.terminal.title().into(),
             status: state.status.clone(),
         }
+    }
+    pub fn directory(&self) -> PathBuf {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .directory
+            .clone()
     }
     pub fn status(&self) -> Status {
         self.state
@@ -228,8 +260,6 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.terminate();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.join_worker();
     }
 }

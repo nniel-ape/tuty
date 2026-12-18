@@ -70,6 +70,58 @@ struct Workspaces {
     /// Keep a mutation in flight until it finishes even if its client task is canceled.
     mutation: Arc<tokio::sync::Mutex<()>>,
 }
+impl Workspaces {
+    async fn save_directories(&self, registry: &Shared) -> Result<()> {
+        let store = self.store.clone();
+        let registry = registry.clone();
+        let mutation = self.mutation.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _mutation = mutation;
+            let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+            let sessions: Vec<_> = {
+                let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                store
+                    .model
+                    .bound_sessions()
+                    .filter_map(|(surface, id)| {
+                        Some((surface, registry.sessions.get(&id)?.clone()))
+                    })
+                    .collect()
+            };
+            let directories = sessions
+                .iter()
+                .map(|(surface, session)| (*surface, session.id, session.directory()));
+            let targets = store.checkpoint_directories(directories)?;
+            if !targets.is_empty() {
+                let revision = store.model.revision();
+                let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                for target in targets {
+                    registry
+                        .automation
+                        .publish(target, EventKind::Layout { revision });
+                }
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    async fn checkpoint(self, registry: Shared, mut stop: tokio::sync::oneshot::Receiver<()>) {
+        let mut ticks = tokio::time::interval(Duration::from_secs(1));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                _ = ticks.tick() => {
+                    if let Err(error) = self.save_directories(&registry).await {
+                        eprintln!("save terminal directories: {error:#}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Bound socket and lifetime lock. Bind before reporting readiness to callers.
 pub struct Server {
     listener: UnixListener,
@@ -153,6 +205,12 @@ impl Server {
         tokio::pin!(shutdown);
         let mut clients = JoinSet::new();
         let (stop_hooks, hooks) = automation::spawn_hooks(self.registry.clone());
+        let (stop_checkpoint, checkpoint_signal) = tokio::sync::oneshot::channel();
+        let checkpoint = tokio::spawn(
+            self.workspaces
+                .clone()
+                .checkpoint(self.registry.clone(), checkpoint_signal),
+        );
         let mut lifecycle = tokio::time::interval(Duration::from_millis(50));
         lifecycle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let result = loop {
@@ -180,20 +238,30 @@ impl Server {
         let _ = stop_hooks.send(());
         clients.abort_all();
         while clients.join_next().await.is_some() {}
-        let _mutation = self.workspaces.mutation.lock().await;
-        let sessions: Vec<_> = self
-            .registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .sessions
-            .drain()
-            .map(|(_, session)| session)
-            .collect();
+        let _ = stop_checkpoint.send(());
+        checkpoint.await?;
+        let sessions: Vec<_> = {
+            let _mutation = self.workspaces.mutation.lock().await;
+            self.registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .values()
+                .cloned()
+                .collect()
+        };
         for session in &sessions {
             session.terminate();
         }
-        tokio::task::spawn_blocking(move || drop(sessions)).await?;
+        tokio::task::spawn_blocking(move || {
+            for session in sessions {
+                session.join_worker();
+            }
+        })
+        .await?;
+        let saved = self.workspaces.save_directories(&self.registry).await;
         hooks.await?;
+        saved.context("save terminal directories at shutdown")?;
         result
     }
 }
@@ -305,22 +373,34 @@ impl Connection {
                 (surface, cwd, launch.program, launch.args)
             } else {
                 let surface = restore.expect("restore operation supplies a surface");
-                let (cwd, existing) = next.restore(surface).map_err(invalid)?;
-                if let Some(id) = existing
-                    && let Some(info) = registry
+                let (saved, existing) = next.restore(surface).map_err(invalid)?;
+                let existing = existing.and_then(|id| {
+                    registry
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .sessions
                         .get(&id)
-                        .map(|session| session.info())
-                    && matches!(info.status, Status::Running)
-                {
-                    return Ok(Response::Launched(LaunchInfo {
-                        surface,
-                        session: info,
-                    }));
+                        .cloned()
+                });
+                let mut cwd = saved.to_path_buf();
+                if let Some(session) = existing {
+                    let info = session.info();
+                    if matches!(info.status, Status::Running) {
+                        return Ok(Response::Launched(LaunchInfo {
+                            surface,
+                            session: info,
+                        }));
+                    }
+                    cwd = info.cwd;
                 }
-                (surface, cwd.into(), None, Vec::new())
+                if !cwd.is_dir() {
+                    let workspace = next.owner(surface).map_err(internal)?;
+                    let root = &next.workspace(workspace).map_err(internal)?.root;
+                    if root.is_dir() {
+                        cwd.clone_from(root);
+                    }
+                }
+                (surface, cwd, None, Vec::new())
             };
             let create = Create {
                 cwd,
@@ -342,7 +422,8 @@ impl Connection {
                 .clone();
             let session = Arc::new(Session::spawn(create, &socket, target).map_err(invalid)?);
             let info = session.info();
-            next.bind(surface, info.id).map_err(internal)?;
+            next.bind(surface, info.id, info.cwd.clone())
+                .map_err(internal)?;
             store.commit(next).map_err(internal)?;
             let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
             registry.automation.publish(

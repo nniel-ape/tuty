@@ -38,6 +38,38 @@ impl Store {
         };
         Ok(Self { path, model })
     }
+    pub fn checkpoint_directories(
+        &mut self,
+        directories: impl IntoIterator<Item = (SurfaceId, SessionId, PathBuf)>,
+    ) -> Result<Vec<EventTarget>> {
+        let changes: Vec<_> = directories
+            .into_iter()
+            .filter(|(id, session, directory)| {
+                self.model.surfaces.get(id).is_some_and(|surface| {
+                    surface.session == Some(*session) && surface.directory != *directory
+                })
+            })
+            .collect();
+        if changes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut next = self.model.clone();
+        let mut targets = Vec::with_capacity(changes.len());
+        for (id, session, directory) in changes {
+            next.surfaces
+                .get_mut(&id)
+                .expect("checkpointed surface exists")
+                .directory = directory;
+            targets.push(EventTarget {
+                workspace: Some(next.owner(id)?),
+                surface: Some(id),
+                session: Some(session),
+            });
+        }
+        self.commit(next)?;
+        Ok(targets)
+    }
+
     pub fn commit(&mut self, mut next: Model) -> Result<()> {
         next.tree.revision = self.model.tree.revision + 1;
         let mut file = tempfile::NamedTempFile::new_in(
@@ -85,6 +117,12 @@ impl Model {
                 ..Default::default()
             },
         }
+    }
+
+    pub fn bound_sessions(&self) -> impl Iterator<Item = (SurfaceId, SessionId)> + use<'_> {
+        self.surfaces
+            .iter()
+            .filter_map(|(&id, surface)| Some((id, surface.session?)))
     }
 
     pub fn owner(&self, surface: SurfaceId) -> Result<WorkspaceId> {
@@ -249,11 +287,10 @@ impl Model {
         Ok(surface)
     }
 
-    pub fn bind(&mut self, surface: SurfaceId, id: SessionId) -> Result<()> {
-        self.surfaces
-            .get_mut(&surface)
-            .context("unknown surface")?
-            .session = Some(id);
+    pub fn bind(&mut self, surface: SurfaceId, id: SessionId, directory: PathBuf) -> Result<()> {
+        let surface = self.surfaces.get_mut(&surface).context("unknown surface")?;
+        surface.session = Some(id);
+        surface.directory = directory;
         Ok(())
     }
     pub fn restore(&self, id: SurfaceId) -> Result<(&Path, Option<SessionId>)> {

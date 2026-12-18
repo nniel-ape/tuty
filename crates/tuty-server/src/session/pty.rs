@@ -13,7 +13,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::fd::{AsFd, BorrowedFd},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -78,6 +78,44 @@ impl Process {
             reaped: false,
         })
     }
+    #[cfg(target_os = "macos")]
+    pub fn current_directory(&self) -> Option<PathBuf> {
+        use nix::libc::{PROC_PIDVNODEPATHINFO, proc_pidinfo, proc_vnodepathinfo};
+        let mut info = std::mem::MaybeUninit::<proc_vnodepathinfo>::uninit();
+        let size = std::mem::size_of::<proc_vnodepathinfo>() as i32;
+        // SAFETY: the buffer is correctly sized and aligned for this flavor of proc_pidinfo.
+        // The worker still owns the child and has not reaped its PID.
+        let copied = unsafe {
+            proc_pidinfo(
+                self.pid as i32,
+                PROC_PIDVNODEPATHINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if copied != size {
+            return None;
+        }
+        // SAFETY: a full-size result has initialized the C struct.
+        let info = unsafe { info.assume_init() };
+        let bytes: Vec<u8> = info
+            .pvi_cdir
+            .vip_path
+            .into_iter()
+            .flatten()
+            .take_while(|&byte| byte != 0)
+            .map(|byte| byte as u8)
+            .collect();
+        let path = PathBuf::from(std::str::from_utf8(&bytes).ok()?);
+        path.is_absolute().then_some(path)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn current_directory(&self) -> Option<PathBuf> {
+        None
+    }
+
     pub fn read(&mut self, bytes: &mut [u8]) -> Result<Option<usize>> {
         match self.reader.read(bytes) {
             Ok(n) => Ok(Some(n)),
