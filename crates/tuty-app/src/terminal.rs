@@ -35,7 +35,7 @@ pub(super) struct TerminalView {
     cell_height: Pixels,
     last_size: Option<Size>,
     selection: Option<(usize, usize)>,
-    selecting: bool,
+    selection_anchor: Option<usize>,
     right_pressed: bool,
     left_pressed: bool,
     snapshot_ready: bool,
@@ -124,7 +124,7 @@ impl TerminalView {
             cell_height: px(20.),
             last_size: None,
             selection: None,
-            selecting: false,
+            selection_anchor: None,
             right_pressed: false,
             left_pressed: false,
             snapshot_ready: false,
@@ -215,8 +215,7 @@ impl TerminalView {
             self.left_pressed = false;
             if self.active.as_ref().map(|session| session.id) != Some(active.id) {
                 self.screen = None;
-                self.selection = None;
-                self.selection_screen = None;
+                self.clear_selection();
             }
             self.active = Some(active);
             self.last_size = None;
@@ -270,8 +269,7 @@ impl TerminalView {
         }
         if let Some(id) = self.bound.or_else(|| self.active.as_ref().map(|s| s.id)) {
             if !matches!(input, Input::Focus(_) | Input::Mouse { .. }) {
-                self.selection = None;
-                self.selection_screen = None;
+                self.clear_selection();
                 if self.scroll_offset != 0 {
                     self.scroll_offset = 0;
                     self.command(Command::Scroll(0), cx);
@@ -386,23 +384,28 @@ impl TerminalView {
             cx.stop_propagation();
         }
     }
+    fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+        self.selection = None;
+        self.selection_screen = None;
+    }
+
     fn scroll(&mut self, value: usize, cx: &mut Context<Self>) {
         let history = self.screen.as_ref().map_or(0, |s| s.history_lines);
         self.scroll_offset = value.min(history);
-        self.selection = None;
-        self.selection_screen = None;
+        self.clear_selection();
         self.command(Command::Scroll(self.scroll_offset), cx);
         cx.notify();
     }
     fn position(&self, point: Point<Pixels>) -> (usize, usize) {
-        let columns = self
-            .screen
-            .as_ref()
-            .map_or(80, |s| usize::from(s.size.columns));
-        let rows = self
-            .screen
-            .as_ref()
-            .map_or(24, |s| usize::from(s.size.rows));
+        let size = self.screen.as_ref().map(|screen| &screen.size);
+        let (columns, rows) = size.map_or((80, 24), |size| {
+            (usize::from(size.columns), usize::from(size.rows))
+        });
+        self.cell_position(point, columns, rows)
+    }
+
+    fn cell_position(&self, point: Point<Pixels>, columns: usize, rows: usize) -> (usize, usize) {
         let col = ((point.x - self.bounds.left()) / self.cell_width)
             .floor()
             .max(0.) as usize;
@@ -471,30 +474,28 @@ impl TerminalView {
     }
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        self.clear_selection();
         self.left_pressed = self.mouse(event.position, 0, false, event.modifiers, cx);
-        if self.left_pressed {
-            return;
+        if !self.left_pressed
+            && let Some(screen) = &self.screen
+        {
+            let (col, row) = self.position(event.position);
+            self.selection_anchor = Some(row * usize::from(screen.size.columns) + col);
+            self.selection_screen = Some(screen.clone());
         }
-        let (col, row) = self.position(event.position);
-        let columns = self
-            .screen
-            .as_ref()
-            .map_or(80, |s| usize::from(s.size.columns));
-        let index = row * columns + col;
-        self.selection = Some((index, index));
-        self.selection_screen = self.screen.clone();
-        self.selecting = true;
         cx.notify();
     }
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selecting {
-            let (col, row) = self.position(event.position);
-            let columns = self
-                .screen
-                .as_ref()
-                .map_or(80, |s| usize::from(s.size.columns));
-            if let Some((start, _)) = self.selection {
-                self.selection = Some((start, row * columns + col));
+        if let (Some(anchor), Some(screen)) = (self.selection_anchor, &self.selection_screen)
+            && event.pressed_button == Some(MouseButton::Left)
+        {
+            let columns = usize::from(screen.size.columns);
+            let (col, row) =
+                self.cell_position(event.position, columns, usize::from(screen.size.rows));
+            let end = row * columns + col;
+            let selection = (anchor != end).then_some((anchor, end));
+            if self.selection != selection {
+                self.selection = selection;
                 cx.notify();
             }
         } else if let Some(button) = event.pressed_button {
@@ -514,7 +515,12 @@ impl TerminalView {
             modifiers.shift = false;
             self.mouse(event.position, 0, true, modifiers, cx);
         }
-        self.selecting = false;
+        if self.selection_anchor.take().is_some() {
+            if self.selection.is_none() {
+                self.selection_screen = None;
+            }
+            cx.notify();
+        }
     }
     fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let mouse = self.screen.as_ref().is_some_and(|s| s.modes.mouse) && !event.modifiers.shift;
@@ -593,7 +599,7 @@ impl TerminalView {
             ElementInputHandler::new(bounds, cx.entity()),
             cx,
         );
-        let screen = if self.selecting {
+        let screen = if self.selection_anchor.is_some() {
             self.selection_screen
                 .clone()
                 .or_else(|| self.screen.clone())
@@ -712,7 +718,7 @@ impl TerminalView {
                     ));
                 }
             }
-            if screen.cursor.visible && self.connected {
+            if screen.cursor.visible && self.connected && self.focus.is_focused(window) {
                 let cursor = &screen.cursor;
                 let x = bounds.left() + self.cell_width * cursor.column as f32;
                 let y = bounds.top() + self.cell_height * cursor.row as f32;
@@ -738,14 +744,7 @@ impl TerminalView {
                     let cursor_color = screen
                         .cursor_color
                         .map_or_else(|| color(colors.terminal_palette().cursor), color);
-                    window.paint_quad(fill(
-                        rect,
-                        cursor_color.opacity(if self.focus.is_focused(window) {
-                            0.45
-                        } else {
-                            0.23
-                        }),
-                    ));
+                    window.paint_quad(fill(rect, cursor_color.opacity(0.45)));
                 }
                 if !self.composition.is_empty() {
                     let text = self.composition.replace(['\n', '\r'], " ");

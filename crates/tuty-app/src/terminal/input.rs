@@ -344,6 +344,59 @@ mod workflows {
     }
 
     #[gpui_kit::test]
+    fn click_focuses_without_leaving_a_selected_cell(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px};
+
+        let (handle, _, _) = terminal(cx);
+        cx.update(|cx| {
+            handle
+                .update(cx, |view, window, cx| {
+                    let origin = view.bounds.origin;
+                    let down = MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: origin,
+                        ..Default::default()
+                    };
+                    let up = MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: origin,
+                        ..Default::default()
+                    };
+                    view.mouse_down(&down, window, cx);
+                    view.mouse_up(&up, window, cx);
+                    assert!(view.focus.is_focused(window));
+                    assert_eq!(view.selection, None);
+
+                    let end = origin + point(view.cell_width * 2. + px(1.), px(0.));
+                    view.mouse_down(&down, window, cx);
+                    view.mouse_move(
+                        &MouseMoveEvent {
+                            position: end,
+                            pressed_button: Some(MouseButton::Left),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    );
+                    view.mouse_up(
+                        &MouseUpEvent {
+                            position: end,
+                            ..up.clone()
+                        },
+                        window,
+                        cx,
+                    );
+                    assert_eq!(view.selection, Some((0, 2)));
+
+                    view.mouse_down(&down, window, cx);
+                    view.mouse_up(&up, window, cx);
+                    assert_eq!(view.selection, None);
+                })
+                .unwrap();
+        });
+    }
+
+    #[gpui_kit::test]
     fn clipboard_round_trip_preserves_selected_terminal_text(cx: &mut TestAppContext) {
         let (handle, requests, id) = terminal(cx);
         cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
