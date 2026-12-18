@@ -2,6 +2,21 @@
 
 The prototype runs one terminal per macOS window. The server owns the PTY, emulator and scrollback. A window reconnects to an existing session by ID. After server loss, the old ID can no longer be attached.
 
+Run the verification suite from a logged-in macOS desktop session with the Xcode Metal Toolchain, Vim, htop and Python 3 installed:
+
+```sh
+sh scripts/check_terminal.sh
+sh scripts/check_terminal.sh --trace
+```
+
+The first command runs formatting, type checks, Clippy, workspace tests, the native GUI smoke and the background load test. The second runs the same suite and brings the isolated test window to the foreground for a five-second Metal System Trace. Each native run prints its own artifact directory with PNG screenshots and a JSON summary. The trace run also saves the Instruments recording and the exported event tables. Trace files can include system events from other apps. Keep them local unless reviewed before sharing.
+
+### Input and editor checks
+
+The GPUI test platform supplies an isolated clipboard. The test copies a terminal selection containing a wide glyph and a combining character, then checks the paste command sent to the same session. A second test drives the same text input handler used by the terminal view. It checks that marked text and canceled composition do not send input and that committed text sends exactly one request. These checks use the GPUI test platform. Exercising an actual macOS input method and AppKit's system pasteboard remains separate.
+
+The GPUI Kit editor candidate builds against the same GPUI revision. A headless window renders a 100,000-line buffer, moves the cursor to the end and inserts Unicode through GPUI key input. This confirms basic editing on the candidate. Syntax highlighting and connecting an actual Rust or Go language server remain to be verified. The editor exposes provider hooks, so the host needs to provide document synchronization and language-server requests.
+
 Run the native smoke from a macOS desktop session with Vim, htop and Python 3 installed:
 
 ```sh
@@ -34,4 +49,6 @@ Run `python3 -B scripts/terminal_load.py` against the debug workspace build. The
 
 On the same machine, all background processes completed in 3.16 seconds. During output the server sampled at 118.2% CPU and 399 MiB RSS. The row estimates include a revision and screen metadata. They are byte counts from real screen pairs without an incremental sender or receiver. Row replacement reduces traffic for localized edits. A scrolling workload would benefit from representing the scroll itself.
 
-Native IME composition and system clipboard interactions still need manual verification. Stage 0 also needs native frame pacing, input-to-present latency and a compatible editor prototype.
+The foreground trace recorded 103 Metal present requests for Tuty in five seconds of terminal output. The median interval between requests was 47.24 ms and the maximum was 100.03 ms. The foreground shell reached its IPC snapshot in 26.9 ms median. Separately, all 32 background sessions finished in 3.03 seconds and the foreground shell reached its IPC snapshot in 27.7 ms median under that load.
+
+The frame trace reports intervals between Metal present requests for the Tuty process when the template emits those events. A missing series is reported as null. These intervals describe how often the app submits a frame. Measuring when an input becomes visible requires correlating that input with the compositor's presentation of the corresponding frame.
