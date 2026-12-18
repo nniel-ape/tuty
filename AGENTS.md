@@ -13,11 +13,16 @@ Write code, comments and project documentation in English. Keep unrelated edits 
 
 ## Independent review in AGTerm
 
-When the user asks for Astra, a second review, or review in the right split, run `scripts/review-right.sh` from the implementation worktree. It opens the right AGTerm pane, runs a separate read-only Codex review with Astra at high effort, and returns the report. Wait for the report before changing the diff. If AGTerm socket access is blocked by sandboxing, use the normal escalation path for the launcher.
+When the user asks for Astra, a second review, or review in the right split, run `scripts/review-right.sh` from the implementation worktree. It opens the right AGTerm pane, runs a separate read-only Codex review with Astra at extra high reasoning effort (`xhigh`) on every round, and returns the report. Wait for the report before changing the diff. If AGTerm socket access is blocked by sandboxing, use the normal escalation path for the launcher.
 
 The default review covers staged, unstaged and untracked changes in the worktree. Use `--commit SHA` for a specific commit or `--base BRANCH` for a branch comparison when that is the requested scope. If unrelated work overlaps the review scope, account for it when validating the findings and keep fixes limited to the requested task.
 
-Validate each finding against the current code. Reproduce the behavior or run a targeted test where practical. Summarize the confirmed, rejected and unresolved findings with evidence before editing. If the user asked for fixes, apply the confirmed fixes within scope and run the relevant checks. For a validation-only request, stop after reporting the findings.
+The implementing agent owns the review loop. Astra stays read-only and must never launch another review.
+
+1. Check each finding against the current code. Identify a realistic trigger and concrete impact. Reproduce it or run a targeted test where practical. Before editing, briefly report what you confirmed, rejected or left unresolved and why.
+2. Fix only confirmed, in-scope problems worth the cost and risk of the change. Skip speculative scenarios, style preferences and extremely rare, hard-to-reproduce cases with negligible impact. Investigate credible risks of data loss, security breaches or input reaching the wrong session even if rare. Revisit dismissed findings only when new evidence appears.
+3. For validation-only requests, stop after the first report. When fixes are requested, apply the worthwhile fixes, add regression coverage and run the relevant checks. Then rerun `scripts/review-right.sh` on the updated worktree and repeat the assessment. For a commit review, use the default worktree review for follow-up fixes to avoid reviewing the unchanged SHA again.
+4. Stop when no worthwhile fixes remain or after three review rounds by default. If the last round required fixes, run the checks and disclose that those edits received no further independent review. Report the round count, fixes, checks and any remaining risks.
 
 ## Version policy
 
@@ -25,6 +30,20 @@ Validate each finding against the current code. Reproduce the behavior or run a 
 - When adding or upgrading crates, check crates.io and upstream releases at decision time. Choose the newest stable versions that work together, including current major releases. Never infer the latest version from memory, cached packages or example projects.
 - If compatibility requires an older release, or a required feature needs a prerelease or Git revision, document the blocker and when to revisit it. Pin Git dependencies to a commit. Keep nightly Rust opt-in for experiments.
 - Record the tested toolchain in `rust-toolchain.toml`, use it in CI and commit `Cargo.lock`. Verify upgrades with the workspace checks below. Keep unrelated upgrades out of feature changes.
+
+## Pre-release compatibility policy
+
+Until the first stable release, Tuty does not require backward compatibility with previous development versions.
+
+- Change configuration formats, persisted state, internal APIs, IPC protocols and CLI interfaces freely when improving the design.
+- Do not introduce migrations, compatibility layers, legacy aliases or fallback paths solely to support previous development versions.
+- Remove obsolete implementations and tests when replacing behavior.
+- Prefer a clean implementation of the current design.
+- Document breaking changes and any required manual reset or restart.
+- Do not delete user data or terminate running sessions without explicit authorization.
+- Preserve compatibility with external formats and protocols that Tuty intentionally supports.
+
+Revisit this policy before the first stable release.
 
 ## Cargo workspace
 

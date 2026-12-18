@@ -19,7 +19,7 @@ report="$run_dir/review.md"
 
 # AGTerm runs the overlay command through a shell with the GUI's PATH.
 printf -v review_command '%q ' "$codex" exec --sandbox read-only \
-    -c 'model_reasoning_effort="high"' -c 'review_model="gpt-6.2-astra"' \
+    -c 'model_reasoning_effort="xhigh"' -c 'review_model="gpt-6.2-astra"' \
     --output-last-message "$report" review --model gpt-6.2-astra "$@"
 
 target=(--target "$AGTERM_SESSION_ID" --socket "$AGTERM_SOCKET")
