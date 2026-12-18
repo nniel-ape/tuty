@@ -1,6 +1,6 @@
 # Roadmap
 
-The repository starts with documentation only. Each stage below has an observable exit condition. Implementation begins with stage 0.
+Stages 1–3 define the daily-use terminal milestone. The verification suite exercises persistent sessions, workspace navigation and headless automation on macOS. Stages 4–7 cover the remaining v1 work.
 
 ## 0. Technical prototypes
 

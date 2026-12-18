@@ -1,6 +1,6 @@
-# Terminal prototype verification
+# Terminal verification
 
-The prototype runs one terminal per macOS window. The server owns the PTY, emulator and scrollback. A window reconnects to an existing session by ID. After server loss, the old ID can no longer be attached.
+The server owns each PTY, emulator and scrollback. A workspace window restores its layout and reconnects to live terminals. A dedicated window can also open a specific session by ID.
 
 Run the verification suite from a logged-in macOS desktop session with the Xcode Metal Toolchain, Vim, htop and Python 3 installed:
 
@@ -9,7 +9,11 @@ sh scripts/check_terminal.sh
 sh scripts/check_terminal.sh --trace
 ```
 
-The first command runs formatting, type checks, Clippy, workspace tests, the native GUI smoke and the background load test. The second runs the same suite and brings the isolated test window to the foreground for a five-second Metal System Trace. Each native run prints its own artifact directory with PNG screenshots and a JSON summary. The trace run also saves the Instruments recording and the exported event tables. Trace files can include system events from other apps. Keep them local unless reviewed before sharing.
+The first command runs formatting, type checks, Clippy, workspace tests, real macOS windows, the background load test, headless CLI scenarios and command and hook verification. The second runs the same suite and brings the isolated test window to the foreground for a five-second Metal System Trace. Each native run prints its own artifact directory with PNG screenshots and a JSON summary. The trace run also saves the Instruments recording and the exported event tables. Trace files can include system events from other apps. Keep them local unless reviewed before sharing.
+
+The workspace scenario uses two projects with identically named tabs. It drags the divider, navigates through the palette, moves a live terminal through the split and overlay, and verifies the actual receiving session after reopening the window. Server integration tests restart the daemon with the same state directory to exercise cold restoration. They also change the live shell directory before restart and verify that the replacement shell starts in that directory with a fresh ID.
+
+A daily-use milestone run on macOS 27.3 passed the native workspace, CLI and hook scenarios. The 32 background PTYs completed in 3.31 seconds. The median time from input to a matching foreground snapshot was 28.9 ms alone and 29.5 ms during that workload.
 
 ### Input and editor checks
 

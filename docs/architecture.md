@@ -62,7 +62,7 @@ Keep this boundary small. A future Ghostty experiment should be possible without
 | Local transport | Unix domain sockets restricted to the current user |
 | Control messages | Serde and JSON for requests, responses and events |
 | Configuration | User-owned TOML |
-| Persistence | SQLite for workspace structure, directories and restore metadata |
+| Persistence | Atomic JSON file for the workspace tree and restorable directories |
 | Code tools | Tree-sitter highlighting and LSP over stdio |
 | Git | System Git CLI with user configuration and credentials |
 

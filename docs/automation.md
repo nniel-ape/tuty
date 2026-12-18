@@ -1,55 +1,59 @@
 # Automation
 
-AGTerm is the interaction reference. Scripts should create workspaces, operate terminals and report agent activity with the GUI closed. The [server](architecture.md) owns these operations. It forwards presentation requests to an attached GUI and reports an explicit error if none is available.
+The local server owns workspaces, terminal processes, control events and hooks. CLI commands can create a layout and run programs with the window closed. Overlay presentation requires a connected workspace window.
 
-## Proposed CLI
+## Script a layout
 
-These examples illustrate intent. Command syntax and wire formats are provisional.
+A launch prints the session ID. Add `--json` to include the surface ID and launch metadata. Use `tuty tree --json` to find workspace, tab and surface IDs and the session bound to each surface.
 
 ```sh
-tuty workspace create ~/Projects/tuty
-tuty tab new
-tuty split right
-tuty terminal run "cargo test"
-
+workspace=$(tuty workspace create "$PWD")
+shell=$(tuty tab new --workspace "$workspace" --name Shell)
+tuty split right --workspace "$workspace"
+build=$(tuty terminal run 'cargo test' --workspace "$workspace" --name Tests)
 tuty tree --json
-tuty session list
-tuty session text "$TUTY_SESSION_ID"
-tuty session type "$TUTY_SESSION_ID" "cargo check"
-tuty session status "$TUTY_SESSION_ID" "Running tests"
 
-tuty overlay open editor
-tuty overlay open git
-tuty overlay toggle
+tuty session text "$build"
+tuty session type 'git status' --id "$shell" --enter
+tuty session status 'Working' --id "$shell"
+tuty session progress 50 --id "$shell"
+tuty terminal move overlay --surface <surface-id>
+tuty overlay show --workspace "$workspace"
 tuty events --json
 ```
 
-Expose stable workspace, tab, surface and session IDs in the tree. Pass session context to child shells through TUTY_* variables. Use the live tree to resolve current placement after a move. An explicit target takes precedence over inherited context. If a target has exited, fail without sending input to the focused pane.
-
-Provide human-readable output and machine-readable JSON. Keep reading terminal text and sending input separate from running a command. Make failures visible to scripts through exit status and diagnostics.
+- `terminal run` starts a new PTY whose child runs the command line in `/bin/sh -c`. `session type` writes to an existing session. `--enter` submits the line. `--paste` uses the session's negotiated paste mode.
+- `session text` returns the current viewport. Use `--scroll N` to move it back by N rows.
+- Shells inherit `TUTY_SOCKET`, `TUTY_SESSION_ID`, and, for workspace terminals, `TUTY_WORKSPACE_ID` and `TUTY_SURFACE_ID`. Explicit IDs take precedence. An exited ID fails input requests.
+- Closing a pane detaches its view. Use `tuty open --session <id>` to attach to a detached session in a dedicated window. Use `tuty session terminate <id>` to stop it.
+- `events --json` streams newline-delimited objects. `--after 0` replays available history. `--once` returns a batch including its cursor and whether retained history has a gap. Event sequence numbers belong to a server instance.
 
 ## User commands
 
-Define named actions in trusted user configuration without rebuilding Tuty. A command can invoke an existing action with preset arguments or launch a user-defined program in a new terminal at the originating workspace root. Only explicit invocation runs a program. Never load executable commands from a project automatically.
-
-Proposed TOML example for the [Command Palette](architecture.md#command-palette):
+The default server reads `~/Library/Application Support/Tuty/config.toml`. Select a configuration for a custom server with `TUTY_CONFIG=/absolute/path/to/config.toml` or `tuty-server --socket PATH --config PATH`. Custom servers without a selected file start with an empty configuration. The server reads regular files owned by the current user, with group and public writes disabled. Run `tuty reload-config` after a change. The previous configuration remains active when validation fails.
 
 ```toml
+palette_shortcut = "cmd-shift-l"
+
 [[commands]]
 id = "user.build-release"
 title = "Build release"
 program = "cargo"
 args = ["build", "--release"]
+shortcut = "cmd-shift-r"
+
+[[hooks]]
+id = "record-exit"
+on = "exited"
+program = "/absolute/path/to/record-exit"
 ```
 
-Pass arguments directly to the program. Report invalid entries and duplicate IDs without replacing existing actions.
+Invoke a user command from the command palette, its shortcut, or `tuty run user.build-release --workspace <workspace-id>`. Each starts the program with its arguments at the originating project's root. `tuty commands` lists the configured commands. Each shortcut uses one Command-key chord. Reload rejects conflicting chords before replacing the active configuration. Setting `palette_shortcut` replaces its default chord.
 
-## Events and hooks
+### Hooks
 
-Stream lifecycle, layout, status, notification and progress events with relevant IDs. Fetch terminal text explicitly rather than broadcasting shell contents in events. Show agent activity in the sidebar without moving focus.
+Hooks run locally with the private runtime directory as their working directory. They inherit `TUTY_EVENT_JSON`, `TUTY_SOCKET` and the IDs present on the event. Supported triggers are `started`, `exited`, `layout`, `status`, `progress` and `notification`. The server queues events that match the loaded hooks and reports hook failures and queue gaps in the event stream. A hook gets five seconds to finish. Event payloads carry metadata, while reading terminal text is an explicit CLI operation.
 
-Load shell hooks only from trusted user configuration. A repository must not register commands merely by being opened. Restrict the control socket to the current user because it grants access to terminal contents and input.
+## Verification
 
-## Acceptance scenario
-
-With the GUI closed, create a workspace, start two sessions and capture their IDs. Subscribe to events, run a build and update its session status. Attach the GUI, move that terminal to the overlay and read output by the original ID. Verify a hook receives the exit event and that subsequent input cannot reach another shell.
+Run the [terminal verification suite](terminal-prototype.md). The automation scenario creates two sessions without a GUI, reports status using inherited context, moves a live surface, reads it by the same session ID and checks that input to the exited ID fails. The command scenario checks config reload, the exit hook, and the same project root from the command palette and a shortcut.

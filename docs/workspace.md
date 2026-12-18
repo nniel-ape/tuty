@@ -37,3 +37,9 @@ One near-full-area overlay belongs to each workspace. Its visible tab strip swit
 Hiding and moving do not request closure. Explicit close goes through the surface's close handler. Allow users to save, discard or cancel when edits would be lost. Keep terminal termination distinct from GUI disconnection.
 
 See [extensions](extensions.md) for lifecycle responsibilities and [automation](automation.md) for stable addressing.
+
+## Reopen and restore
+
+When the window closes, its terminal attachments are released. Reopening the window reconnects to the saved workspace and live sessions. The split ratio, selected main and overlay tabs, and focused pane are stored by the server.
+
+On macOS, the server periodically saves the local terminal process’s current working directory. After the server restarts, saved terminal surfaces show those directories and offer **Start new shell**. A new process receives a new session ID. When a saved directory is missing, a new shell starts in the workspace root if it is available. Closed panes can still be opened by session ID until the server exits.
