@@ -11,6 +11,14 @@ Tuty is a terminal-first Rust application. The GUI can disappear while shells, a
 
 Write code, comments and project documentation in English. Keep unrelated edits out of the change.
 
+## Independent review in AGTerm
+
+When the user asks for Astra, a second review, or review in the right split, run `scripts/review-right.sh` from the implementation worktree. It opens the right AGTerm pane, runs a separate read-only Codex review with Astra at high effort, and returns the report. Wait for the report before changing the diff. If AGTerm socket access is blocked by sandboxing, use the normal escalation path for the launcher.
+
+The default review covers staged, unstaged and untracked changes in the worktree. Use `--commit SHA` for a specific commit or `--base BRANCH` for a branch comparison when that is the requested scope. If unrelated work overlaps the review scope, account for it when validating the findings and keep fixes limited to the requested task.
+
+Validate each finding against the current code. Reproduce the behavior or run a targeted test where practical. Summarize the confirmed, rejected and unresolved findings with evidence before editing. If the user asked for fixes, apply the confirmed fixes within scope and run the relevant checks. For a validation-only request, stop after reporting the findings.
+
 ## Version policy
 
 - Start new workspaces with the latest stable Rust toolchain and the newest edition it supports. Use the matching Cargo, rustfmt and Clippy. Prefer the latest stable releases of build, development and CI tools.
