@@ -13,7 +13,11 @@ scripts/build-app.sh
 open target/Tuty.app
 ```
 
-Open **Tuty.app** from Finder for direct launch. On first launch, Tuty opens a shell in your home directory. Use **⌘T** to add a terminal tab. Use **Open Project…** to add another project, **⌘D** to split the active tab and **⇧⌘P** to find commands and tabs across projects. Closing the window leaves the server and its shells running. This build requires a version 3 server. Finish running work before manually restarting a server from an older build.
+Open **Tuty.app** from Finder. On first launch, Tuty opens a shell in your home directory. Use **⌘T** to add a terminal tab, **⌘O** to open a project, **⌘D** to split the active tab, **⌃⌘S** to toggle the sidebar and **⇧⌘P** to find commands and tabs across projects.
+
+Closing a tab stops its sessions. Tuty asks first if work may be running. Closing the window leaves the server and the remaining tabs running. See [closing and restoring terminals](docs/workspace.md#closing-terminals).
+
+Use the GUI, server and CLI from the same build. This build requires a version 5 server. Finish running work before manually restarting an older server.
 
 ```sh
 target/debug/tuty tree --json

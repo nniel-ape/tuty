@@ -15,6 +15,10 @@ Set `TUTY_TEST_DARK_THEME` to an installed Zed theme name to exercise the theme 
 
 The workspace scenario uses two projects with identically named tabs. It drags the divider, navigates through the palette, moves a live terminal through the split and overlay, and verifies the actual receiving session after reopening the window. Server integration tests restart the daemon with the same state directory to exercise cold restoration. They also change the live shell directory before restart and verify that the replacement shell starts in that directory with a fresh ID.
 
+`scripts/interaction_smoke.py` drives the native controls with the same opt-in debug driver. It checks cold and cached tab geometry, hover delays, right-click targets, text selection, rename and cancellation, compact settings, scrolling, both dividers and the overlay picker. It sends input through the focused view and verifies which PTY received it. A mouse-reporting client checks for a single right-button press and release. Separate close scenarios check an idle shell, a split with a running command, cancellation, stopping one pane, stopping the whole tab and reopening the window.
+
+The server tests exercise foreground and background jobs, a replacement session while confirmation is pending, a failed layout save and a restart after an explicit close. Run all destructive scenarios with a private socket and temporary shells.
+
 A daily-use milestone run on macOS 27.3 passed the native workspace, CLI and hook scenarios. The 32 background PTYs completed in 3.31 seconds. The median time from input to a matching foreground snapshot was 28.9 ms alone and 29.5 ms during that workload.
 
 ### Input and editor checks

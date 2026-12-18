@@ -39,8 +39,21 @@ Hiding and moving do not request closure. Explicit close goes through the surfac
 
 See [extensions](extensions.md) for lifecycle responsibilities and [automation](automation.md) for stable addressing.
 
+## Closing terminals
+
+| Action | Result |
+| --- | --- |
+| Click **×**, middle-click a tab or choose **Close Tab** | Remove the tab from the saved layout and stop its sessions, including both sides of a split |
+| Choose **Close Pane** in a split | Stop only the selected pane's session and expand the remaining pane |
+| Choose **Terminate Session…** | Stop the session and keep its last screen in place with a **Restart Shell** action |
+| Hide the overlay, switch tabs or close the window | Keep the tabs and their processes available |
+
+On macOS, the server checks the shell, its foreground process group, pending input and child processes. An idle interactive shell or an exited process can close immediately. A foreground command, a background job or an uncertain result opens a confirmation dialog. **Cancel** has initial focus. **Escape** also cancels. This check is a snapshot of local process activity. It cannot detect unsaved work inside a program or guarantee the state of remote jobs.
+
+The server validates the workspace, placement, surface IDs and bound session IDs again on confirmation. Changing targets or failing to save the layout cancels the close before any stop signal is sent. Moving or hiding a terminal preserves its identity.
+
 ## Reopen and restore
 
 When the window closes, its terminal attachments are released. Reopening the window reconnects to the saved workspace and live sessions. The split ratio, selected main and overlay tabs, and focused pane are stored by the server.
 
-On macOS, the server periodically saves the local terminal process’s current working directory. After the server restarts, visible terminal surfaces start new shells in their saved directories as you open their tabs. A new process receives a new session ID. When a saved directory is missing, a new shell starts in the workspace root if it is available. Closed panes can still be opened by session ID until the server exits.
+On macOS, the server periodically saves the local terminal process’s current working directory. After the server restarts, visible terminal surfaces start new shells in their saved directories as you open their tabs. A new process receives a new session ID. When a saved directory is missing, a new shell starts in the workspace root if it is available. Only surfaces left in the saved layout participate in restoration.

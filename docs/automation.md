@@ -8,6 +8,7 @@ A launch prints the session ID. Add `--json` to include the surface ID and launc
 
 ```sh
 workspace=$(tuty workspace create "$PWD")
+tuty workspace rename "$workspace" "Product"
 shell=$(tuty tab new --workspace "$workspace" --name Shell)
 tuty split right --workspace "$workspace"
 build=$(tuty terminal run 'cargo test' --workspace "$workspace" --name Tests)
@@ -25,7 +26,7 @@ tuty events --json
 - `terminal run` starts a new PTY whose child runs the command line in `/bin/sh -c`. `session type` writes to an existing session. `--enter` submits the line. `--paste` uses the session's negotiated paste mode.
 - `session text` returns the current viewport. Use `--scroll N` to move it back by N rows.
 - Shells inherit `TUTY_SOCKET`, `TUTY_SESSION_ID`, and, for workspace terminals, `TUTY_WORKSPACE_ID` and `TUTY_SURFACE_ID`. Explicit IDs take precedence. An exited ID fails input requests.
-- Closing a pane detaches its view. Use `tuty open --session <id>` to attach to a detached session in a dedicated window. Use `tuty session terminate <id>` to stop it.
+- The automation command `tuty terminal close --surface <id>` removes the surface and leaves its session running. Use `tuty open --session <id>` to attach in a dedicated window or `tuty session terminate <id>` to stop it. The [workspace window's close actions](workspace.md#closing-terminals) stop the selected sessions.
 - `events --json` streams newline-delimited objects. `--after 0` replays available history. `--once` returns a batch including its cursor and whether retained history has a gap. Event sequence numbers belong to a server instance.
 
 ## User commands
@@ -49,6 +50,8 @@ program = "/absolute/path/to/record-exit"
 ```
 
 Invoke a user command from the command palette, its shortcut, or `tuty run user.build-release --workspace <workspace-id>`. Each starts the program with its arguments at the originating project's root. `tuty commands` lists the configured commands. Each shortcut uses one Command-key chord. Reload rejects conflicting chords before replacing the active configuration. Setting `palette_shortcut` replaces its default chord.
+
+The built-in shortcuts include `cmd-a` for selecting visible terminal text, `cmd-ctrl-s` for the sidebar and `cmd-alt-left` for the previous tab. Reassign conflicting user shortcuts before reloading the configuration.
 
 ### Hooks
 
