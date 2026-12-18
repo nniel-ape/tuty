@@ -1,9 +1,11 @@
 //! Terminal view and interaction. The only terminal state here is a projection.
+pub(super) mod colors;
 mod input;
 use crate::{
     CloseWindow, Copy, NewSession, Paste, Reconnect, Terminate,
     connection::{Command, Connection, Updates},
 };
+use colors::TerminalColors;
 use gpui_kit::{
     component::{ActiveTheme, button::Button, label::Label},
     prelude::FluentBuilder,
@@ -11,7 +13,8 @@ use gpui_kit::{
 };
 use std::{collections::HashMap, ops::Range, path::PathBuf, sync::Arc, time::Duration};
 use tuty_protocol::{
-    CursorShape, Input, Key, Request, Rgb, Screen, SessionId, SessionInfo, Size, Status,
+    ColorSources, CursorShape, Input, Key, Request, Rgb, Screen, SessionId, SessionInfo, Size,
+    Status, TerminalPalette,
 };
 
 pub(super) struct TerminalView {
@@ -37,6 +40,8 @@ pub(super) struct TerminalView {
     composition: String,
     marked: Option<Range<usize>>,
     composition_selection: Range<usize>,
+    font: Option<(SharedString, Pixels)>,
+    palette: Option<TerminalPalette>,
     shapes: HashMap<(String, u32, bool, bool), ShapedLine>,
 }
 impl TerminalView {
@@ -47,7 +52,10 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(Connection::start(path, id, cwd), None, window, cx)
+        let palette = TerminalColors::new(cx.theme().mode.is_dark()).terminal_palette();
+        let mut view = Self::build(Connection::start(path, id, cwd, palette), None, window, cx);
+        view.palette = Some(palette);
+        view
     }
 
     #[cfg(test)]
@@ -60,12 +68,15 @@ impl TerminalView {
     }
 
     pub fn pane(path: PathBuf, id: SessionId, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(
-            Connection::start(path, Some(id), PathBuf::new()),
+        let palette = TerminalColors::new(cx.theme().mode.is_dark()).terminal_palette();
+        let mut view = Self::build(
+            Connection::start(path, Some(id), PathBuf::new(), palette),
             Some(id),
             window,
             cx,
-        )
+        );
+        view.palette = Some(palette);
+        view
     }
 
     fn build(
@@ -110,6 +121,8 @@ impl TerminalView {
             composition: String::new(),
             marked: None,
             composition_selection: 0..0,
+            font: None,
+            palette: None,
             shapes: HashMap::new(),
         };
         view.poll(cx);
@@ -442,18 +455,36 @@ impl TerminalView {
     }
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.bounds = bounds;
-        let measure = window.text_system().shape_line(
-            "M".into(),
-            px(14.),
-            &[run("M", Rgb(220, 223, 228), false, false)],
-            None,
-        );
-        self.cell_width = measure.width;
+        let theme = cx.theme();
+        let family = theme.mono_font_family.clone();
+        let font_size = theme.mono_font_size;
+        let dark = theme.mode.is_dark();
+        let palette = TerminalColors::new(dark).terminal_palette();
+        if self.palette != Some(palette) && self.connection.send(Command::Palette(palette)).is_ok()
+        {
+            self.palette = Some(palette);
+        }
+        if self.font.as_ref() != Some(&(family.clone(), font_size)) {
+            let text = window.text_system();
+            let measure = text.shape_line(
+                "M".into(),
+                font_size,
+                &[run("M", &family, Rgb(0, 0, 0), false, false)],
+                None,
+            );
+            let font_id = text.resolve_font(&font(family.clone()));
+            self.cell_width = measure.width.max(px(1.));
+            self.cell_height = (font_size * 1.4)
+                .max(text.ascent(font_id, font_size) + text.descent(font_id, font_size))
+                .ceil();
+            self.shapes.clear();
+            self.font = Some((family.clone(), font_size));
+        }
         let geometry = Size {
             columns: ((bounds.size.width / self.cell_width).floor() as u16).clamp(1, 500),
             rows: ((bounds.size.height / self.cell_height).floor() as u16).clamp(1, 300),
             cell_width: f32::from(self.cell_width).round() as u16,
-            cell_height: 20,
+            cell_height: f32::from(self.cell_height) as u16,
         };
         if self.connected && self.active.is_some() && self.last_size.as_ref() != Some(&geometry) {
             self.last_size = Some(geometry.clone());
@@ -473,37 +504,43 @@ impl TerminalView {
             self.screen.clone()
         };
         let Some(screen) = screen else { return };
+        let colors = TerminalColors::new(dark || screen.color_sources.is_empty());
         if self.shapes.len() > 4096 {
             self.shapes.clear();
         }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let columns = usize::from(screen.size.columns);
-            for (index, cell) in screen.cells.iter().enumerate() {
+            let sources = ColorSources::decode(&screen.color_sources)
+                .chain(std::iter::repeat(ColorSources::default()));
+            for (index, (cell, source)) in screen.cells.iter().zip(sources).enumerate() {
                 let x = bounds.left() + self.cell_width * (index % columns) as f32;
                 let y = bounds.top() + self.cell_height * (index / columns) as f32;
                 if y >= bounds.bottom() {
                     break;
                 }
                 let rect = Bounds::new(point(x, y), size(self.cell_width, self.cell_height));
-                window.paint_quad(fill(rect, color(cell.background)));
+                let foreground =
+                    colors.resolve(source.foreground, cell.foreground, source.dim_foreground);
+                let background = colors.resolve(source.background, cell.background, false);
+                window.paint_quad(fill(rect, color(background)));
                 if let Some((a, b)) = self.selection
                     && index >= a.min(b)
                     && index <= a.max(b)
                 {
-                    window.paint_quad(fill(rect, rgba(0x528bff66)));
+                    window.paint_quad(fill(rect, colors.selection));
                 }
                 if !cell.spacer && cell.text != " " && !cell.text.is_empty() {
                     let key = (
                         cell.text.clone(),
-                        rgb_number(cell.foreground),
+                        rgb_number(foreground),
                         cell.bold,
                         cell.italic,
                     );
                     let line = self.shapes.entry(key).or_insert_with(|| {
                         window.text_system().shape_line(
                             cell.text.clone().into(),
-                            px(14.),
-                            &[run(&cell.text, cell.foreground, cell.bold, cell.italic)],
+                            font_size,
+                            &[run(&cell.text, &family, foreground, cell.bold, cell.italic)],
                             None,
                         )
                     });
@@ -526,13 +563,13 @@ impl TerminalView {
                 if cell.underline {
                     window.paint_quad(fill(
                         Bounds::new(point(x, y + self.cell_height - px(2.)), size(width, px(1.))),
-                        color(cell.foreground),
+                        color(foreground),
                     ));
                 }
                 if cell.strike {
                     window.paint_quad(fill(
                         Bounds::new(point(x, y + self.cell_height * 0.55), size(width, px(1.))),
-                        color(cell.foreground),
+                        color(foreground),
                     ));
                 }
             }
@@ -550,25 +587,38 @@ impl TerminalView {
                         Bounds::new(point(x, y), size(self.cell_width, self.cell_height))
                     }
                 };
+                let cursor_color = screen
+                    .cursor_color
+                    .map_or_else(|| colors.foreground_hsla(), color);
                 window.paint_quad(fill(
                     rect,
-                    rgba(if self.focus.is_focused(window) {
-                        0xc8d3e066
+                    cursor_color.opacity(if self.focus.is_focused(window) {
+                        0.45
                     } else {
-                        0xc8d3e033
+                        0.23
                     }),
                 ));
                 if !self.composition.is_empty() {
                     let text = self.composition.replace(['\n', '\r'], " ");
                     let line = window.text_system().shape_line(
                         text.clone().into(),
-                        px(14.),
-                        &[run(&text, Rgb(255, 255, 255), false, false)],
+                        font_size,
+                        &[run(
+                            &text,
+                            &family,
+                            colors.resolve(
+                                Some(tuty_protocol::PaletteColor::Foreground),
+                                Rgb(0, 0, 0),
+                                false,
+                            ),
+                            false,
+                            false,
+                        )],
                         None,
                     );
                     window.paint_quad(fill(
                         Bounds::new(point(x, y), size(line.width, self.cell_height)),
-                        rgb(0x343b48),
+                        colors.composition,
                     ));
                     let _ = line.paint(
                         point(x, y),
@@ -583,7 +633,7 @@ impl TerminalView {
                             point(x, y + self.cell_height - px(1.)),
                             size(line.width, px(1.)),
                         ),
-                        rgb(0xffffff),
+                        colors.foreground_hsla(),
                     ));
                 }
             }
@@ -598,6 +648,16 @@ impl Focusable for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        let colors = TerminalColors::new(cx.theme().mode.is_dark());
+        let canvas_background = if self
+            .screen
+            .as_ref()
+            .is_some_and(|screen| screen.color_sources.is_empty())
+        {
+            rgb(0x1e2127).into()
+        } else {
+            colors.background_hsla()
+        };
         let status = if !self.connected {
             "Disconnected".to_string()
         } else {
@@ -700,7 +760,7 @@ impl Render for TerminalView {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .bg(rgb(0x1e2127))
+                    .bg(canvas_background)
                     .key_context("Terminal")
                     .track_focus(&self.focus)
                     .cursor(CursorStyle::IBeam)
@@ -736,8 +796,8 @@ fn rgb_number(rgb: Rgb) -> u32 {
 fn color(rgb: Rgb) -> Hsla {
     gpui_kit::rgb(rgb_number(rgb)).into()
 }
-fn run(text: &str, rgb: Rgb, bold: bool, italic: bool) -> TextRun {
-    let mut font = font("Menlo");
+fn run(text: &str, family: &SharedString, rgb: Rgb, bold: bool, italic: bool) -> TextRun {
+    let mut font = font(family.clone());
     if bold {
         font = font.bold();
     }

@@ -10,7 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tuty_client::Client;
-use tuty_protocol::{Create, Request, Response, Screen, SessionId, SessionInfo, Size, Status};
+use tuty_protocol::{
+    Create, Request, Response, Screen, SessionId, SessionInfo, Size, Status, TerminalPalette,
+};
 
 pub(super) enum Command {
     Attach(SessionId),
@@ -19,6 +21,7 @@ pub(super) enum Command {
     Visibility(bool),
     Request(Request),
     Scroll(usize),
+    Palette(TerminalPalette),
 }
 #[derive(Default)]
 pub(super) struct Updates {
@@ -46,7 +49,12 @@ impl Connection {
         )
     }
 
-    pub fn start(path: PathBuf, initial: Option<SessionId>, cwd: PathBuf) -> Self {
+    pub fn start(
+        path: PathBuf,
+        initial: Option<SessionId>,
+        cwd: PathBuf,
+        mut palette: TerminalPalette,
+    ) -> Self {
         let (tx, rx) = mpsc::sync_channel(256);
         let updates = Arc::new(Mutex::new(Updates::default()));
         let shared = updates.clone();
@@ -67,7 +75,7 @@ impl Connection {
             let start = (|| -> Result<()> {
                 let mut connection = Client::connect_or_start(&path)?;
                 if let Some(id) = target {
-                    attach(&mut connection, id, &shared)?;
+                    attach(&mut connection, id, palette, &shared)?;
                 } else {
                     let Response::Sessions(items) = connection.request(Request::List)? else {
                         anyhow::bail!("unexpected session list")
@@ -78,11 +86,11 @@ impl Connection {
                         .collect();
                     match running.as_slice() {
                         [] => {
-                            target = Some(create(&mut connection, &cwd, &shared)?);
+                            target = Some(create(&mut connection, &cwd, palette, &shared)?);
                         }
                         [session] => {
                             target = Some(session.id);
-                            attach(&mut connection, session.id, &shared)?;
+                            attach(&mut connection, session.id, palette, &shared)?;
                         }
                         _ => {
                             let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -127,7 +135,7 @@ impl Connection {
                                 drop(client.take());
                                 let mut c = Client::connect_or_start(&path)?;
                                 if let Some(id) = target {
-                                    attach(&mut c, id, &shared)?;
+                                    attach(&mut c, id, palette, &shared)?;
                                 }
                                 client = Some(c);
                                 revision = None;
@@ -144,7 +152,7 @@ impl Connection {
                                 if client.is_none() {
                                     let mut c = Client::connect(&path)?;
                                     if let Some(id) = target {
-                                        attach(&mut c, id, &shared)?;
+                                        attach(&mut c, id, palette, &shared)?;
                                     }
                                     client = Some(c);
                                     revision = None;
@@ -156,16 +164,22 @@ impl Connection {
                                 }
                                 let c = client.as_mut().context("disconnected")?;
                                 c.request(Request::Detach)?;
-                                target = Some(create(c, &cwd, &shared)?);
+                                target = Some(create(c, &cwd, palette, &shared)?);
                                 offset = 0;
                                 revision = None;
                             }
                             Command::Attach(id) => {
                                 let c = client.as_mut().context("disconnected")?;
-                                attach(c, id, &shared)?;
+                                attach(c, id, palette, &shared)?;
                                 target = Some(id);
                                 offset = 0;
                                 revision = None;
+                            }
+                            Command::Palette(next) => {
+                                palette = next;
+                                if let (Some(c), Some(id)) = (client.as_mut(), target) {
+                                    set_palette(c, id, palette)?;
+                                }
                             }
                             Command::Scroll(value) => {
                                 offset = value;
@@ -226,8 +240,21 @@ impl Connection {
         })
     }
 }
-fn attach(client: &mut Client, id: SessionId, shared: &Arc<Mutex<Updates>>) -> Result<()> {
+fn set_palette(client: &mut Client, id: SessionId, palette: TerminalPalette) -> Result<()> {
+    if client.terminal_palette {
+        client.request(Request::SetTerminalPalette { id, palette })?;
+    }
+    Ok(())
+}
+
+fn attach(
+    client: &mut Client,
+    id: SessionId,
+    palette: TerminalPalette,
+    shared: &Arc<Mutex<Updates>>,
+) -> Result<()> {
     client.request(Request::Attach { id })?;
+    set_palette(client, id, palette)?;
     let Response::Sessions(items) = client.request(Request::List)? else {
         anyhow::bail!("unexpected session list")
     };
@@ -246,6 +273,7 @@ fn attach(client: &mut Client, id: SessionId, shared: &Arc<Mutex<Updates>>) -> R
 fn create(
     client: &mut Client,
     cwd: &std::path::Path,
+    palette: TerminalPalette,
     shared: &Arc<Mutex<Updates>>,
 ) -> Result<SessionId> {
     let Response::Created(info) = client.request(Request::Create(Create {
@@ -257,7 +285,7 @@ fn create(
     else {
         anyhow::bail!("unexpected create response")
     };
-    attach(client, info.id, shared)?;
+    attach(client, info.id, palette, shared)?;
     Ok(info.id)
 }
 

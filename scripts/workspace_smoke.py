@@ -5,6 +5,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import tempfile
+import re
 
 from smoke import BIN, Wire, Window, until
 
@@ -54,8 +55,11 @@ def main():
         def pane(id):
             return window.command(f"find id:connection-status within=pane-{id}")["elements"]
 
-        def palette():
-            return window.command("find role:textinput within=command-palette")["elements"]
+        def palette(query=None):
+            return any(
+                element["focused"] and (query is None or element["value"] == query)
+                for element in window.command("find role:textinput within=command-palette")["elements"]
+            )
 
         def mark(name, context, expected_session):
             id = next(item["id"] for item in tree()["surfaces"] if item["session"] == expected_session)
@@ -70,10 +74,26 @@ def main():
 
         until(lambda: pane(surface))
         mark("main-start", "Alpha", session)
+        assert shown(f"tab-{tab_a}") and not shown(f"tab-{tab_b}")
+        window.command(f"click id:expand-{b}")
+        until(lambda: shown(f"tab-{tab_b}"))
+        assert tree()["tree"]["active"] == a
+        window.command(f"click id:tab-{tab_b}")
+        until(lambda: tree()["tree"]["active"] == b)
+        mark("tree-beta", "Beta", second["session"]["id"])
+        window.command(f"click id:tab-{tab_a}")
+        until(lambda: tree()["tree"]["active"] == a)
+        mark("tree-alpha", "Alpha", session)
+        assert not shown("main-tabs")
+        checked.append("collapsible workspace tree switches duplicate tabs by ID")
+
         window.command("key cmd-d")
         split = until(lambda: next((tab for tab in workspace(a)["tabs"] if tab["right"]), None))
-        right = until(lambda: pane(split["right"]) if not shown("switching-terminal") else None)[0]["bounds"]
-        window.command(f"drag {right['x'] - 15} 350 to 735 350 duration=320")
+        until(lambda: pane(split["right"]) if not shown("switching-terminal") else None)
+        divider = until(lambda: shown("split-divider"))[0]["bounds"]
+        x = round(divider["x"] + divider["width"] / 2)
+        y = round(divider["y"] + divider["height"] / 2)
+        window.command(f"drag {x} {y} to {x + 80} {y} duration=320")
         resized = until(lambda: next(
             (tab["ratio"] for tab in workspace(a)["tabs"] if tab["id"] == tab_a and tab["ratio"] != 500),
             None,
@@ -82,7 +102,8 @@ def main():
 
         window.command("key cmd-shift-p")
         until(lambda: palette())
-        window.command("type Build")
+        window.command("type delay=2 Build")
+        until(lambda: palette("Build"))
         window.command("key down enter")
         until(lambda: tree()["tree"]["active"] == b and workspace(b)["active_tab"] == tab_b)
         mark("duplicate-beta", "Beta", second["session"]["id"])
@@ -95,11 +116,56 @@ def main():
         def dispatch(title, action):
             window.command("key cmd-shift-p")
             until(lambda: palette())
-            window.command("type " + title)
+            window.command("type delay=2 " + title)
+            until(lambda: palette(title))
             window.command("key enter")
             until(action)
         dispatch("Move terminal to overlay", lambda: workspace(a)["overlay_visible"])
         until(lambda: shown("hide-overlay"))
+        def terminal_size(name):
+            path = root / name
+            window.type("stty size > " + shlex.quote(str(path)))
+            value = until(lambda: path.read_text().split() if path.exists() else None)
+            assert len(value) == 2, value
+            return tuple(map(int, value))
+
+        mark("before-settings", "Alpha", session)
+        initial_geometry = terminal_size("initial-size")
+        window.command("key cmd-,")
+        until(lambda: shown("appearance-settings"))
+        window.command("click id:theme-light")
+        for control, font in (("interface-font", "Helvetica"), ("terminal-font", "Monaco")):
+            window.command(f"click id:{control}")
+            until(lambda: any(element["focused"] for element in window.command("find role:textinput")["elements"]))
+            window.command("type delay=2 " + font)
+            window.command("key enter")
+            until(lambda: any(element["value"] == font for element in shown(control)))
+        window.command("click id:interface-size-increase")
+        window.command("click id:terminal-size-increase")
+        window.command("click id:terminal-size-increase")
+        appearance_path = root / "appearance.toml"
+
+        def appearance():
+            if not appearance_path.exists():
+                return {}
+            # The generated appearance file only contains string and integer assignments.
+            entries = re.findall(r'^(\w+) = ("[^"]*"|[0-9]+)$', appearance_path.read_text(), re.M)
+            return {key: json.loads(value) for key, value in entries}
+
+        until(lambda: appearance().get("terminal_size") == 16)
+        assert appearance()["interface_size"] == 17
+        assert appearance()["theme"] == "light"
+        assert appearance()["interface_font"] == "Helvetica"
+        assert appearance()["terminal_font"] == "Monaco"
+        window.command("screenshot " + str(root / "settings-light.png"))
+        window.command("key escape")
+        until(lambda: not shown("appearance-settings"))
+        mark("after-settings-escape", "Alpha", session)
+        changed_geometry = terminal_size("changed-size")
+        assert changed_geometry[0] < initial_geometry[0], (initial_geometry, changed_geometry)
+        window.command("screenshot " + str(root / "terminal-light.png"))
+        checked.append("appearance updates a live PTY and Escape restores overlay focus")
+
         window.command("key cmd-shift-p")
         window.command("type SHOULD_NOT_REACH_THE_SHELL")
         window.command("key escape")
@@ -116,8 +182,48 @@ def main():
         window.command("screenshot " + str(root / "split.png"))
         window.close(force=True)
         window = Window(root, None)
-        until(lambda: pane(surface))
+        mark("before-reset", "Alpha", session)
+        reopened_geometry = terminal_size("reopened-size")
+        window.command("key cmd-shift-p")
+        until(lambda: palette())
+        window.command("type delay=2 Settings")
+        until(lambda: palette("Settings"))
+        window.command("key enter")
+        until(lambda: shown("appearance-settings"))
+        assert appearance()["theme"] == "light"
+        window.command("click id:reset-appearance")
+        until(lambda: appearance().get("theme") == "dark")
+        assert appearance()["terminal_size"] == 14
+        assert appearance()["interface_size"] == 16
+        current_tab = workspace(a)["tabs"][0]
+        other_surface = current_tab["left"]
+        assert other_surface != surface
+        other_session = next(item["session"] for item in tree()["surfaces"] if item["id"] == other_surface)
+        layout("focus", surface=other_surface)
+        until(lambda: any(element["label"] == "Focused terminal pane" for element in shown(f"pane-{other_surface}")))
+        window.command("click id:done-appearance")
+        until(lambda: not shown("appearance-settings"))
+        mark("focus-changed-during-settings", "Alpha", other_session)
+        assert workspace(a)["tabs"][0]["focus"] == other_surface
+        checked.append("closing Settings preserves an external focus change")
+
+        layout("focus", surface=surface)
+        until(lambda: any(element["label"] == "Focused terminal pane" for element in shown(f"pane-{surface}")))
         mark("reopened-window", "Alpha", session)
+        reset_geometry = terminal_size("reset-size")
+        assert reset_geometry[0] > reopened_geometry[0], (reopened_geometry, reset_geometry)
+        checked.append("persisted settings reload and reset without replacing the session")
+
+        window.command("key cmd-,")
+        until(lambda: shown("appearance-settings"))
+        window.command("click id:theme-light")
+        window.command("click id:terminal-size-increase")
+        window.command("click id:terminal-size-increase")
+        window.command("key cmd-q", allow_disconnect=True)
+        assert window.process.wait(timeout=5) == 0
+        assert appearance()["theme"] == "light"
+        assert appearance()["terminal_size"] == 16
+        checked.append("normal quit drains queued appearance changes")
         live = next(item for item in wire.request("list")["value"] if item["id"] == session)
         assert live["pid"] == pid
         checked.append("window restart preserves pane focus and shell PID")

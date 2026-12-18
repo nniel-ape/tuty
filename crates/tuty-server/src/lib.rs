@@ -485,7 +485,7 @@ impl Connection {
                     Response::Created(info)
                 }
                 Request::Attach { id } => {
-                    self.session(id, false)?;
+                    let session = self.session(id, false)?;
                     if self.attached != Some(id) {
                         let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                         if registry.attachments.contains_key(&id) {
@@ -500,6 +500,8 @@ impl Connection {
                         registry.attachments.insert(id, self.owner);
                         self.attached = Some(id);
                         self.last_view = None;
+                        drop(registry);
+                        session.set_view_palette(None);
                     }
                     Response::Ok
                 }
@@ -518,6 +520,10 @@ impl Connection {
                         .resize(size)
                         .map_err(operation_error)?;
                     self.last_view = None;
+                    Response::Ok
+                }
+                Request::SetTerminalPalette { id, palette } => {
+                    self.session(id, true)?.set_view_palette(Some(palette));
                     Response::Ok
                 }
                 Request::Screen {
@@ -741,8 +747,15 @@ async fn read_request(socket: &mut UnixStream) -> Result<Request> {
     tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut bytes)).await??;
     Ok(serde_json::from_slice(&bytes)?)
 }
-async fn respond(socket: &mut UnixStream, response: &Response) -> Result<()> {
-    let bytes = serde_json::to_vec(response)?;
+async fn respond(socket: &mut UnixStream, mut response: Response) -> Result<()> {
+    let mut bytes = serde_json::to_vec(&response)?;
+    if bytes.len() > MAX_FRAME
+        && let Response::Screen(screen) = &mut response
+        && !screen.color_sources.is_empty()
+    {
+        screen.color_sources.clear();
+        bytes = serde_json::to_vec(&response)?;
+    }
     anyhow::ensure!(bytes.len() <= MAX_FRAME, "response too large");
     tokio::time::timeout(Duration::from_secs(5), async {
         socket.write_u32(bytes.len() as u32).await?;
@@ -761,7 +774,7 @@ async fn connection_loop(
     if !matches!(hello, Request::Hello { version: VERSION }) {
         respond(
             &mut socket,
-            &Response::error(
+            Response::error(
                 ErrorCode::IncompatibleVersion,
                 "incompatible protocol version",
             ),
@@ -771,11 +784,12 @@ async fn connection_loop(
     }
     respond(
         &mut socket,
-        &Response::Hello {
+        Response::Hello {
             version: VERSION,
             server: instance,
             workspaces: true,
             commands: true,
+            terminal_palette: true,
         },
     )
     .await?;
@@ -789,6 +803,6 @@ async fn connection_loop(
     loop {
         let request = read_request(&mut socket).await?;
         let response = connection.dispatch(request).await;
-        respond(&mut socket, &response).await?;
+        respond(&mut socket, response).await?;
     }
 }

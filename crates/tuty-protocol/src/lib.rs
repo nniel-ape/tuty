@@ -134,12 +134,94 @@ pub struct Modes {
     pub bracketed_paste: bool,
     pub mouse: bool,
 }
+/// A color the GUI may resolve against its theme. An absent source uses the cell RGB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteColor {
+    Foreground,
+    Background,
+    Ansi(u8),
+    DimAnsi(u8),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColorSources {
+    pub foreground: Option<PaletteColor>,
+    pub background: Option<PaletteColor>,
+    pub dim_foreground: bool,
+}
+
+// Two ASCII characters per cell, independent of how often the palette roles change.
+// Roles 1–16 encode ANSI, 17–24 encode dim ANSI, 25–26 encode defaults.
+// Bit 5 records dim foreground. Zero means that the RGB value is authoritative.
+const COLOR_CODES: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+impl ColorSources {
+    pub fn append(self, target: &mut String) {
+        fn code(role: Option<PaletteColor>) -> usize {
+            match role {
+                Some(PaletteColor::Ansi(index @ 0..=15)) => usize::from(index) + 1,
+                Some(PaletteColor::DimAnsi(index @ 0..=7)) => usize::from(index) + 17,
+                Some(PaletteColor::Foreground) => 25,
+                Some(PaletteColor::Background) => 26,
+                _ => 0,
+            }
+        }
+        let dim = if self.dim_foreground { 32 } else { 0 };
+        target.push(char::from(COLOR_CODES[code(self.foreground) | dim]));
+        target.push(char::from(COLOR_CODES[code(self.background)]));
+    }
+
+    pub fn decode(source: &str) -> impl Iterator<Item = Self> {
+        fn code(byte: u8) -> u8 {
+            match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'-' => 62,
+                b'_' => 63,
+                _ => 0,
+            }
+        }
+        fn role(code: u8) -> Option<PaletteColor> {
+            match code {
+                1..=16 => Some(PaletteColor::Ansi(code - 1)),
+                17..=24 => Some(PaletteColor::DimAnsi(code - 17)),
+                25 => Some(PaletteColor::Foreground),
+                26 => Some(PaletteColor::Background),
+                _ => None,
+            }
+        }
+        let (pairs, _) = source.as_bytes().as_chunks::<2>();
+        pairs.iter().map(|&[foreground, background]| {
+            let foreground = code(foreground);
+            Self {
+                foreground: role(foreground & 31),
+                background: role(code(background)),
+                dim_foreground: foreground & 32 != 0,
+            }
+        })
+    }
+}
+
+/// Default colors reported to terminal applications while a view controls the session.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct TerminalPalette {
+    pub foreground: Rgb,
+    pub background: Rgb,
+    pub cursor: Rgb,
+    pub ansi: [Rgb; 16],
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Screen {
     pub revision: u64,
     pub size: Size,
     pub cells: Vec<Cell>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color_sources: String,
     pub cursor: Cursor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_color: Option<Rgb>,
     pub modes: Modes,
     pub history_lines: usize,
     pub scroll_offset: usize,
@@ -200,6 +282,10 @@ pub enum Request {
     Resize {
         id: SessionId,
         size: Size,
+    },
+    SetTerminalPalette {
+        id: SessionId,
+        palette: TerminalPalette,
     },
     Screen {
         id: SessionId,
@@ -265,6 +351,8 @@ pub enum Response {
         workspaces: bool,
         #[serde(default)]
         commands: bool,
+        #[serde(default)]
+        terminal_palette: bool,
     },
     Created(SessionInfo),
     Layout(Layout),

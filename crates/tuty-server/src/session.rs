@@ -14,6 +14,7 @@ use std::{
 };
 use tuty_protocol::{
     Create, ErrorCode, EventTarget, Input, Screen, SessionId, SessionInfo, Size, Status,
+    TerminalPalette,
 };
 use tuty_terminal::Terminal;
 
@@ -220,6 +221,14 @@ impl Session {
             Some(state.terminal.screen(offset, state.status.clone()))
         }
     }
+    pub fn set_view_palette(&self, palette: Option<TerminalPalette>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .terminal
+            .set_view_palette(palette);
+    }
+
     pub fn input(&self, input: Input) -> Result<(), ErrorCode> {
         if input.byte_len() > tuty_protocol::MAX_INPUT {
             return Err(ErrorCode::InvalidRequest);

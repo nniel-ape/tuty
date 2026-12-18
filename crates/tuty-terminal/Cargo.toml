@@ -12,3 +12,6 @@ workspace = true
 alacritty_terminal.workspace = true
 terminput.workspace = true
 tuty-protocol.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

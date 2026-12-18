@@ -1,5 +1,6 @@
 //! Native terminal client; all process and socket work belongs to the worker.
 mod connection;
+mod settings;
 mod terminal;
 mod workspace;
 use anyhow::Result;
@@ -34,20 +35,21 @@ fn main() -> Result<()> {
         .socket
         .map_or_else(tuty_client::default_socket, Ok)?;
     let cwd = std::env::current_dir()?;
+    let appearance = settings::Startup::load();
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
-        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-,", settings::OpenSettings, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-c", Copy, Some("Terminal")),
             KeyBinding::new("cmd-v", Paste, Some("Terminal")),
         ]);
         workspace::bind(cx);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| settings::quit(cx));
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
-                cx.quit();
+                settings::quit(cx);
             }
         })
         .detach();
@@ -56,6 +58,8 @@ fn main() -> Result<()> {
                 disabled: false,
                 name: "Tuty".into(),
                 items: vec![
+                    MenuItem::action("Settings…", settings::OpenSettings),
+                    MenuItem::separator(),
                     MenuItem::action("Open Project…", workspace::OpenProject),
                     MenuItem::action("New Session", NewSession),
                     MenuItem::action("Command Palette", workspace::OpenPalette),
@@ -89,12 +93,20 @@ fn main() -> Result<()> {
             },
             cx,
             move |window, cx| {
-                let view = if let Some(id) = options.session {
-                    AnyView::from(cx.new(|cx| TerminalView::new(path, Some(id), cwd, window, cx)))
+                appearance.install(window, cx);
+                let (content, workspace) = if let Some(id) = options.session {
+                    (
+                        AnyView::from(
+                            cx.new(|cx| TerminalView::new(path, Some(id), cwd, window, cx)),
+                        ),
+                        None,
+                    )
                 } else {
-                    AnyView::from(cx.new(|cx| workspace::WorkspaceView::new(path, cwd, window, cx)))
+                    let workspace =
+                        cx.new(|cx| workspace::WorkspaceView::new(path, cwd, window, cx));
+                    (AnyView::from(workspace.clone()), Some(workspace))
                 };
-                cx.new(|_| AppView(view))
+                cx.new(|_| AppView { content, workspace })
             },
         )
         .detach_and_log_err(cx);
@@ -103,9 +115,32 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-struct AppView(AnyView);
+struct AppView {
+    content: AnyView,
+    workspace: Option<Entity<workspace::WorkspaceView>>,
+}
+
 impl Render for AppView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.0.clone()
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .on_action(cx.listener(|view, _: &settings::OpenSettings, window, cx| {
+                if settings::is_open(window, cx) {
+                    return;
+                }
+                let workspace = view.workspace.clone();
+                if let Some(workspace) = &workspace {
+                    workspace.update(cx, |view, cx| view.prepare_settings(window, cx));
+                }
+                settings::show(window, cx, move |window, cx| {
+                    if let Some(workspace) = &workspace {
+                        workspace.update(cx, |view, cx| view.restore_focus(window, cx));
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }))
+            .child(self.content.clone())
     }
 }

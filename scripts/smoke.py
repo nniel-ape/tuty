@@ -75,7 +75,8 @@ class Window:
             arguments.extend(["--session", session])
         self.process = subprocess.Popen(
             arguments,
-            env=dict(os.environ, GPUI_KIT_DRIVER="socket:" + str(self.path),
+            env=dict(os.environ, TUTY_APPEARANCE=str(root / "appearance.toml"),
+                     GPUI_KIT_DRIVER="socket:" + str(self.path),
                      GPUI_KIT_DRIVER_FOREGROUND="1" if foreground else "0"),
             stdout=self.log, stderr=subprocess.STDOUT,
         )
@@ -88,9 +89,12 @@ class Window:
         # Driver text exercises GPUI's input handler, not a bypass to the PTY.
         self.command("wait 150")
 
-    def command(self, command):
+    def command(self, command, *, allow_disconnect=False):
         self.file.write((command + "\n").encode())
-        result = json.loads(self.file.readline())
+        line = self.file.readline()
+        if not line and allow_disconnect:
+            return None
+        result = json.loads(line)
         assert result["ok"], (command, result)
         return result
 

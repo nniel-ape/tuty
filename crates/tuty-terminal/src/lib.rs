@@ -8,7 +8,10 @@ use alacritty_terminal::{
     vte::ansi::{self, Color, NamedColor, Processor},
 };
 use std::sync::{Arc, Mutex};
-use tuty_protocol::{Cell, Cursor, CursorShape, Input, Modes, Rgb, Screen, Size, Status};
+use tuty_protocol::{
+    Cell, ColorSources, Cursor, CursorShape, Input, Modes, PaletteColor, Rgb, Screen, Size, Status,
+    TerminalPalette,
+};
 
 #[derive(Clone, Default)]
 struct Events(Arc<Mutex<Vec<Event>>>);
@@ -34,6 +37,7 @@ impl Dimensions for Geometry {
 pub struct Terminal {
     term: Term<Events>,
     parser: Processor,
+    view_palette: Option<TerminalPalette>,
     events: Events,
     size: Size,
     revision: u64,
@@ -50,6 +54,7 @@ impl Terminal {
         Self {
             term,
             parser: Processor::new(),
+            view_palette: None,
             events,
             size,
             revision: 1,
@@ -77,7 +82,7 @@ impl Terminal {
                 Event::Title(s) => self.title = s,
                 Event::ResetTitle => self.title = "Terminal".into(),
                 Event::ColorRequest(i, format) => {
-                    let Rgb(r, g, b) = self.palette(i);
+                    let Rgb(r, g, b) = self.query_color(i);
                     replies.extend_from_slice(format(ansi::Rgb { r, g, b }).as_bytes());
                 }
                 Event::TextAreaSizeRequest(format) => replies.extend_from_slice(
@@ -109,17 +114,28 @@ impl Terminal {
         let offset = if alternate { 0 } else { offset.min(history) };
         let columns = usize::from(self.size.columns);
         let mut cells = Vec::with_capacity(columns * usize::from(self.size.rows));
+        let mut color_sources = String::with_capacity(cells.capacity() * 2);
         for row in 0..usize::from(self.size.rows) {
             for col in 0..columns {
                 let c = &self.term.grid()[Line(row as i32 - offset as i32)][Column(col)];
-                let mut foreground = self.color(c.fg);
-                let mut background = self.color(c.bg);
-                if c.flags.contains(Flags::INVERSE) {
-                    std::mem::swap(&mut foreground, &mut background);
+                let (fg, bg) = if c.flags.contains(Flags::INVERSE) {
+                    (c.bg, c.fg)
+                } else {
+                    (c.fg, c.bg)
+                };
+                let dim = c.flags.contains(Flags::DIM);
+                let mut foreground = self.color(fg);
+                let background = self.color(bg);
+                if dim {
+                    foreground = dim_rgb(foreground);
                 }
-                if c.flags.contains(Flags::DIM) {
-                    foreground = Rgb(foreground.0 / 2, foreground.1 / 2, foreground.2 / 2);
-                }
+                let foreground_source = self.color_source(fg);
+                let sources = ColorSources {
+                    foreground: foreground_source,
+                    background: self.color_source(bg),
+                    dim_foreground: dim && foreground_source.is_some(),
+                };
+                sources.append(&mut color_sources);
                 let mut text = if c.flags.contains(Flags::HIDDEN) {
                     " ".into()
                 } else {
@@ -151,6 +167,10 @@ impl Terminal {
             revision: self.revision,
             size: self.size.clone(),
             cells,
+            color_sources,
+            cursor_color: self.term.colors()[NamedColor::Cursor as usize]
+                .map(|color| Rgb(color.r, color.g, color.b)),
+
             cursor: Cursor {
                 column: cursor.point.column.0,
                 row: cursor.point.line.0.max(0) as usize,
@@ -236,6 +256,51 @@ impl Terminal {
             Color::Named(name) => self.palette(name as usize),
         }
     }
+    fn color_source(&self, color: Color) -> Option<PaletteColor> {
+        let index = match color {
+            Color::Spec(_) => return None,
+            Color::Indexed(index) => usize::from(index),
+            Color::Named(name) => name as usize,
+        };
+        if self.term.colors()[index].is_some() {
+            return None;
+        }
+        match index {
+            0..=15 => Some(PaletteColor::Ansi(index as u8)),
+            259..=266 => Some(PaletteColor::DimAnsi((index - 259) as u8)),
+            index if index == NamedColor::Background as usize => Some(PaletteColor::Background),
+            index
+                if index == NamedColor::Foreground as usize
+                    || index == NamedColor::BrightForeground as usize
+                    || index == NamedColor::DimForeground as usize =>
+            {
+                Some(PaletteColor::Foreground)
+            }
+            _ => None,
+        }
+    }
+
+    /// Update the defaults reported through OSC color queries for the controlling view.
+    pub fn set_view_palette(&mut self, palette: Option<TerminalPalette>) {
+        self.view_palette = palette;
+    }
+
+    fn query_color(&self, index: usize) -> Rgb {
+        if let Some(color) = self.term.colors()[index] {
+            return Rgb(color.r, color.g, color.b);
+        }
+        if let Some(palette) = self.view_palette {
+            match index {
+                0..=15 => return palette.ansi[index],
+                index if index == NamedColor::Foreground as usize => return palette.foreground,
+                index if index == NamedColor::Background as usize => return palette.background,
+                index if index == NamedColor::Cursor as usize => return palette.cursor,
+                _ => {}
+            }
+        }
+        self.palette(index)
+    }
+
     fn palette(&self, i: usize) -> Rgb {
         if let Some(c) = self.term.colors()[i] {
             return Rgb(c.r, c.g, c.b);
@@ -272,12 +337,16 @@ impl Terminal {
             n if n == NamedColor::Background as usize => Rgb(30, 33, 39),
             259..=266 => {
                 let c = BASE[i - 259];
-                Rgb(c.0 / 2, c.1 / 2, c.2 / 2)
+                dim_rgb(c)
             }
             _ => Rgb(220, 223, 228),
         }
     }
 }
+fn dim_rgb(color: Rgb) -> Rgb {
+    Rgb(color.0 / 2, color.1 / 2, color.2 / 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +361,66 @@ mod tests {
         assert_eq!(s.cells[2].text, "e\u{301}");
         assert_eq!(t.advance(b"\x1b[6n"), b"\x1b[1;4R");
     }
+    #[test]
+    fn screen_keeps_theme_roles_separate_from_explicit_colors() {
+        let mut terminal = Terminal::new(Size::default());
+        terminal.advance(b"A\x1b[31mB\x1b[0;7mC\x1b[0;2mD\x1b[0;38;2;220;223;228mE\x1b[0m");
+        let screen = terminal.screen(0, Status::Running);
+        let sources =
+            |screen: &Screen| ColorSources::decode(&screen.color_sources).collect::<Vec<_>>();
+        let roles = sources(&screen);
+        assert_eq!(roles.len(), screen.cells.len());
+        assert_eq!(roles[0].foreground, Some(PaletteColor::Foreground));
+        assert_eq!(roles[1].foreground, Some(PaletteColor::Ansi(1)));
+        assert_eq!(roles[2].foreground, Some(PaletteColor::Background));
+        assert_eq!(roles[2].background, Some(PaletteColor::Foreground));
+        assert!(roles[3].dim_foreground);
+        assert_eq!(roles[4].foreground, None);
+        assert_eq!(screen.cells[0].foreground, screen.cells[4].foreground);
+
+        terminal.advance(b"\x1b]4;1;#123456\x07\x1b]11;#abcdef\x07");
+        let screen = terminal.screen(0, Status::Running);
+        let roles = sources(&screen);
+        assert_eq!(roles[1].foreground, None);
+        assert_eq!(screen.cells[1].foreground, Rgb(0x12, 0x34, 0x56));
+        assert_eq!(roles[1].background, None);
+        assert_eq!(screen.cells[1].background, Rgb(0xab, 0xcd, 0xef));
+    }
+
+    #[test]
+    fn color_metadata_fits_a_large_screen_with_alternating_attributes() {
+        let size = Size {
+            columns: 400,
+            rows: 180,
+            ..Size::default()
+        };
+        let mut terminal = Terminal::new(size);
+        terminal.advance(&b"\x1b[31mX\x1b[32mY".repeat(36_000));
+        let screen = terminal.screen(0, Status::Running);
+        assert_eq!(screen.color_sources.len(), 144_000);
+        let response = tuty_protocol::Response::Screen(screen);
+        assert!(serde_json::to_vec(&response).unwrap().len() <= tuty_protocol::MAX_FRAME);
+    }
+
+    #[test]
+    fn osc_reports_the_view_palette_and_honors_application_overrides() {
+        let mut terminal = Terminal::new(Size::default());
+        let background = Rgb(0xf8, 0xf9, 0xfc);
+        terminal.set_view_palette(Some(TerminalPalette {
+            foreground: Rgb(0x26, 0x2a, 0x33),
+            background,
+            cursor: Rgb(0x26, 0x2a, 0x33),
+            ansi: [Rgb(1, 2, 3); 16],
+        }));
+        let response = terminal.advance(b"\x1b]11;?\x07");
+        assert_eq!(response, b"\x1b]11;rgb:f8f8/f9f9/fcfc\x07");
+        terminal.advance(b"\x1b]11;#abcdef\x07");
+        assert_eq!(
+            terminal.advance(b"\x1b]11;?\x07"),
+            b"\x1b]11;rgb:abab/cdcd/efef\x07"
+        );
+    }
+
     #[test]
     fn alternate_screen_history_and_copy() {
         let mut t = Terminal::new(Size {

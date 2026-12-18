@@ -15,6 +15,7 @@ pub struct Client {
     pub server: Uuid,
     workspaces: bool,
     pub commands: bool,
+    pub terminal_palette: bool,
 }
 impl Client {
     pub fn connect(path: &Path) -> Result<Self> {
@@ -67,6 +68,7 @@ impl Client {
             server: Uuid::nil(),
             workspaces: false,
             commands: false,
+            terminal_palette: false,
         };
         match client.request(Request::Hello { version: VERSION })? {
             Response::Hello {
@@ -74,10 +76,12 @@ impl Client {
                 server,
                 workspaces,
                 commands,
+                terminal_palette,
             } => {
                 client.server = server;
                 client.workspaces = workspaces;
                 client.commands = commands;
+                client.terminal_palette = terminal_palette;
             }
             _ => anyhow::bail!("incompatible server handshake"),
         };

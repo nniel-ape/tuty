@@ -2,12 +2,13 @@
 mod connection;
 mod custom;
 mod palette;
+mod sidebar;
 
-use crate::{CloseWindow, NewSession, Reconnect, Terminate, terminal::TerminalView};
+use crate::{CloseWindow, NewSession, Reconnect, Terminate, settings, terminal::TerminalView};
 use connection::{Command, Connection, Update};
 use gpui_kit::{
     component::{
-        ActiveTheme,
+        ActiveTheme, Disableable,
         button::{Button, ButtonVariants},
         input::InputState,
     },
@@ -15,9 +16,16 @@ use gpui_kit::{
     *,
 };
 use palette::{Builtin, Palette, Target};
-use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    rc::Rc,
+    time::Duration,
+};
 use tuty_protocol::{
     Launch, Layout, LayoutAction, Placement, Request, SessionId, SurfaceId, Tab, TabId, Workspace,
+    WorkspaceId,
 };
 
 actions!(
@@ -55,6 +63,7 @@ pub(super) struct WorkspaceView {
     socket: PathBuf,
     connection: Connection,
     layout: Option<Layout>,
+    expanded: HashSet<WorkspaceId>,
     panes: HashMap<SurfaceId, Pane>,
     focus: FocusHandle,
     palette_input: Entity<InputState>,
@@ -107,6 +116,7 @@ impl WorkspaceView {
             socket,
             connection,
             layout: None,
+            expanded: HashSet::new(),
             panes: HashMap::new(),
             focus,
             palette_input,
@@ -225,15 +235,24 @@ impl WorkspaceView {
                     needs_focus |= visible.is_some_and(|tab| tab.focus == id);
                 }
             }
+            self.expanded
+                .retain(|id| layout.tree.workspace(*id).is_some());
+            if let Some(active) = layout.tree.active_workspace()
+                && self.active().map(|old| (old.id, old.active_tab))
+                    != Some((active.id, active.active_tab))
+            {
+                self.expanded.insert(active.id);
+            }
             self.layout = Some(layout);
             if self.palette.is_none()
+                && !settings::is_open(window, cx)
                 && self.navigation.is_none()
                 && (needs_focus || previous != self.active().and_then(Workspace::focused))
             {
                 self.restore_focus(window, cx);
             }
         }
-        if completed && self.palette.is_none() {
+        if completed && self.palette.is_none() && !settings::is_open(window, cx) {
             self.restore_focus(window, cx);
         }
         if changed {
@@ -241,7 +260,7 @@ impl WorkspaceView {
         }
     }
 
-    fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pane) = self
             .active()
             .and_then(Workspace::focused)
@@ -251,6 +270,14 @@ impl WorkspaceView {
         } else {
             self.focus.focus(window, cx);
         }
+    }
+
+    pub(super) fn prepare_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            cx.notify();
+        }
+        // The modal's built-in focus restoration must not select an old terminal.
+        self.focus.focus(window, cx);
     }
 
     fn pick_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -292,6 +319,11 @@ impl WorkspaceView {
     fn perform(&mut self, action: Builtin, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Builtin::OpenProject => self.pick_directory(window, cx),
+            Builtin::Settings => {
+                self.restore_focus(window, cx);
+                window.dispatch_action(Box::new(settings::OpenSettings), cx);
+            }
+
             Builtin::Reconnect => {
                 self.send(Command::Reconnect, cx);
                 for pane in self.panes.values().filter(|pane| pane.visible) {
@@ -483,8 +515,13 @@ impl WorkspaceView {
             );
         div()
             .id(format!("pane-{id}"))
+            .test_support()
             .role(Role::Group)
-            .aria_label("Terminal pane")
+            .aria_label(if focused {
+                "Focused terminal pane"
+            } else {
+                "Terminal pane"
+            })
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -505,45 +542,6 @@ impl WorkspaceView {
                         })),
                 )
             }))
-    }
-
-    fn workspace_activity(&self, workspace: &Workspace, cx: &Context<Self>) -> Vec<AnyElement> {
-        let Some(layout) = &self.layout else {
-            return Vec::new();
-        };
-        workspace
-            .tabs()
-            .flat_map(Tab::surfaces)
-            .filter_map(|surface| {
-                let session = layout.surface(surface)?.session?;
-                let activity = layout.activity.get(&session)?;
-                let message = activity
-                    .notification
-                    .as_ref()
-                    .or(activity.status.as_ref())
-                    .cloned();
-                if message.is_none() && activity.progress.is_none() {
-                    return None;
-                }
-                let theme = cx.theme();
-                Some(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .items_center()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .min_w_0()
-                        .children(message.map(|message| div().truncate().child(message)))
-                        .children(
-                            activity
-                                .progress
-                                .map(|percent| div().flex_shrink_0().child(format!("{percent}%"))),
-                        )
-                        .into_any_element(),
-                )
-            })
-            .collect()
     }
 
     fn terminal_area(&self, workspace: &Workspace, cx: &Context<Self>) -> AnyElement {
@@ -611,6 +609,7 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("split-divider")
+                    .test_support()
                     .role(Role::Splitter)
                     .aria_label("Split divider")
                     .w(px(6.))
@@ -636,23 +635,13 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    fn tab_bar(
-        &self,
-        item: &Workspace,
-        overlay: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
+    fn overlay_tabs(&self, item: &Workspace, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let workspace = item.id;
-        let (tabs, active) = if overlay {
-            (&item.overlay, item.overlay_tab)
-        } else {
-            (&item.tabs, item.active_tab)
-        };
         div()
             .flex()
             .w_full()
-            .h(px(42.))
+            .min_h(px(42.))
             .flex_shrink_0()
             .items_center()
             .gap_1()
@@ -661,21 +650,22 @@ impl WorkspaceView {
             .border_color(theme.border)
             .child(
                 div()
-                    .id(if overlay { "overlay-tabs" } else { "main-tabs" })
+                    .id("overlay-tabs")
                     .role(Role::TabList)
-                    .aria_label(if overlay { "Overlay tabs" } else { "Main tabs" })
+                    .aria_label("Overlay tabs")
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .items_center()
                     .gap_1()
                     .overflow_x_scroll()
-                    .children(tabs.iter().map(|tab| {
+                    .children(item.overlay.iter().map(|tab| {
                         let id = tab.id;
+                        let selected = item.overlay_tab == Some(id);
                         Button::new(format!("tab-{id}"))
                             .label(tab.name.clone())
-                            .when(active == Some(id), |button| button.secondary())
-                            .when(active != Some(id), |button| button.ghost())
+                            .when(selected, |button| button.secondary())
+                            .when(!selected, |button| button.ghost())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.navigate(
                                     Request::Layout(LayoutAction::ActivateTab {
@@ -689,47 +679,57 @@ impl WorkspaceView {
                     })),
             )
             .child(
-                Button::new(if overlay {
-                    "new-overlay-tab"
-                } else {
-                    "new-terminal-tab"
-                })
-                .label(if overlay {
-                    "New overlay tab"
-                } else {
-                    "New tab"
-                })
-                .ghost()
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.perform(
-                        if overlay {
-                            Builtin::NewOverlay
-                        } else {
-                            Builtin::NewTab
-                        },
-                        window,
-                        cx,
-                    );
-                })),
+                Button::new("new-overlay-tab")
+                    .label("New overlay tab")
+                    .ghost()
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.perform(Builtin::NewOverlay, window, cx)
+                    })),
             )
-            .children((!overlay).then(|| {
-                Button::new("split-right").label("Split").ghost().on_click(
-                    cx.listener(|view, _, window, cx| {
-                        view.perform(Builtin::SplitRight, window, cx)
-                    }),
-                )
-            }))
             .child(
-                Button::new(if overlay {
-                    "hide-overlay"
-                } else {
-                    "show-overlay"
-                })
-                .label(if overlay { "Hide overlay" } else { "Overlay" })
-                .ghost()
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.perform(Builtin::ToggleOverlay, window, cx)
-                })),
+                Button::new("hide-overlay")
+                    .label("Hide overlay")
+                    .ghost()
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.perform(Builtin::ToggleOverlay, window, cx)
+                    })),
+            )
+    }
+
+    fn workspace_toolbar(&self, item: &Workspace, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let tab = item.tabs.iter().find(|tab| Some(tab.id) == item.active_tab);
+        div()
+            .flex()
+            .min_h(px(42.))
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().flex_1().min_w_0())
+            .child(
+                Button::new("split-right")
+                    .label("Split")
+                    .ghost()
+                    .disabled(
+                        !self.connected
+                            || item.overlay_visible
+                            || tab.is_none_or(|tab| tab.right.is_some()),
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.perform(Builtin::SplitRight, window, cx)
+                    })),
+            )
+            .child(
+                Button::new("show-overlay")
+                    .label("Overlay")
+                    .ghost()
+                    .disabled(!self.connected)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.perform(Builtin::ToggleOverlay, window, cx)
+                    })),
             )
     }
 }
@@ -738,92 +738,7 @@ impl Render for WorkspaceView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let active = self.active();
-        let sidebar =
-            div()
-                .w(px(204.))
-                .h_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .bg(theme.sidebar)
-                .border_r_1()
-                .border_color(theme.border)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .h(px(42.))
-                        .px_3()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Workspaces"),
-                        )
-                        .child(Button::new("open-project").label("+").ghost().on_click(
-                            cx.listener(|view, _, window, cx| {
-                                view.perform(Builtin::OpenProject, window, cx)
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .id("workspace-list")
-                        .min_h_0()
-                        .flex_1()
-                        .overflow_y_scroll()
-                        .p_2()
-                        .children(
-                            self.layout
-                                .iter()
-                                .flat_map(|layout| &layout.tree.workspaces)
-                                .map(|item| {
-                                    let workspace = item.id;
-                                    let selected =
-                                        active.is_some_and(|active| active.id == workspace);
-                                    div()
-                                        .id(format!("workspace-{workspace}"))
-                                        .w_full()
-                                        .cursor_pointer()
-                                        .rounded_sm()
-                                        .px_3()
-                                        .py_2()
-                                        .when(selected, |row| row.bg(theme.accent))
-                                        .hover(|style| style.bg(theme.accent))
-                                        .child(div().text_sm().truncate().child(item.name.clone()))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .truncate()
-                                                .text_color(theme.muted_foreground)
-                                                .child(item.root.display().to_string()),
-                                        )
-                                        .children(self.workspace_activity(item, cx))
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.navigate(
-                                                Request::Layout(LayoutAction::ActivateWorkspace {
-                                                    workspace,
-                                                }),
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                }),
-                        ),
-                )
-                .child(
-                    div().p_2().border_t_1().border_color(theme.border).child(
-                        Button::new("open-palette")
-                            .label(format!("Commands  {}", self.custom.palette_label))
-                            .ghost()
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(OpenPalette), cx)
-                            }),
-                    ),
-                );
+        let sidebar = self.sidebar(cx);
         let area = div()
             .relative()
             .min_w_0()
@@ -831,7 +746,7 @@ impl Render for WorkspaceView {
             .flex_1()
             .flex()
             .flex_col()
-            .children(active.map(|item| self.tab_bar(item, false, cx)))
+            .children(active.map(|item| self.workspace_toolbar(item, cx)))
             .children(
                 (!self.message.is_empty())
                     .then(|| div().px_3().py_2().text_sm().child(self.message.clone())),
@@ -871,7 +786,7 @@ impl Render for WorkspaceView {
                                 .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .child(self.tab_bar(item, true, cx))
+                                .child(self.overlay_tabs(item, cx))
                                 .child(div().flex_1().min_h_0().child(self.terminal_area(item, cx)))
                                 .into_any_element()
                         } else {

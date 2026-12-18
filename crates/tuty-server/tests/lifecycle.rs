@@ -4,7 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tuty_client::Client;
-use tuty_protocol::{Create, Input, Request, Response, SessionId, Size, Status};
+use tuty_protocol::{
+    Create, Input, Request, Response, Rgb, SessionId, Size, Status, TerminalPalette,
+};
 
 async fn with_server(test: impl FnOnce(&Path) + Send + 'static) {
     let temp = tempfile::Builder::new()
@@ -91,6 +93,59 @@ async fn process_survives_disconnect_and_replies_without_gui() {
  assert!(competitor.request(Request::Input{id:info.id,input:Input::Text("never".into())}).is_err());
  assert!(competitor.request(Request::Terminate{id:SessionId::new()}).is_err());
  }).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn controlling_view_sets_the_palette_reported_by_the_pty() {
+    with_server(|path| {
+        let mut controller = Client::connect(path).unwrap();
+        assert!(controller.terminal_palette);
+        let program = r#"import os, tty
+tty.setraw(0)
+os.write(1, b'READY\r\n')
+while os.read(0, 1) == b'x':
+    os.write(1, b'\x1b]11;?\x07')
+    data = b''
+    while not data.endswith(b'\x07'):
+        data += os.read(0, 1)
+    os.write(1, data[2:-1] + b'\r\n')
+"#;
+        let info = create(&mut controller, "/usr/bin/python3", &["-c", program]);
+        let id = info.id;
+        let palette = TerminalPalette {
+            foreground: Rgb(0x26, 0x2a, 0x33),
+            background: Rgb(0xf8, 0xf9, 0xfc),
+            cursor: Rgb(0x26, 0x2a, 0x33),
+            ansi: [Rgb(1, 2, 3); 16],
+        };
+        let request = Request::SetTerminalPalette { id, palette };
+        assert!(controller.request(request.clone()).is_err());
+        controller.request(Request::Attach { id }).unwrap();
+        wait_screen(&mut controller, id, |screen| text(screen).contains("READY"));
+        controller.request(request).unwrap();
+        controller
+            .request(Request::Input {
+                id,
+                input: Input::Text("x".into()),
+            })
+            .unwrap();
+        wait_screen(&mut controller, id, |screen| {
+            text(screen).contains("rgb:f8f8/f9f9/fcfc")
+        });
+
+        controller.request(Request::Detach).unwrap();
+        let mut next = Client::connect(path).unwrap();
+        next.request(Request::Attach { id }).unwrap();
+        next.request(Request::Input {
+            id,
+            input: Input::Text("x".into()),
+        })
+        .unwrap();
+        wait_screen(&mut next, id, |screen| {
+            text(screen).contains("rgb:1e1e/2121/2727")
+        });
+        next.request(Request::Terminate { id }).unwrap();
+    })
+    .await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn natural_exit_preserves_screen_and_terminal_modes() {

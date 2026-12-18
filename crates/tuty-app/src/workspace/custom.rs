@@ -66,6 +66,11 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if crate::settings::is_open(window, cx)
+            || (event.keystroke.modifiers.platform && event.keystroke.key == ",")
+        {
+            return;
+        }
         let pressed = std::slice::from_ref(&event.keystroke);
         if self.custom.palette.match_keystrokes(pressed) == Some(false) {
             if !event.is_held {

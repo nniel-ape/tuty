@@ -8,6 +8,7 @@ use tuty_protocol::{LayoutAction, SessionId, SurfaceId, TabId, WorkspaceId};
 
 #[derive(Clone, Copy)]
 pub(super) enum Builtin {
+    Settings,
     OpenProject,
     CloseProject,
     NewTab,
@@ -27,6 +28,7 @@ pub(super) enum Builtin {
     Reconnect,
 }
 const COMMANDS: &[(Builtin, &str, &str)] = &[
+    (Builtin::Settings, "Settings", "⌘,"),
     (Builtin::OpenProject, "Open project folder", "⌘O"),
     (Builtin::CloseProject, "Close empty workspace", ""),
     (Builtin::NewTab, "New terminal tab", "⌘T"),
@@ -110,7 +112,7 @@ impl WorkspaceView {
     }
 
     fn available(&self, command: Builtin) -> bool {
-        if matches!(command, Builtin::Reconnect) {
+        if matches!(command, Builtin::Reconnect | Builtin::Settings) {
             return true;
         }
         if matches!(command, Builtin::OpenProject) {
