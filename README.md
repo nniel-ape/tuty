@@ -2,9 +2,29 @@
 
 Tuty is a native, terminal-first workspace for long-running shells, AI agents, code navigation and Git. Start an agent in one pane, follow a build in another and review the diff in an overlay. Move the editor beside the agent without losing your edits.
 
-**Status — design only.** This repository contains the product and engineering plan. There is no build or installable application yet.
+**Status — macOS terminal prototype.** A local server owns terminal sessions and a native window displays one session at a time.
 
 The first release targets macOS using Rust and GPUI. A separate local server keeps terminal sessions alive across GUI restarts. Linux is a future target.
+
+## Run the prototype
+
+With full Xcode and its Metal Toolchain installed, build the workspace and start the app:
+
+```sh
+cargo build --workspace --locked
+target/debug/tuty
+```
+
+The client starts the local server on demand. Close the window to detach. Open a specific session or terminate it from the CLI:
+
+```sh
+target/debug/tuty session create
+target/debug/tuty session list
+target/debug/tuty open --session <id>
+target/debug/tuty session terminate <id>
+```
+
+See [prototype verification](docs/terminal-prototype.md) for the smoke test and outstanding checks.
 
 ## Reading guide
 

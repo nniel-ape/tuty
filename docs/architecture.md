@@ -50,6 +50,8 @@ See [keyboard interaction](design.md#keyboard-interaction) for focus and selecti
 
 Start with [alacritty_terminal](https://github.com/alacritty/alacritty/tree/master/alacritty_terminal). Keep engine-specific grid, parser and event types inside the terminal module. Expose Tuty-owned screen data, input, resize and terminal events. GPUI draws the cells. Handle terminal protocol replies on the server so programs can run unattended.
 
+The terminal adapter uses `terminput` for xterm input encoding and applies Alacritty’s negotiated input modes before writing to the PTY. Kitty keyboard negotiation is deferred.
+
 Keep this boundary small. A future Ghostty experiment should be possible without changing workspace placement or CLI addressing. No second implementation is required in v1.
 
 ## Proposed engineering defaults
