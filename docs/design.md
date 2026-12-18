@@ -38,6 +38,8 @@ The 32 px title bar combines native macOS window controls, workspace and tab nam
 
 During navigation, keep the grid at its final position. Guard the old input target immediately, delay visible progress on slow changes and restore focus once the new target is ready. See [closing terminals](workspace.md#closing-terminals) for close buttons, confirmation and restart behavior.
 
+**⌃Tab** opens a switcher for the current workspace's main tabs, or for its overlay tabs while the overlay is visible. **⌃⌘Tab** opens the workspace switcher. Both highlight the previous item first and cycle through recent items while Control is held. Add Shift to cycle backwards, release Control to switch, or press Escape to return to the original pane. Each window tracks its own recent visits. Workspaces reopen with their selected tab, overlay visibility and focused pane. With fewer than two choices, the shortcut follows normal key handling.
+
 **Tuty → Settings…** or **⌘,** opens a modal in the current window. **Done** or **Escape** returns focus to the current terminal. Changes apply immediately. **Reset to Defaults** resets all three sections.
 
 - **General** controls local scroll speed, optional right-click paste, workspace row expansion and confirmation for **Terminate Session…**. Skipping that confirmation requires an explicit opt-out both in the current window and on disk. Tab and pane close actions always check for running work.
