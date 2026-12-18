@@ -80,14 +80,23 @@ class Window:
                      GPUI_KIT_DRIVER_FOREGROUND="1" if foreground else "0"),
             stdout=self.log, stderr=subprocess.STDOUT,
         )
-        until(self.path.exists)
-        self.socket = socket.socket(socket.AF_UNIX)
-        self.socket.settimeout(10)
-        self.socket.connect(str(self.path))
-        self.file = self.socket.makefile("rwb", buffering=0)
-        self.command("frame 3")
-        # Driver text exercises GPUI's input handler, not a bypass to the PTY.
-        self.command("wait 150")
+        try:
+            def ready():
+                if self.process.poll() is not None:
+                    raise RuntimeError(f"Tuty quit before driver startup. See {root / 'gui.log'}")
+                return self.path.exists()
+
+            until(ready)
+            self.socket = socket.socket(socket.AF_UNIX)
+            self.socket.settimeout(10)
+            self.socket.connect(str(self.path))
+            self.file = self.socket.makefile("rwb", buffering=0)
+            self.command("frame 3")
+            # Driver text exercises GPUI's input handler, not a bypass to the PTY.
+            self.command("wait 150")
+        except BaseException:
+            self.close(force=True)
+            raise
 
     def command(self, command, *, allow_disconnect=False):
         self.file.write((command + "\n").encode())
@@ -113,8 +122,10 @@ class Window:
             else:
                 self.command("quit")
             self.process.wait(timeout=5)
-        self.file.close()
-        self.socket.close()
+        if hasattr(self, "file"):
+            self.file.close()
+        if hasattr(self, "socket"):
+            self.socket.close()
         self.log.close()
 
 
