@@ -126,7 +126,7 @@ impl Workspaces {
 pub struct Server {
     listener: UnixListener,
     path: PathBuf,
-    _lock: File,
+    runtime_lock: File,
     registry: Shared,
     workspaces: Workspaces,
     instance: Uuid,
@@ -185,7 +185,7 @@ impl Server {
             listener,
             path: path.into(),
             workspaces,
-            _lock: lock,
+            runtime_lock: lock,
             registry: Arc::new(Mutex::new(Registry {
                 sessions: HashMap::new(),
                 attachments: HashMap::new(),
@@ -268,6 +268,9 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        // A concurrent fork can retain the open file description until exec.
+        // Release ownership after unlinking our socket, even with such copies.
+        let _ = FileExt::unlock(&self.runtime_lock);
     }
 }
 struct Connection {
@@ -810,5 +813,28 @@ async fn connection_loop(
         let request = read_request(&mut socket).await?;
         let response = connection.dispatch(request).await;
         respond(&mut socket, response).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Server;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn restart_does_not_wait_for_inherited_lock_descriptors() {
+        let runtime = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = runtime.path().join("control.sock");
+        let first = Server::bind(&socket).unwrap();
+        // Model another PTY process between fork and exec without relying on timing.
+        let inherited = first.runtime_lock.try_clone().unwrap();
+        assert!(Server::bind(&socket).is_err());
+        first.run(async {}).await.unwrap();
+
+        let second = Server::bind(&socket).unwrap();
+        drop(inherited);
+        assert!(Server::bind(&socket).is_err());
+        second.run(async {}).await.unwrap();
     }
 }
