@@ -1,6 +1,6 @@
 # Workspace model
 
-A window shows a sidebar of workspaces and the active workspace. Each workspace has one project root for file navigation, Git and language services. Shells can change directory independently.
+A window shows a collapsible tree of workspaces and their main tabs in the left sidebar. Selecting a tab opens its workspace and focuses that tab’s active pane. Each workspace has one project root for file navigation, Git and language services. Shells can change directory independently.
 
 ```text
 Window
