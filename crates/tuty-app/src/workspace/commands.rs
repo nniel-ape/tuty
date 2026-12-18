@@ -42,7 +42,7 @@ macro_rules! commands {
 
         impl WorkspaceView {
             pub(super) fn bind_commands(&self, mut root: Div, cx: &Context<Self>) -> Div {
-                if self.palette.is_some() || self.rename.is_some() || self.menu.is_some() || self.navigation.is_some() {
+                if self.palette.is_some() || self.switcher.is_some() || self.rename.is_some() || self.menu.is_some() || self.navigation.is_some() {
                     return root;
                 }
                 $(

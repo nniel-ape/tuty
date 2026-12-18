@@ -7,6 +7,7 @@ mod menus;
 mod palette;
 mod rename;
 mod sidebar;
+mod switcher;
 mod tab_drag;
 
 use crate::{
@@ -40,6 +41,7 @@ use std::{
     rc::Rc,
     time::Duration,
 };
+use switcher::{History, Switcher};
 use tab_drag::TabDrag;
 use tuty_protocol::{
     Launch, Layout, LayoutAction, Placement, Request, SessionId, SurfaceId, Tab, TabId, Workspace,
@@ -136,6 +138,10 @@ pub(super) struct WorkspaceView {
     focus: FocusHandle,
     palette_input: Entity<InputState>,
     palette: Option<Palette>,
+    switcher: Option<Switcher>,
+    switcher_tab_held: bool,
+    switch_history: History,
+    _switcher_keys: Subscription,
     rename: Option<Rename>,
     menu: Option<menus::OpenMenu>,
     viewport: Size<Pixels>,
@@ -156,6 +162,15 @@ pub(super) struct WorkspaceView {
 impl WorkspaceView {
     pub fn new(socket: PathBuf, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let connection = Connection::start(socket.clone(), cwd);
+        Self::with_connection(socket, connection, window, cx)
+    }
+
+    fn with_connection(
+        socket: PathBuf,
+        connection: Connection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let updates = connection.update.clone();
         cx.spawn_in(window, async move |view, cx| {
             loop {
@@ -188,6 +203,13 @@ impl WorkspaceView {
             }
         })
         .detach();
+        cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.dismiss_switcher(window, cx);
+            }
+        })
+        .detach();
+        let switcher_keys = Self::intercept_switcher_keys(window, cx);
         Self {
             socket,
             connection,
@@ -199,6 +221,10 @@ impl WorkspaceView {
             focus,
             palette_input,
             palette: None,
+            switcher: None,
+            switcher_tab_held: false,
+            switch_history: History::default(),
+            _switcher_keys: switcher_keys,
             rename: None,
             menu: None,
             viewport: window.viewport_size(),
@@ -308,6 +334,9 @@ impl WorkspaceView {
             || update.commands.is_some();
         if let Some(connected) = update.connected {
             self.connected = connected;
+            if !connected {
+                self.dismiss_switcher(window, cx);
+            }
         }
         if let Some(message) = update.message {
             self.message = message;
@@ -372,8 +401,10 @@ impl WorkspaceView {
             self.expanded
                 .retain(|id| layout.tree.workspace(*id).is_some());
             let previous_origin = self.origin();
+            self.switch_history.observe(&layout.tree);
             self.layout = Some(layout);
             let current = self.origin();
+            self.reconcile_switcher(window, cx);
             if previous_origin.workspace != current.workspace
                 || previous_origin.tab != current.tab
                 || previous_origin.overlay != current.overlay
@@ -401,6 +432,7 @@ impl WorkspaceView {
                 needs_focus = true;
             }
             if self.palette.is_none()
+                && self.switcher.is_none()
                 && self.rename.is_none()
                 && !settings::is_open(window, cx)
                 && self.navigation.is_none()
@@ -411,6 +443,7 @@ impl WorkspaceView {
         }
         if completed
             && self.palette.is_none()
+            && self.switcher.is_none()
             && self.rename.is_none()
             && !settings::is_open(window, cx)
         {
@@ -425,7 +458,8 @@ impl WorkspaceView {
     }
 
     pub(super) fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.navigation.is_none()
+        if self.switcher.is_none()
+            && self.navigation.is_none()
             && let Some(pane) = self
                 .active()
                 .and_then(Workspace::focused)
@@ -440,7 +474,8 @@ impl WorkspaceView {
     pub(super) fn prepare_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_menu(cx);
         self.finish_rename(true, cx);
-        if self.palette.take().is_some() {
+        let switcher_open = self.switcher.take().is_some();
+        if self.palette.take().is_some() || switcher_open {
             cx.notify();
         }
         self.focus.focus(window, cx);
@@ -1248,7 +1283,9 @@ impl Render for WorkspaceView {
             .on_mouse_down(MouseButton::Right, |_, w, _| w.prevent_default())
             .on_mouse_down(MouseButton::Middle, |_, w, _| w.prevent_default())
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && view.drag.take().is_some() {
+                if view.switcher_key(event, window, cx) {
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "escape" && view.drag.take().is_some() {
                     cx.stop_propagation();
                     cx.notify();
                 } else if event.keystroke.key == "escape" && view.dragged_tab(cx).is_some() {
@@ -1260,8 +1297,22 @@ impl Render for WorkspaceView {
                     view.custom_key(event, window, cx);
                 }
             }))
+            .capture_key_up(cx.listener(|view, event: &KeyUpEvent, _, cx| {
+                if event.keystroke.key == "tab" && std::mem::take(&mut view.switcher_tab_held) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_modifiers_changed(
+                cx.listener(|view, event: &ModifiersChangedEvent, window, cx| {
+                    if view.switcher.is_some() && !event.modifiers.control {
+                        view.confirm_switcher(window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(cx.listener(|view, _: &OpenPalette, window, cx| {
+                view.dismiss_switcher(window, cx);
                 if view.palette.take().is_some() {
                     view.restore_focus(window, cx);
                     cx.notify();
@@ -1309,5 +1360,6 @@ impl Render for WorkspaceView {
             }))
             .children(self.floating_rename(window, cx))
             .children(self.palette_element(window, cx))
+            .children(self.switcher_element(window, cx))
     }
 }

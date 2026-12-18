@@ -62,6 +62,15 @@ def main():
                 for element in window.command("find role:textinput within=command-palette")["elements"]
             )
 
+        def switch_selected(kind, id):
+            return any(row.get("selected") and row["visible"] for row in shown(f"switch-{kind}-{id}"))
+
+        def release_control():
+            # Driver key commands dispatch key events, so use the pointer
+            # command's modifier restoration to dispatch the Control release.
+            window.command("up 8 8 mods=control")
+            until(lambda: not shown("navigation-switcher"))
+
         def mark(name, context, expected_session):
             id = next(item["id"] for item in tree()["surfaces"] if item["session"] == expected_session)
             until(lambda: any(element["label"] == "Terminal ready" for element in pane(id))
@@ -93,6 +102,45 @@ def main():
         mark("tree-alpha", "Alpha", session)
         assert not shown("main-tabs")
         checked.append("collapsible workspace tree switches duplicate tabs by ID")
+
+        launch(a)
+        recent = workspace(a)["active_tab"]
+        launch(a)
+        oldest = workspace(a)["active_tab"]
+        layout("activate_tab", workspace=a, tab=recent)
+        recent_surface = next(tab["left"] for tab in workspace(a)["tabs"] if tab["id"] == recent)
+        until(lambda: pane(recent_surface))
+        layout("activate_tab", workspace=a, tab=tab_a)
+        mark("before-tab-switch", "Alpha", session)
+        window.command("key ctrl-tab")
+        until(lambda: switch_selected("tab", recent))
+        assert workspace(a)["active_tab"] == tab_a
+        assert not shown(f"switch-tab-{tab_b}")
+        window.command("key ctrl-tab")
+        until(lambda: switch_selected("tab", oldest))
+        window.command("key ctrl-shift-tab")
+        until(lambda: switch_selected("tab", recent))
+        window.command("key x cmd-t escape")
+        release_control()
+        mark("canceled-tab-switch", "Alpha", session)
+        assert len(workspace(a)["tabs"]) == 3
+
+        window.command("key ctrl-tab")
+        until(lambda: switch_selected("tab", recent))
+        release_control()
+        until(lambda: pane(recent_surface) and workspace(a)["active_tab"] == recent)
+        window.command("key ctrl-tab")
+        until(lambda: switch_selected("tab", tab_a))
+        release_control()
+        mark("returned-by-tab-switch", "Alpha", session)
+        window.command("key ctrl-tab")
+        until(lambda: switch_selected("tab", recent))
+        layout("close_tab", workspace=a, tab=recent)
+        until(lambda: not shown("navigation-switcher"))
+        release_control()
+        assert workspace(a)["active_tab"] == tab_a
+        layout("close_tab", workspace=a, tab=oldest)
+        checked.append("tab switcher MRU, reverse traversal, input isolation, release and stale target cancellation")
 
         window.command("screenshot " + str(root / "main-dark.png"))
         window.command("click id:toggle-sidebar")
@@ -277,6 +325,47 @@ def main():
         assert workspace(a)["overlay"][0]["focus"] == surface
         window.command("screenshot " + str(root / "overlay.png"))
         checked.append("overlay move and canceled palette preserves terminal focus")
+
+        overlay_tab = workspace(a)["overlay_tab"]
+        window.command("click id:new-overlay-tab")
+        overlay_extra = until(lambda: next((tab for tab in workspace(a)["overlay"] if tab["id"] != overlay_tab), None))
+        overlay_session = next(item["session"] for item in tree()["surfaces"] if item["id"] == overlay_extra["left"])
+        mark("before-overlay-tab-switch", "Alpha", overlay_session)
+        window.command("key ctrl-tab")
+        until(lambda: switch_selected("tab", overlay_tab))
+        release_control()
+        mark("overlay-tab-switched", "Alpha", session)
+        layout("close_tab", workspace=a, tab=overlay_extra["id"])
+
+        window.command("key ctrl-cmd-tab")
+        until(lambda: switch_selected("workspace", b))
+        assert tree()["tree"]["active"] == a
+        window.command("wait 130")
+        window.command("screenshot " + str(root / "workspace-switcher.png"))
+        release_control()
+        mark("workspace-switched", "Beta", second["session"]["id"])
+        window.command("key ctrl-cmd-tab")
+        until(lambda: switch_selected("workspace", a))
+        release_control()
+        mark("workspace-returned", "Alpha", session)
+        assert workspace(a)["overlay_visible"] and workspace(a)["overlay_tab"] == overlay_tab
+        assert workspace(a)["overlay"][0]["focus"] == surface
+
+        extra_projects = [project(f"Project {index}") for index in range(9)]
+        layout("activate_workspace", workspace=a)
+        layout("rename_tab", tab=overlay_tab, name="Overlay switcher test")
+        until(lambda: any(row["label"] == "Overlay switcher test" for row in shown(f"tab-{overlay_tab}")))
+        mark("before-workspace-wrap", "Alpha", session)
+        window.command("key ctrl-cmd-shift-tab")
+        until(lambda: any(switch_selected("workspace", id) for id in extra_projects))
+        window.command("key escape")
+        release_control()
+        assert tree()["tree"]["active"] == a
+        for id in extra_projects:
+            for tab in workspace(id)["tabs"]:
+                layout("close_tab", workspace=id, tab=tab["id"])
+            layout("close_workspace", workspace=id)
+        checked.append("workspace switcher wraps and restores the previous overlay and live focused pane")
 
         dispatch("Move terminal to right pane", lambda: (
             not workspace(a)["overlay_visible"] and workspace(a)["tabs"][0]["right"] == surface

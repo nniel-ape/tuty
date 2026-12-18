@@ -43,6 +43,13 @@ pub(super) struct Connection {
     pub update: Arc<Mutex<Update>>,
 }
 impl Connection {
+    #[cfg(test)]
+    pub(super) fn for_test() -> (Self, Receiver<Command>) {
+        let (tx, rx) = mpsc::sync_channel(64);
+        let update = Arc::new(Mutex::new(Update::default()));
+        (Self { tx, update }, rx)
+    }
+
     pub fn start(socket: PathBuf, cwd: PathBuf) -> Self {
         let (tx, rx) = mpsc::sync_channel(64);
         let update = Arc::new(Mutex::new(Update::default()));
