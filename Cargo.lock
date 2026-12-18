@@ -7574,6 +7574,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "serde",
  "serde_json",
  "tuty-client",
  "tuty-protocol",
@@ -7605,6 +7606,7 @@ dependencies = [
  "fs2",
  "nix 0.32.0",
  "portable-pty",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

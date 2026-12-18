@@ -16,6 +16,7 @@ pub(super) enum Command {
     Attach(SessionId),
     New,
     Reconnect,
+    Visibility(bool),
     Request(Request),
     Scroll(usize),
 }
@@ -54,6 +55,7 @@ impl Connection {
             let mut target = initial;
             let mut revision = None;
             let mut offset = 0;
+            let mut suspended = false;
             let mut last_screen = Instant::now() - Duration::from_secs(1);
             let publish_error = |error: &anyhow::Error, disconnected: bool| {
                 let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -97,7 +99,12 @@ impl Connection {
                 publish_error(&error, true);
             }
             loop {
-                let command = match rx.recv_timeout(Duration::from_millis(8)) {
+                let received = if suspended {
+                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout(Duration::from_millis(8))
+                };
+                let command = match received {
                     Ok(command) => Some(command),
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -124,6 +131,24 @@ impl Connection {
                                 }
                                 client = Some(c);
                                 revision = None;
+                            }
+                            Command::Visibility(false) => {
+                                suspended = true;
+                                client = None;
+                                revision = None;
+                                let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                out.connected = Some(false);
+                            }
+                            Command::Visibility(true) => {
+                                suspended = false;
+                                if client.is_none() {
+                                    let mut c = Client::connect(&path)?;
+                                    if let Some(id) = target {
+                                        attach(&mut c, id, &shared)?;
+                                    }
+                                    client = Some(c);
+                                    revision = None;
+                                }
                             }
                             Command::New => {
                                 if client.is_none() {

@@ -70,8 +70,11 @@ class Window:
         self.path = root / "driver.sock"
         self.path.unlink(missing_ok=True)
         self.log = open(root / "gui.log", "a")
+        arguments = [BIN / "tuty-app", "--socket", root / "control.sock"]
+        if session is not None:
+            arguments.extend(["--session", session])
         self.process = subprocess.Popen(
-            [BIN / "tuty-app", "--socket", root / "control.sock", "--session", session],
+            arguments,
             env=dict(os.environ, GPUI_KIT_DRIVER="socket:" + str(self.path),
                      GPUI_KIT_DRIVER_FOREGROUND="1" if foreground else "0"),
             stdout=self.log, stderr=subprocess.STDOUT,

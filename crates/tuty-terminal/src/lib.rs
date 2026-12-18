@@ -173,6 +173,12 @@ impl Terminal {
             status,
         }
     }
+    pub fn visible_text(&self, offset: usize) -> String {
+        let cells = usize::from(self.size.rows) * usize::from(self.size.columns);
+        self.copy(offset, 0, cells - 1)
+            .trim_end_matches('\n')
+            .to_owned()
+    }
     pub fn copy(&self, offset: usize, start: usize, end: usize) -> String {
         let columns = usize::from(self.size.columns);
         let size = columns * usize::from(self.size.rows);

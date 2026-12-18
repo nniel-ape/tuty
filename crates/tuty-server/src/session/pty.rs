@@ -5,7 +5,7 @@ use nix::{
     errno::Errno,
     fcntl::{FcntlArg, OFlag, fcntl},
     poll::{PollFd, PollFlags, poll},
-    sys::signal::{Signal, killpg},
+    sys::signal::{Signal, kill, killpg},
     unistd::{Pid, dup},
 };
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
@@ -13,10 +13,11 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::fd::{AsFd, BorrowedFd},
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tuty_protocol::{Create, SessionId, Size};
+use tuty_protocol::{Create, EventTarget, Size};
 
 pub(super) struct Process {
     pub pid: u32,
@@ -27,7 +28,7 @@ pub(super) struct Process {
     reaped: bool,
 }
 impl Process {
-    pub fn spawn(create: &Create, id: SessionId) -> Result<Self> {
+    pub fn spawn(create: &Create, socket: &Path, target: EventTarget) -> Result<Self> {
         let pair = portable_pty::native_pty_system().openpty(size(&create.size))?;
         let raw = pair
             .master
@@ -48,7 +49,20 @@ impl Process {
         command.cwd(&create.cwd);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
-        command.env("TUTY_SESSION_ID", id.to_string());
+        command.env("TERM_PROGRAM", "tuty");
+        command.env("TUTY_SOCKET", socket.as_os_str());
+        command.env(
+            "TUTY_SESSION_ID",
+            target.session.expect("live session has an ID").to_string(),
+        );
+        command.env_remove("TUTY_WORKSPACE_ID");
+        command.env_remove("TUTY_SURFACE_ID");
+        if let Some(workspace) = target.workspace {
+            command.env("TUTY_WORKSPACE_ID", workspace.to_string());
+        }
+        if let Some(surface) = target.surface {
+            command.env("TUTY_SURFACE_ID", surface.to_string());
+        }
         let child = pair
             .slave
             .spawn_command(command)
@@ -99,24 +113,37 @@ impl Process {
         }
         Ok(exit.map(|e| e.exit_code()))
     }
-    pub fn wait(&mut self) -> Result<u32> {
-        let status = self.child.wait()?;
-        self.reaped = true;
-        Ok(status.exit_code())
-    }
-    pub fn terminate(&mut self) -> Result<()> {
-        if self.reaped {
-            return Ok(());
+    pub fn terminate(&mut self) -> Result<u32> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let pid = Pid::from_raw(self.pid as i32);
+        loop {
+            // Signal before reaping so this PID cannot be reused between the two operations.
+            if let Some(group) = self
+                .master
+                .process_group_leader()
+                .filter(|group| *group > 1)
+                && group != self.pid as i32
+            {
+                let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+            }
+            match killpg(pid, Signal::SIGKILL) {
+                Ok(()) => {}
+                // macOS can reject a process-group signal while the shell is entering exec.
+                Err(Errno::ESRCH | Errno::EPERM) => match kill(pid, Signal::SIGKILL) {
+                    Ok(()) | Err(Errno::ESRCH | Errno::EPERM) => {}
+                    Err(error) => return Err(error.into()),
+                },
+                Err(error) => return Err(error.into()),
+            }
+            if let Some(code) = self.try_wait()? {
+                return Ok(code);
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "PTY child did not exit after SIGKILL"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
-        // Do not reap until after signalling: the child PID cannot be reused in between.
-        if let Some(group) = self.master.process_group_leader().filter(|g| *g > 1) {
-            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
-        }
-        match killpg(Pid::from_raw(self.pid as i32), Signal::SIGKILL) {
-            Ok(()) | Err(Errno::ESRCH) => {}
-            Err(e) => return Err(e.into()),
-        }
-        Ok(())
     }
     pub fn ready(&self, writable: bool) -> Result<()> {
         let mut flags = PollFlags::POLLIN;
@@ -160,7 +187,6 @@ impl Drop for Process {
     fn drop(&mut self) {
         if !self.reaped {
             let _ = self.terminate();
-            let _ = self.wait();
         }
     }
 }

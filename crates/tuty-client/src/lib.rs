@@ -13,6 +13,7 @@ use uuid::Uuid;
 pub struct Client {
     socket: UnixStream,
     pub server: Uuid,
+    workspaces: bool,
 }
 impl Client {
     pub fn connect(path: &Path) -> Result<Self> {
@@ -63,18 +64,43 @@ impl Client {
         let mut client = Self {
             socket,
             server: Uuid::nil(),
+            workspaces: false,
         };
         match client.request(Request::Hello { version: VERSION })? {
             Response::Hello {
                 version: VERSION,
                 server,
-            } => client.server = server,
+                workspaces,
+            } => {
+                client.server = server;
+                client.workspaces = workspaces;
+            }
             _ => anyhow::bail!("incompatible server handshake"),
         };
         Ok(client)
     }
     /// A failed operation is never replayed: the server might have accepted input.
     pub fn request(&mut self, request: Request) -> Result<Response> {
+        if !self.workspaces
+            && matches!(
+                request,
+                Request::Tree { .. }
+                    | Request::Layout(_)
+                    | Request::Launch(_)
+                    | Request::Restore { .. }
+                    | Request::GuiPresence
+                    | Request::PresentOverlay { .. }
+                    | Request::Activity { .. }
+                    | Request::Events { .. }
+                    | Request::SessionText { .. }
+                    | Request::SessionInput { .. }
+            )
+        {
+            return Err(RemoteError {
+                code: tuty_protocol::ErrorCode::Unsupported,
+                message: "the running server predates workspaces; existing sessions remain available through session commands".into(),
+            }.into());
+        }
         let bytes = serde_json::to_vec(&request)?;
         anyhow::ensure!(bytes.len() <= MAX_FRAME, "request too large");
         self.socket.write_all(&(bytes.len() as u32).to_be_bytes())?;

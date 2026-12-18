@@ -6,6 +6,7 @@ use crate::{
 };
 use gpui_kit::{
     component::{ActiveTheme, button::Button, label::Label},
+    prelude::FluentBuilder,
     *,
 };
 use std::{collections::HashMap, ops::Range, path::PathBuf, sync::Arc, time::Duration};
@@ -15,6 +16,9 @@ use tuty_protocol::{
 
 pub(super) struct TerminalView {
     connection: Connection,
+    embedded: bool,
+    bound: Option<SessionId>,
+    polling: Option<Task<()>>,
     focus: FocusHandle,
     screen: Option<Arc<Screen>>,
     sessions: Vec<SessionInfo>,
@@ -43,29 +47,38 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_connection(Connection::start(path, id, cwd), window, cx)
+        Self::build(Connection::start(path, id, cwd), None, window, cx)
     }
 
+    #[cfg(test)]
     fn with_connection(
         connection: Connection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let updates = connection.updates.clone();
-        cx.spawn(async move |view, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let next = std::mem::take(&mut *updates.lock().unwrap_or_else(|e| e.into_inner()));
-                if view.update(cx, |view, cx| view.apply(next, cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        Self::build(connection, None, window, cx)
+    }
+
+    pub fn pane(path: PathBuf, id: SessionId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(
+            Connection::start(path, Some(id), PathBuf::new()),
+            Some(id),
+            window,
+            cx,
+        )
+    }
+
+    fn build(
+        connection: Connection,
+        bound: Option<SessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let embedded = bound.is_some();
         let focus = cx.focus_handle();
-        focus.focus(window, cx);
+        if !embedded {
+            focus.focus(window, cx);
+        }
         cx.on_focus_in(&focus, window, |view, _, cx| {
             view.send_input(Input::Focus(true), cx)
         })
@@ -74,8 +87,11 @@ impl TerminalView {
             view.send_input(Input::Focus(false), cx)
         })
         .detach();
-        Self {
+        let mut view = Self {
             connection,
+            embedded,
+            bound,
+            polling: None,
             focus,
             screen: None,
             sessions: Vec::new(),
@@ -95,8 +111,48 @@ impl TerminalView {
             marked: None,
             composition_selection: 0..0,
             shapes: HashMap::new(),
+        };
+        view.poll(cx);
+        view
+    }
+
+    fn poll(&mut self, cx: &mut Context<Self>) {
+        let updates = self.connection.updates.clone();
+        self.polling = Some(cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let next = std::mem::take(&mut *updates.lock().unwrap_or_else(|e| e.into_inner()));
+                if view.update(cx, |view, cx| view.apply(next, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub fn visibility(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if visible {
+            self.command(Command::Visibility(true), cx);
+            self.poll(cx);
+        } else {
+            self.send_input(Input::Focus(false), cx);
+            self.connected = false;
+            self.polling = None;
+            self.command(Command::Visibility(false), cx);
         }
     }
+
+    pub fn reconnect(&mut self, cx: &mut Context<Self>) {
+        self.command(Command::Reconnect, cx);
+    }
+
+    pub fn exited(&self) -> bool {
+        self.screen
+            .as_ref()
+            .is_some_and(|screen| !matches!(screen.status, Status::Running))
+    }
+
     fn apply(&mut self, mut updates: Updates, cx: &mut Context<Self>) {
         let mut changed = false;
         if let Some(sessions) = updates.sessions {
@@ -104,11 +160,13 @@ impl TerminalView {
             changed = true;
         }
         if let Some(active) = updates.active {
+            if self.active.as_ref().map(|session| session.id) != Some(active.id) {
+                self.screen = None;
+                self.selection = None;
+                self.selection_screen = None;
+            }
             self.active = Some(active);
-            self.screen = None;
             self.last_size = None;
-            self.selection = None;
-            self.selection_screen = None;
             changed = true;
         }
         if let Some(screen) = updates.screen.take() {
@@ -139,10 +197,10 @@ impl TerminalView {
         }
     }
     fn send_input(&mut self, input: Input, cx: &mut Context<Self>) {
-        if !self.connected {
+        if !self.connected && self.bound.is_none() {
             return;
         }
-        if let Some(id) = self.active.as_ref().map(|s| s.id) {
+        if let Some(id) = self.bound.or_else(|| self.active.as_ref().map(|s| s.id)) {
             if !matches!(input, Input::Focus(_) | Input::Mouse { .. }) {
                 self.selection = None;
                 self.selection_screen = None;
@@ -532,6 +590,11 @@ impl TerminalView {
         });
     }
 }
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
 impl Render for TerminalView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
@@ -557,18 +620,22 @@ impl Render for TerminalView {
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(|view, _: &NewSession, _, cx| view.command(Command::New, cx)))
-            .on_action(
-                cx.listener(|view, _: &Reconnect, _, cx| view.command(Command::Reconnect, cx)),
-            )
-            .on_action(cx.listener(|view, _: &Terminate, _, cx| {
-                if let Some(id) = view.active.as_ref().map(|s| s.id) {
-                    view.command(Command::Request(Request::Terminate { id }), cx);
-                }
-            }))
+            .when(!self.embedded, |view| {
+                view.on_action(|_: &CloseWindow, window, _| window.remove_window())
+                    .on_action(
+                        cx.listener(|view, _: &NewSession, _, cx| view.command(Command::New, cx)),
+                    )
+                    .on_action(cx.listener(|view, _: &Reconnect, _, cx| {
+                        view.command(Command::Reconnect, cx)
+                    }))
+                    .on_action(cx.listener(|view, _: &Terminate, _, cx| {
+                        if let Some(id) = view.active.as_ref().map(|session| session.id) {
+                            view.command(Command::Request(Request::Terminate { id }), cx);
+                        }
+                    }))
+            })
             .child(
                 div()
                     .flex()
@@ -583,31 +650,31 @@ impl Render for TerminalView {
                             .flex_1()
                             .child(Label::new(status).id("connection-status")),
                     )
-                    .child(
+                    .children((!self.embedded).then(|| {
                         Button::new("new")
                             .label("New session")
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.command(Command::New, cx);
                                 view.focus.focus(window, cx);
-                            })),
-                    )
-                    .child(
+                            }))
+                    }))
+                    .children((!self.embedded || !self.connected).then(|| {
                         Button::new("reconnect")
                             .label("Reconnect")
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.command(Command::Reconnect, cx);
                                 view.focus.focus(window, cx);
-                            })),
-                    )
-                    .child(
+                            }))
+                    }))
+                    .children((!self.embedded).then(|| {
                         Button::new("terminate")
                             .label("Terminate")
                             .on_click(cx.listener(|view, _, _, cx| {
                                 if let Some(id) = view.active.as_ref().map(|s| s.id) {
                                     view.command(Command::Request(Request::Terminate { id }), cx);
                                 }
-                            })),
-                    ),
+                            }))
+                    })),
             )
             .children(
                 (!self.message.is_empty())
@@ -653,14 +720,14 @@ impl Render for TerminalView {
                         .size_full(),
                     ),
             )
-            .child(
+            .children((!self.embedded).then(|| {
                 div()
                     .px_3()
                     .py_1()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(details),
-            )
+                    .child(details)
+            }))
     }
 }
 fn rgb_number(rgb: Rgb) -> u32 {

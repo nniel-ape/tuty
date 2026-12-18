@@ -1,36 +1,50 @@
 //! Engine-independent messages for Tuty's local, experimental protocol.
 use serde::{Deserialize, Serialize};
-use std::{fmt, path::PathBuf, str::FromStr};
+use std::path::PathBuf;
 use uuid::Uuid;
 
 pub const VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT: usize = 64 * 1024;
 
-/// Stable for one process environment; never reused for a replacement shell.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SessionId(Uuid);
-impl Default for SessionId {
-    fn default() -> Self {
-        Self::new()
-    }
+macro_rules! identifier {
+    ($name:ident) => {
+        #[derive(
+            Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord,
+        )]
+        pub struct $name(uuid::Uuid);
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+        impl $name {
+            pub fn new() -> Self {
+                Self(uuid::Uuid::new_v4())
+            }
+        }
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+        impl std::str::FromStr for $name {
+            type Err = uuid::Error;
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                s.parse().map(Self)
+            }
+        }
+    };
 }
-impl SessionId {
-    pub fn new() -> Self {
-        Self(Uuid::new_v4())
-    }
-}
-impl fmt::Display for SessionId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-impl FromStr for SessionId {
-    type Err = uuid::Error;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse().map(Self)
-    }
-}
+
+identifier!(SessionId);
+mod automation;
+mod workspace;
+pub use automation::{Activity, ActivityUpdate, Event, EventBatch, EventKind, EventTarget};
+pub use workspace::{
+    Launch, LaunchInfo, Layout, LayoutAction, Placement, SurfaceId, SurfaceInfo, Tab, TabId, Tree,
+    Workspace, WorkspaceId,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Size {
@@ -197,6 +211,36 @@ pub enum Request {
         start: usize,
         end: usize,
     },
+    Tree {
+        revision: Option<u64>,
+        #[serde(default)]
+        activity_revision: Option<u64>,
+    },
+    Layout(LayoutAction),
+    Launch(Launch),
+    Restore {
+        surface: SurfaceId,
+    },
+    SessionText {
+        id: SessionId,
+        scroll_offset: usize,
+    },
+    SessionInput {
+        id: SessionId,
+        input: Input,
+    },
+    Activity {
+        id: SessionId,
+        update: ActivityUpdate,
+    },
+    Events {
+        after: Option<u64>,
+    },
+    GuiPresence,
+    PresentOverlay {
+        workspace: WorkspaceId,
+        visible: Option<bool>,
+    },
     Terminate {
         id: SessionId,
     },
@@ -204,20 +248,34 @@ pub enum Request {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "result", content = "value", rename_all = "snake_case")]
 pub enum Response {
-    Hello { version: u32, server: Uuid },
+    Hello {
+        version: u32,
+        server: Uuid,
+        #[serde(default)]
+        workspaces: bool,
+    },
     Created(SessionInfo),
+    Layout(Layout),
+    Workspace(WorkspaceId),
+    Launched(LaunchInfo),
+    EventBatch(EventBatch),
     Sessions(Vec<SessionInfo>),
     Screen(Screen),
     Text(String),
     Unchanged,
     Ok,
-    Error { code: ErrorCode, message: String },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     InvalidRequest,
     IncompatibleVersion,
+    Unsupported,
+    GuiUnavailable,
     UnknownSession,
     Busy,
     NotAttached,

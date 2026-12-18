@@ -1,10 +1,13 @@
 //! Local session owner. The GUI is a disposable client.
+mod automation;
 mod session;
+mod workspace;
 use anyhow::{Context, Result};
+use automation::Automation;
 use fs2::FileExt;
 use session::Session;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -16,20 +19,64 @@ use tokio::{
     net::{UnixListener, UnixStream},
     task::JoinSet,
 };
-use tuty_protocol::{ErrorCode, MAX_FRAME, Request, Response, SessionId, Status, VERSION};
+use tuty_protocol::{
+    Create, ErrorCode, EventKind, EventTarget, Launch, LaunchInfo, Layout, LayoutAction, MAX_FRAME,
+    Request, Response, SessionId, Size, Status, SurfaceId, VERSION,
+};
 use uuid::Uuid;
+use workspace::Store;
 
 struct Registry {
     sessions: HashMap<SessionId, Arc<Session>>,
     attachments: HashMap<SessionId, Uuid>,
+    gui: HashSet<Uuid>,
+    running: HashSet<SessionId>,
+    automation: Automation,
+    socket: PathBuf,
+}
+impl Registry {
+    fn register(&mut self, session: Arc<Session>) {
+        self.running.insert(session.id);
+        self.automation
+            .publish(session.target, EventKind::Started { pid: session.pid });
+        self.sessions.insert(session.id, session);
+    }
+
+    fn observe_exits(&mut self) {
+        self.running.retain(|id| {
+            let session = &self.sessions[id];
+            let status = session.status();
+            if matches!(status, Status::Running) {
+                true
+            } else {
+                self.automation.clear_activity(*id);
+                self.automation
+                    .publish(session.target, EventKind::Exited { status });
+                false
+            }
+        });
+    }
+
+    fn project(&self, mut layout: Layout) -> Response {
+        layout.activity_revision = self.automation.activity_revision;
+        layout.activity.clone_from(&self.automation.activity);
+        Response::Layout(layout)
+    }
 }
 type Shared = Arc<Mutex<Registry>>;
+#[derive(Clone)]
+struct Workspaces {
+    store: Arc<Mutex<Store>>,
+    /// Keep a mutation in flight until it finishes even if its client task is canceled.
+    mutation: Arc<tokio::sync::Mutex<()>>,
+}
 /// Bound socket and lifetime lock. Bind before reporting readiness to callers.
 pub struct Server {
     listener: UnixListener,
     path: PathBuf,
     _lock: File,
     registry: Shared,
+    workspaces: Workspaces,
     instance: Uuid,
 }
 impl Server {
@@ -46,6 +93,13 @@ impl Server {
                 && meta.uid() == nix::unistd::geteuid().as_raw()
                 && meta.mode() & 0o077 == 0,
             "runtime directory must be owned by this user with mode 0700"
+        );
+        anyhow::ensure!(
+            !matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("layout.json" | "server.lock")
+            ),
+            "socket filename is reserved"
         );
         let lock = OpenOptions::new()
             .read(true)
@@ -64,15 +118,24 @@ impl Server {
             );
             fs::remove_file(path)?;
         }
+        let workspaces = Workspaces {
+            store: Arc::new(Mutex::new(Store::open(directory.join("layout.json"))?)),
+            mutation: Arc::new(tokio::sync::Mutex::new(())),
+        };
         let listener = UnixListener::bind(path).context("bind control socket")?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         Ok(Self {
             listener,
             path: path.into(),
+            workspaces,
             _lock: lock,
             registry: Arc::new(Mutex::new(Registry {
                 sessions: HashMap::new(),
                 attachments: HashMap::new(),
+                gui: HashSet::new(),
+                running: HashSet::new(),
+                automation: Automation::default(),
+                socket: std::env::current_dir()?.join(path),
             })),
             instance: Uuid::new_v4(),
         })
@@ -80,28 +143,46 @@ impl Server {
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         tokio::pin!(shutdown);
         let mut clients = JoinSet::new();
-        loop {
+        let mut lifecycle = tokio::time::interval(Duration::from_millis(50));
+        lifecycle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let result = loop {
             tokio::select! {
-             _=&mut shutdown=>break,
-             Some(_)=clients.join_next(),if !clients.is_empty()=>{},
-             connection=self.listener.accept()=>{let (socket,_)=connection?;if clients.len()>=64 {drop(socket);continue;}let registry=self.registry.clone();let instance=self.instance;clients.spawn(async move {let _=connection_loop(socket,registry,instance).await;});}
+                _ = &mut shutdown => break Ok(()),
+                _ = lifecycle.tick() => self.registry.lock().unwrap_or_else(|e| e.into_inner()).observe_exits(),
+                Some(_) = clients.join_next(), if !clients.is_empty() => {},
+                connection = self.listener.accept() => {
+                    let socket = match connection {
+                        Ok((socket, _)) => socket,
+                        Err(error) => break Err(error.into()),
+                    };
+                    if clients.len() >= 64 {
+                        continue;
+                    }
+                    let registry = self.registry.clone();
+                    let workspaces = self.workspaces.clone();
+                    let instance = self.instance;
+                    clients.spawn(async move {
+                        let _ = connection_loop(socket, registry, workspaces, instance).await;
+                    });
+                }
             }
-        }
+        };
         clients.abort_all();
         while clients.join_next().await.is_some() {}
+        let _mutation = self.workspaces.mutation.lock().await;
         let sessions: Vec<_> = self
             .registry
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sessions
-            .values()
-            .cloned()
+            .drain()
+            .map(|(_, session)| session)
             .collect();
         for session in &sessions {
             session.terminate();
         }
         tokio::task::spawn_blocking(move || drop(sessions)).await?;
-        Ok(())
+        result
     }
 }
 impl Drop for Server {
@@ -111,6 +192,7 @@ impl Drop for Server {
 }
 struct Connection {
     registry: Shared,
+    workspaces: Workspaces,
     owner: Uuid,
     attached: Option<SessionId>,
     last_view: Option<(u64, usize)>,
@@ -140,6 +222,133 @@ impl Connection {
         }
         self.last_view = None;
     }
+    async fn change_layout(
+        &self,
+        action: LayoutAction,
+        presentation: bool,
+    ) -> Result<Response, Failure> {
+        let workspaces = self.workspaces.clone();
+        let registry = self.registry.clone();
+        let mutation = workspaces.mutation.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _mutation = mutation;
+            let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
+            if presentation
+                && registry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .gui
+                    .is_empty()
+            {
+                return Err(failure(
+                    ErrorCode::GuiUnavailable,
+                    "open a workspace window to present the overlay",
+                ));
+            }
+            let mut next = store.model.clone();
+            let target = next.layout_target(&action);
+            let changed = next.apply(action).map_err(invalid)?;
+            if changed {
+                store.commit(next).map_err(internal)?;
+            }
+            let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+            if changed {
+                registry.automation.publish(
+                    target,
+                    EventKind::Layout {
+                        revision: store.model.revision(),
+                    },
+                );
+            }
+            Ok(registry.project(
+                store
+                    .model
+                    .projection(None)
+                    .expect("unconditional projection"),
+            ))
+        })
+        .await
+        .map_err(internal)?
+    }
+
+    async fn launch(
+        &self,
+        launch: Option<Launch>,
+        restore: Option<SurfaceId>,
+    ) -> Result<Response, Failure> {
+        let workspaces = self.workspaces.clone();
+        let registry = self.registry.clone();
+        let mutation = workspaces.mutation.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _mutation = mutation;
+            let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = store.model.clone();
+            let (surface, cwd, program, args) = if let Some(launch) = launch {
+                let cwd = next
+                    .workspace(launch.workspace)
+                    .map_err(invalid)?
+                    .root
+                    .clone();
+                let surface = next.add(&launch, cwd.clone()).map_err(invalid)?;
+                (surface, cwd, launch.program, launch.args)
+            } else {
+                let surface = restore.expect("restore operation supplies a surface");
+                let (cwd, existing) = next.restore(surface).map_err(invalid)?;
+                if let Some(id) = existing
+                    && let Some(info) = registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .sessions
+                        .get(&id)
+                        .map(|session| session.info())
+                    && matches!(info.status, Status::Running)
+                {
+                    return Ok(Response::Launched(LaunchInfo {
+                        surface,
+                        session: info,
+                    }));
+                }
+                (surface, cwd.into(), None, Vec::new())
+            };
+            let create = Create {
+                cwd,
+                program,
+                args,
+                size: Size::default(),
+            };
+            validate_create(&create)?;
+            let workspace = next.owner(surface).map_err(internal)?;
+            let target = EventTarget {
+                workspace: Some(workspace),
+                surface: Some(surface),
+                session: None,
+            };
+            let socket = registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .socket
+                .clone();
+            let session = Arc::new(Session::spawn(create, &socket, target).map_err(invalid)?);
+            let info = session.info();
+            next.bind(surface, info.id).map_err(internal)?;
+            store.commit(next).map_err(internal)?;
+            let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+            registry.automation.publish(
+                session.target,
+                EventKind::Layout {
+                    revision: store.model.revision(),
+                },
+            );
+            registry.register(session);
+            Ok(Response::Launched(LaunchInfo {
+                surface,
+                session: info,
+            }))
+        })
+        .await
+        .map_err(internal)?
+    }
+
     async fn dispatch(&mut self, request: Request) -> Response {
         let result: Result<Response, Failure> = async {
             Ok(match request {
@@ -162,25 +371,24 @@ impl Connection {
                     Response::Sessions(items)
                 }
                 Request::Create(create) => {
-                    if create.args.len() > 4096
-                        || create.program.as_ref().is_some_and(|p| p.is_empty())
-                        || !create.size.is_valid()
-                    {
-                        return Err(failure(
-                            ErrorCode::InvalidRequest,
-                            "invalid create arguments",
-                        ));
-                    }
-                    let session = tokio::task::spawn_blocking(move || Session::spawn(create))
-                        .await
-                        .map_err(internal)?
-                        .map_err(|e| failure(ErrorCode::InvalidRequest, format!("{e:#}")))?;
+                    validate_create(&create)?;
+                    let socket = self
+                        .registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .socket
+                        .clone();
+                    let session = tokio::task::spawn_blocking(move || {
+                        Session::spawn(create, &socket, EventTarget::default())
+                    })
+                    .await
+                    .map_err(internal)?
+                    .map_err(invalid)?;
                     let info = session.info();
                     self.registry
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .sessions
-                        .insert(info.id, Arc::new(session));
+                        .register(Arc::new(session));
                     Response::Created(info)
                 }
                 Request::Attach { id } => {
@@ -256,6 +464,77 @@ impl Connection {
                     }
                     Response::Text(state.terminal.copy(scroll_offset, start, end))
                 }
+                Request::Tree {
+                    revision,
+                    activity_revision,
+                } => {
+                    let store = self.workspaces.store.clone();
+                    let registry = self.registry.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+                        let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                        let match_activity = activity_revision.unwrap_or_default()
+                            == registry.automation.activity_revision;
+                        store
+                            .model
+                            .projection(if match_activity { revision } else { None })
+                            .map_or(Response::Unchanged, |layout| registry.project(layout))
+                    })
+                    .await
+                    .map_err(internal)?
+                }
+                Request::Layout(action) => self.change_layout(action, false).await?,
+                Request::Launch(launch) => self.launch(Some(launch), None).await?,
+                Request::Restore { surface } => self.launch(None, Some(surface)).await?,
+                Request::GuiPresence => {
+                    self.registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .gui
+                        .insert(self.owner);
+                    Response::Ok
+                }
+                Request::PresentOverlay { workspace, visible } => {
+                    self.change_layout(LayoutAction::Overlay { workspace, visible }, true)
+                        .await?
+                }
+                Request::SessionText { id, scroll_offset } => {
+                    Response::Text(self.session(id, false)?.text(scroll_offset))
+                }
+                Request::SessionInput { id, input } => {
+                    if !matches!(
+                        input,
+                        tuty_protocol::Input::Text(_)
+                            | tuty_protocol::Input::Paste(_)
+                            | tuty_protocol::Input::Key(_)
+                    ) {
+                        return Err(failure(
+                            ErrorCode::InvalidRequest,
+                            "expected text, paste or key input",
+                        ));
+                    }
+                    self.session(id, false)?
+                        .input(input)
+                        .map_err(operation_error)?;
+                    Response::Ok
+                }
+                Request::Activity { id, update } => {
+                    let session = self.session(id, false)?;
+                    let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    if !matches!(session.status(), Status::Running) {
+                        return Err(operation_error(ErrorCode::Exited));
+                    }
+                    registry
+                        .automation
+                        .update(id, session.target, update)
+                        .map_err(invalid)?;
+                    Response::Ok
+                }
+                Request::Events { after } => {
+                    let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    registry.observe_exits();
+                    Response::EventBatch(registry.automation.events(after))
+                }
                 Request::Terminate { id } => {
                     let session = self.session(id, false)?;
                     session.terminate();
@@ -277,6 +556,11 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.detach();
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gui
+            .remove(&self.owner);
     }
 }
 type Failure = (ErrorCode, String);
@@ -292,6 +576,24 @@ fn operation_error(code: ErrorCode) -> Failure {
             _ => "invalid terminal operation",
         },
     )
+}
+fn validate_create(create: &Create) -> Result<(), Failure> {
+    if create.args.len() > 4096
+        || create
+            .program
+            .as_ref()
+            .is_some_and(|program| program.is_empty())
+        || !create.size.is_valid()
+    {
+        return Err(failure(
+            ErrorCode::InvalidRequest,
+            "invalid create arguments",
+        ));
+    }
+    Ok(())
+}
+fn invalid(error: impl std::fmt::Display) -> Failure {
+    failure(ErrorCode::InvalidRequest, error.to_string())
 }
 fn internal(error: impl std::fmt::Display) -> Failure {
     failure(ErrorCode::Internal, error.to_string())
@@ -313,7 +615,12 @@ async fn respond(socket: &mut UnixStream, response: &Response) -> Result<()> {
     .await??;
     Ok(())
 }
-async fn connection_loop(mut socket: UnixStream, registry: Shared, instance: Uuid) -> Result<()> {
+async fn connection_loop(
+    mut socket: UnixStream,
+    registry: Shared,
+    workspaces: Workspaces,
+    instance: Uuid,
+) -> Result<()> {
     let hello = tokio::time::timeout(Duration::from_secs(5), read_request(&mut socket)).await??;
     if !matches!(hello, Request::Hello { version: VERSION }) {
         respond(
@@ -331,11 +638,13 @@ async fn connection_loop(mut socket: UnixStream, registry: Shared, instance: Uui
         &Response::Hello {
             version: VERSION,
             server: instance,
+            workspaces: true,
         },
     )
     .await?;
     let mut connection = Connection {
         registry,
+        workspaces,
         owner: Uuid::new_v4(),
         attached: None,
         last_view: None,

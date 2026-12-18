@@ -1,0 +1,392 @@
+//! Authoritative placement and restorable metadata. Live session IDs stay in memory.
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+};
+use tuty_protocol::{
+    EventTarget, Launch, Layout, LayoutAction, Placement, SessionId, SurfaceId, SurfaceInfo, Tab,
+    TabId, Tree, Workspace, WorkspaceId,
+};
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(super) struct Model {
+    tree: Tree,
+    surfaces: BTreeMap<SurfaceId, Surface>,
+}
+#[derive(Clone, Deserialize, Serialize)]
+struct Surface {
+    directory: PathBuf,
+    #[serde(skip)]
+    session: Option<SessionId>,
+}
+
+pub(super) struct Store {
+    path: PathBuf,
+    pub model: Model,
+}
+impl Store {
+    pub fn open(path: PathBuf) -> Result<Self> {
+        let model = match File::open(&path) {
+            Ok(file) => serde_json::from_reader(io::BufReader::new(file))
+                .with_context(|| format!("read workspace layout at {}", path.display()))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Model::default(),
+            Err(error) => return Err(error).context("open workspace layout"),
+        };
+        Ok(Self { path, model })
+    }
+    pub fn commit(&mut self, mut next: Model) -> Result<()> {
+        next.tree.revision = self.model.tree.revision + 1;
+        let mut file = tempfile::NamedTempFile::new_in(
+            self.path.parent().context("missing layout directory")?,
+        )?;
+        serde_json::to_writer(file.as_file_mut(), &next)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.path).context("save workspace layout")?;
+        self.model = next;
+        Ok(())
+    }
+}
+
+impl Model {
+    pub fn layout_target(&self, action: &LayoutAction) -> EventTarget {
+        match *action {
+            LayoutAction::ActivateWorkspace { workspace }
+            | LayoutAction::CloseWorkspace { workspace }
+            | LayoutAction::Overlay { workspace, .. }
+            | LayoutAction::ActivateTab { workspace, .. } => EventTarget {
+                workspace: Some(workspace),
+                ..Default::default()
+            },
+            LayoutAction::Focus { surface }
+            | LayoutAction::Close { surface }
+            | LayoutAction::Move { surface, .. } => EventTarget {
+                workspace: self.locate(surface).ok().map(|(workspace, _)| workspace),
+                surface: Some(surface),
+                session: self
+                    .surfaces
+                    .get(&surface)
+                    .and_then(|surface| surface.session),
+            },
+            LayoutAction::Resize { tab, .. } | LayoutAction::RenameTab { tab, .. } => EventTarget {
+                workspace: self
+                    .tree
+                    .workspaces
+                    .iter()
+                    .find(|item| item.tabs().any(|item| item.id == tab))
+                    .map(|item| item.id),
+                ..Default::default()
+            },
+            _ => EventTarget {
+                workspace: self.tree.active,
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn owner(&self, surface: SurfaceId) -> Result<WorkspaceId> {
+        self.locate(surface).map(|(workspace, _)| workspace)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.tree.revision
+    }
+
+    pub fn projection(&self, revision: Option<u64>) -> Option<Layout> {
+        (revision != Some(self.tree.revision)).then(|| Layout {
+            tree: self.tree.clone(),
+            activity: Default::default(),
+            activity_revision: 0,
+            surfaces: self
+                .surfaces
+                .iter()
+                .map(|(&id, surface)| SurfaceInfo {
+                    id,
+                    directory: surface.directory.clone(),
+                    session: surface.session,
+                })
+                .collect(),
+        })
+    }
+
+    /// Returns false for a no-op, so polling and repeated focus do not write to disk.
+    pub fn apply(&mut self, action: LayoutAction) -> Result<bool> {
+        match action {
+            LayoutAction::EnsureWorkspace { root } => {
+                if self.tree.active.is_some() {
+                    return Ok(false);
+                }
+                self.create(root, None)?;
+            }
+            LayoutAction::CreateWorkspace { root, name } => self.create(root, name)?,
+            LayoutAction::CloseWorkspace { workspace } => {
+                let item = self.workspace(workspace)?;
+                ensure!(
+                    item.tabs.is_empty() && item.overlay.is_empty(),
+                    "close the workspace's surfaces first"
+                );
+                self.tree.workspaces.retain(|item| item.id != workspace);
+                if self.tree.active == Some(workspace) {
+                    self.tree.active = self.tree.workspaces.last().map(|item| item.id);
+                }
+            }
+            LayoutAction::ActivateWorkspace { workspace } => {
+                self.workspace(workspace)?;
+                return Ok(self.tree.active.replace(workspace) != Some(workspace));
+            }
+            LayoutAction::ActivateTab { workspace, tab } => {
+                return self.activate_tab(workspace, tab);
+            }
+            LayoutAction::Focus { surface } => {
+                let (workspace, tab) = self.locate(surface)?;
+                let was_activated = self.activate_tab(workspace, tab)?;
+                let tab = self.tab_mut(tab)?;
+                let changed = tab.focus != surface;
+                tab.focus = surface;
+                return Ok(changed || was_activated);
+            }
+            LayoutAction::Overlay { workspace, visible } => {
+                let item = self.workspace_mut(workspace)?;
+                let desired = visible.unwrap_or(!item.overlay_visible);
+                if desired == item.overlay_visible || (desired && item.overlay_tab.is_none()) {
+                    return Ok(false);
+                }
+                item.overlay_visible = desired;
+            }
+            LayoutAction::Move { surface, placement } => {
+                let (workspace, source) = self.locate(surface)?;
+                let item = self.workspace_mut(workspace)?;
+                let tab = item
+                    .tabs()
+                    .find(|tab| tab.id == source)
+                    .context("unknown source tab")?;
+                let name = tab.name.clone();
+                if let Placement::Left { tab } | Placement::Right { tab } = placement
+                    && tab == source
+                {
+                    let tab = self.tab_mut(source)?;
+                    if let Some(right) = tab.right
+                        && ((matches!(placement, Placement::Left { .. }) && right == surface)
+                            || (matches!(placement, Placement::Right { .. })
+                                && tab.left == surface))
+                    {
+                        tab.right = Some(tab.left);
+                        tab.left = right;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                remove(item, surface)?;
+                let tab = place(item, surface, name, placement)?;
+                self.activate_tab(workspace, tab)?;
+            }
+            LayoutAction::Resize { tab, ratio } => {
+                ensure!((100..=900).contains(&ratio), "split ratio must be 100–900");
+                let tab = self.tab_mut(tab)?;
+                ensure!(tab.right.is_some(), "tab has no split");
+                let changed = tab.ratio != ratio;
+                tab.ratio = ratio;
+                return Ok(changed);
+            }
+            LayoutAction::RenameTab { tab, name } => {
+                let name = valid_name(name)?;
+                let tab = self.tab_mut(tab)?;
+                let changed = tab.name != name;
+                tab.name = name;
+                return Ok(changed);
+            }
+            LayoutAction::Close { surface } => {
+                let (workspace, _) = self.locate(surface)?;
+                remove(self.workspace_mut(workspace)?, surface)?;
+                self.surfaces.remove(&surface);
+            }
+        }
+        Ok(true)
+    }
+
+    fn create(&mut self, root: PathBuf, name: Option<String>) -> Result<()> {
+        let root = root.canonicalize().context("resolve workspace root")?;
+        ensure!(root.is_dir(), "workspace root is not a directory");
+        let name = valid_name(name.unwrap_or_else(|| {
+            root.file_name()
+                .unwrap_or(root.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        }))?;
+        ensure!(self.tree.workspaces.len() < 128, "workspace limit reached");
+        let id = WorkspaceId::new();
+        self.tree.workspaces.push(Workspace {
+            id,
+            name,
+            root,
+            tabs: Vec::new(),
+            overlay: Vec::new(),
+            active_tab: None,
+            overlay_tab: None,
+            overlay_visible: false,
+        });
+        self.tree.active = Some(id);
+        Ok(())
+    }
+
+    pub fn add(&mut self, launch: &Launch, directory: PathBuf) -> Result<SurfaceId> {
+        ensure!(self.surfaces.len() < 512, "terminal surface limit reached");
+        let name = valid_name(launch.name.clone().unwrap_or_else(|| "Terminal".into()))?;
+        let surface = SurfaceId::new();
+        let item = self.workspace_mut(launch.workspace)?;
+        let tab = place(item, surface, name, launch.placement)?;
+        self.surfaces.insert(
+            surface,
+            Surface {
+                directory,
+                session: None,
+            },
+        );
+        self.activate_tab(launch.workspace, tab)?;
+        Ok(surface)
+    }
+
+    pub fn bind(&mut self, surface: SurfaceId, id: SessionId) -> Result<()> {
+        self.surfaces
+            .get_mut(&surface)
+            .context("unknown surface")?
+            .session = Some(id);
+        Ok(())
+    }
+    pub fn restore(&self, id: SurfaceId) -> Result<(&Path, Option<SessionId>)> {
+        let surface = self.surfaces.get(&id).context("unknown surface")?;
+        Ok((&surface.directory, surface.session))
+    }
+
+    pub fn workspace(&self, id: WorkspaceId) -> Result<&Workspace> {
+        self.tree.workspace(id).context("unknown workspace")
+    }
+    fn workspace_mut(&mut self, id: WorkspaceId) -> Result<&mut Workspace> {
+        self.tree
+            .workspaces
+            .iter_mut()
+            .find(|item| item.id == id)
+            .context("unknown workspace")
+    }
+    fn tab_mut(&mut self, id: TabId) -> Result<&mut Tab> {
+        self.tree
+            .workspaces
+            .iter_mut()
+            .flat_map(|workspace| workspace.tabs.iter_mut().chain(&mut workspace.overlay))
+            .find(|tab| tab.id == id)
+            .context("unknown tab")
+    }
+    fn locate(&self, surface: SurfaceId) -> Result<(WorkspaceId, TabId)> {
+        self.tree
+            .workspaces
+            .iter()
+            .find_map(|workspace| {
+                workspace
+                    .tabs()
+                    .find(|tab| tab.surfaces().any(|id| id == surface))
+                    .map(|tab| (workspace.id, tab.id))
+            })
+            .context("unknown surface")
+    }
+    fn activate_tab(&mut self, workspace: WorkspaceId, id: TabId) -> Result<bool> {
+        let item = self.workspace_mut(workspace)?;
+        let visible = item.overlay.iter().any(|tab| tab.id == id);
+        let active = if visible {
+            &mut item.overlay_tab
+        } else {
+            ensure!(
+                item.tabs.iter().any(|tab| tab.id == id),
+                "unknown tab in workspace"
+            );
+            &mut item.active_tab
+        };
+        let changed = active.replace(id) != Some(id) || item.overlay_visible != visible;
+        item.overlay_visible = visible;
+        Ok((self.tree.active.replace(workspace) != Some(workspace)) || changed)
+    }
+}
+
+fn valid_name(value: String) -> Result<String> {
+    let name = value.trim();
+    ensure!(
+        !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control),
+        "name must contain 1–256 bytes of printable text"
+    );
+    Ok(name.into())
+}
+fn place(
+    workspace: &mut Workspace,
+    surface: SurfaceId,
+    name: String,
+    placement: Placement,
+) -> Result<TabId> {
+    match placement {
+        Placement::Tab | Placement::Overlay => {
+            let id = TabId::new();
+            let tabs = if matches!(placement, Placement::Overlay) {
+                &mut workspace.overlay
+            } else {
+                &mut workspace.tabs
+            };
+            tabs.push(Tab {
+                id,
+                name,
+                left: surface,
+                right: None,
+                focus: surface,
+                ratio: 500,
+            });
+            Ok(id)
+        }
+        Placement::Left { tab } | Placement::Right { tab } => {
+            let target = workspace
+                .tabs
+                .iter_mut()
+                .find(|item| item.id == tab)
+                .context("split target must be a main tab in this workspace")?;
+            ensure!(target.right.is_none(), "tab already has two panes");
+            if matches!(placement, Placement::Left { .. }) {
+                target.right = Some(target.left);
+                target.left = surface;
+            } else {
+                target.right = Some(surface);
+            }
+            target.focus = surface;
+            target.ratio = 500;
+            Ok(tab)
+        }
+    }
+}
+fn remove(workspace: &mut Workspace, surface: SurfaceId) -> Result<()> {
+    for (tabs, active, overlay) in [
+        (&mut workspace.tabs, &mut workspace.active_tab, false),
+        (&mut workspace.overlay, &mut workspace.overlay_tab, true),
+    ] {
+        let Some(index) = tabs
+            .iter()
+            .position(|tab| tab.surfaces().any(|id| id == surface))
+        else {
+            continue;
+        };
+        let tab = &mut tabs[index];
+        if let Some(right) = tab.right.take() {
+            if tab.left == surface {
+                tab.left = right;
+            }
+            tab.focus = tab.left;
+        } else {
+            let removed = tabs.remove(index);
+            if *active == Some(removed.id) {
+                *active = tabs.get(index).or_else(|| tabs.last()).map(|tab| tab.id);
+            }
+        }
+        if overlay && active.is_none() {
+            workspace.overlay_visible = false;
+        }
+        return Ok(());
+    }
+    bail!("unknown surface")
+}

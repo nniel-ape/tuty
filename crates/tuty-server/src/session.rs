@@ -3,6 +3,7 @@ mod pty;
 use anyhow::{Context, Result};
 use std::{
     collections::VecDeque,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -10,7 +11,9 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
-use tuty_protocol::{Create, ErrorCode, Input, Screen, SessionId, SessionInfo, Size, Status};
+use tuty_protocol::{
+    Create, ErrorCode, EventTarget, Input, Screen, SessionId, SessionInfo, Size, Status,
+};
 use tuty_terminal::Terminal;
 
 pub(super) struct State {
@@ -21,6 +24,7 @@ pub(super) struct Session {
     pub id: SessionId,
     pub pid: u32,
     pub cwd: std::path::PathBuf,
+    pub target: EventTarget,
     pub state: Arc<Mutex<State>>,
     tx: SyncSender<Action>,
     stop: Arc<AtomicBool>,
@@ -32,11 +36,12 @@ enum Action {
     Resize(Size),
 }
 impl Session {
-    pub fn spawn(create: Create) -> Result<Self> {
+    pub fn spawn(create: Create, socket: &Path, mut target: EventTarget) -> Result<Self> {
         anyhow::ensure!(create.size.is_valid(), "invalid terminal dimensions");
         anyhow::ensure!(create.cwd.is_dir(), "working directory does not exist");
         let id = SessionId::new();
-        let mut process = pty::Process::spawn(&create, id)?;
+        target.session = Some(id);
+        let mut process = pty::Process::spawn(&create, socket, target)?;
         let pid = process.pid;
         let state = Arc::new(Mutex::new(State {
             terminal: Terminal::new(create.size),
@@ -58,8 +63,7 @@ impl Session {
                     let mut exit = None;
                     loop {
                         if stopping.load(Ordering::Acquire) {
-                            process.terminate()?;
-                            exit = Some(process.wait()?);
+                            exit = Some(process.terminate()?);
                         }
                         for _ in 0..32 {
                             let Ok(action) = rx.try_recv() else { break };
@@ -144,6 +148,7 @@ impl Session {
             id,
             pid,
             cwd: create.cwd,
+            target,
             state,
             tx,
             stop,
@@ -160,6 +165,20 @@ impl Session {
             title: state.terminal.title().into(),
             status: state.status.clone(),
         }
+    }
+    pub fn status(&self) -> Status {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .clone()
+    }
+    pub fn text(&self, offset: usize) -> String {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminal
+            .visible_text(offset)
     }
     pub fn screen(&self, revision: Option<u64>, offset: usize) -> Option<Screen> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -194,7 +213,7 @@ impl Session {
         self.enqueue(Action::Resize(size))
     }
     fn enqueue(&self, action: Action) -> Result<(), ErrorCode> {
-        if !matches!(self.info().status, Status::Running) || self.stop.load(Ordering::Acquire) {
+        if !matches!(self.status(), Status::Running) || self.stop.load(Ordering::Acquire) {
             return Err(ErrorCode::Exited);
         }
         self.tx.try_send(action).map_err(|error| match error {

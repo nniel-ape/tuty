@@ -1,6 +1,7 @@
 //! Native terminal client; all process and socket work belongs to the worker.
 mod connection;
 mod terminal;
+mod workspace;
 use anyhow::Result;
 use clap::Parser;
 use gpui_kit::*;
@@ -42,6 +43,7 @@ fn main() -> Result<()> {
             KeyBinding::new("cmd-c", Copy, Some("Terminal")),
             KeyBinding::new("cmd-v", Paste, Some("Terminal")),
         ]);
+        workspace::bind(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -54,7 +56,9 @@ fn main() -> Result<()> {
                 disabled: false,
                 name: "Tuty".into(),
                 items: vec![
+                    MenuItem::action("Open Project…", workspace::OpenProject),
                     MenuItem::action("New Session", NewSession),
+                    MenuItem::action("Command Palette", workspace::OpenPalette),
                     MenuItem::action("Reconnect", Reconnect),
                     MenuItem::separator(),
                     MenuItem::action("Close Window", CloseWindow),
@@ -85,11 +89,23 @@ fn main() -> Result<()> {
             },
             cx,
             move |window, cx| {
-                cx.new(|cx| TerminalView::new(path, options.session, cwd, window, cx))
+                let view = if let Some(id) = options.session {
+                    AnyView::from(cx.new(|cx| TerminalView::new(path, Some(id), cwd, window, cx)))
+                } else {
+                    AnyView::from(cx.new(|cx| workspace::WorkspaceView::new(path, cwd, window, cx)))
+                };
+                cx.new(|_| AppView(view))
             },
         )
         .detach_and_log_err(cx);
         cx.activate(true);
     });
     Ok(())
+}
+
+struct AppView(AnyView);
+impl Render for AppView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.0.clone()
+    }
 }
