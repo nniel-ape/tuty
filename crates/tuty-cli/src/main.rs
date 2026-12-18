@@ -58,6 +58,13 @@ enum Operation {
         #[command(subcommand)]
         command: SessionOperation,
     },
+    Commands,
+    Run {
+        id: String,
+        #[arg(long)]
+        workspace: Option<WorkspaceId>,
+    },
+    ReloadConfig,
     Events {
         /// Replay events strictly after this sequence before following.
         #[arg(long)]
@@ -323,6 +330,35 @@ fn main() -> Result<()> {
             }
         }
         Operation::Session { command } => session(&mut client, command, json)?,
+        Operation::Commands | Operation::ReloadConfig => {
+            let request = if matches!(command, Operation::ReloadConfig) {
+                Request::ReloadConfig
+            } else {
+                Request::Commands { revision: None }
+            };
+            let Response::Commands(commands) = client.request(request)? else {
+                bail!("expected user commands");
+            };
+            if json {
+                output_json(&commands)?;
+            } else {
+                for command in commands.commands {
+                    println!(
+                        "{}  {}  {}",
+                        command.id,
+                        command.title,
+                        command.shortcut.as_deref().unwrap_or("")
+                    );
+                }
+            }
+            if let Some(error) = commands.error {
+                bail!("{error}");
+            }
+        }
+        Operation::Run { id, workspace } => {
+            let workspace = selected_workspace(&tree(&mut client)?, workspace)?.id;
+            print_launch(client.request(Request::RunCommand { workspace, id })?, json)?;
+        }
         Operation::Events { after, once } => events(&mut client, after, once, json)?,
     }
     Ok(())

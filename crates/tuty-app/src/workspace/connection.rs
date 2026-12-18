@@ -5,10 +5,10 @@ use std::{
         Arc, Mutex,
         mpsc::{self, Receiver, SyncSender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tuty_client::{Client, RemoteError};
-use tuty_protocol::{Layout, LayoutAction, Request, Response};
+use tuty_protocol::{CommandList, Layout, LayoutAction, Request, Response};
 
 pub(super) enum Command {
     Request {
@@ -23,6 +23,7 @@ pub(super) struct Update {
     pub connected: Option<bool>,
     pub message: Option<String>,
     pub navigation: Option<u64>,
+    pub commands: Option<CommandList>,
 }
 
 pub(super) struct Connection {
@@ -39,6 +40,8 @@ impl Connection {
             client: None,
             revision: None,
             activity_revision: None,
+            commands_revision: None,
+            next_commands_poll: Instant::now(),
             update: update.clone(),
         };
         std::thread::spawn(move || worker.run(rx));
@@ -61,6 +64,8 @@ struct Worker {
     client: Option<Client>,
     revision: Option<u64>,
     activity_revision: Option<u64>,
+    commands_revision: Option<u64>,
+    next_commands_poll: Instant,
     update: Arc<Mutex<Update>>,
 }
 impl Worker {
@@ -84,6 +89,15 @@ impl Worker {
                     result
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if self.client.as_ref().is_some_and(|client| client.commands)
+                        && Instant::now() >= self.next_commands_poll =>
+                {
+                    self.next_commands_poll = Instant::now() + Duration::from_secs(1);
+                    self.send(Request::Commands {
+                        revision: self.commands_revision,
+                    })
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) if self.client.is_some() => {
                     self.send(Request::Tree {
                         revision: self.revision,
@@ -100,6 +114,7 @@ impl Worker {
         self.client = None;
         self.revision = None;
         self.activity_revision = None;
+        self.commands_revision = None;
         let mut client = Client::connect_or_start(&self.socket)?;
         client.request(Request::GuiPresence)?;
         let Response::Layout(mut layout) = client.request(Request::Tree {
@@ -119,8 +134,18 @@ impl Worker {
             };
             layout = created;
         }
+        let supports_commands = client.commands;
         self.client = Some(client);
         self.publish(layout);
+        if supports_commands {
+            self.send(Request::Commands { revision: None })?;
+        } else {
+            self.update
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .commands = Some(CommandList::default());
+        }
+        self.next_commands_poll = Instant::now() + Duration::from_secs(1);
         let mut update = self
             .update
             .lock()
@@ -131,7 +156,7 @@ impl Worker {
     }
 
     fn send(&mut self, request: Request) -> anyhow::Result<()> {
-        let polling = matches!(request, Request::Tree { .. });
+        let polling = matches!(request, Request::Tree { .. } | Request::Commands { .. });
         let client = self
             .client
             .as_mut()
@@ -143,8 +168,16 @@ impl Worker {
                 activity_revision: self.activity_revision,
             })?;
         }
-        if let Response::Layout(layout) = response {
-            self.publish(layout);
+        match response {
+            Response::Layout(layout) => self.publish(layout),
+            Response::Commands(commands) => {
+                self.commands_revision = Some(commands.revision);
+                self.update
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .commands = Some(commands);
+            }
+            _ => {}
         }
         if !polling {
             self.update

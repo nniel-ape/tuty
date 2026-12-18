@@ -1,0 +1,96 @@
+use super::{OpenPalette, WorkspaceView};
+use gpui_kit::*;
+use tuty_protocol::{CommandList, Request, UserCommand, WorkspaceId};
+
+pub(super) struct Commands {
+    pub items: Vec<(UserCommand, Option<KeyBinding>)>,
+    palette: KeyBinding,
+    pub palette_label: String,
+    pub error: Option<String>,
+}
+impl Default for Commands {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            palette: KeyBinding::new("cmd-shift-p", OpenPalette, None),
+            palette_label: "⇧⌘P".into(),
+            error: None,
+        }
+    }
+}
+
+impl WorkspaceView {
+    pub(super) fn configure(&mut self, list: CommandList, cx: &App) {
+        let mut commands = Commands {
+            error: list.error,
+            ..Default::default()
+        };
+        if let Some(keys) = list.palette_shortcut {
+            match binding(&keys, cx) {
+                Ok(binding) => {
+                    commands.palette = binding;
+                    commands.palette_label = keys;
+                }
+                Err(error) => commands.error = Some(error),
+            }
+        }
+        for command in list.commands {
+            let shortcut = command
+                .shortcut
+                .as_ref()
+                .and_then(|keys| match binding(keys, cx) {
+                    Ok(binding) => Some(binding),
+                    Err(error) => {
+                        commands.error = Some(error);
+                        None
+                    }
+                });
+            commands.items.push((command, shortcut));
+        }
+        self.custom = commands;
+    }
+
+    pub(super) fn user_command(
+        &mut self,
+        workspace: WorkspaceId,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate(Request::RunCommand { workspace, id }, window, cx);
+    }
+
+    pub(super) fn custom_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pressed = std::slice::from_ref(&event.keystroke);
+        if self.custom.palette.match_keystrokes(pressed) == Some(false) {
+            if !event.is_held {
+                window.dispatch_action(Box::new(OpenPalette), cx);
+            }
+            cx.stop_propagation();
+        } else if self.navigation.is_none()
+            && self.connected
+            && self.palette.is_none()
+            && let Some(workspace) = self.active().map(|workspace| workspace.id)
+            && let Some((command, _)) = self.custom.items.iter().find(|(_, binding)| {
+                binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.match_keystrokes(pressed) == Some(false))
+            })
+        {
+            if !event.is_held {
+                self.user_command(workspace, command.id.clone(), window, cx);
+            }
+            cx.stop_propagation();
+        }
+    }
+}
+
+fn binding(keys: &str, cx: &App) -> Result<KeyBinding, String> {
+    KeyBinding::load(keys, Box::new(OpenPalette), None, false, None, cx)
+        .map_err(|error| format!("Invalid shortcut {keys}: {error}"))
+}

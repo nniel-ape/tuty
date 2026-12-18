@@ -43,3 +43,17 @@ pub struct EventBatch {
     pub missed: bool,
     pub events: Vec<Event>,
 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct UserCommand {
+    pub id: String,
+    pub title: String,
+    pub shortcut: Option<String>,
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct CommandList {
+    pub revision: u64,
+    pub commands: Vec<UserCommand>,
+    pub palette_shortcut: Option<String>,
+    pub error: Option<String>,
+}

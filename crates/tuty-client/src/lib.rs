@@ -14,6 +14,7 @@ pub struct Client {
     socket: UnixStream,
     pub server: Uuid,
     workspaces: bool,
+    pub commands: bool,
 }
 impl Client {
     pub fn connect(path: &Path) -> Result<Self> {
@@ -65,15 +66,18 @@ impl Client {
             socket,
             server: Uuid::nil(),
             workspaces: false,
+            commands: false,
         };
         match client.request(Request::Hello { version: VERSION })? {
             Response::Hello {
                 version: VERSION,
                 server,
                 workspaces,
+                commands,
             } => {
                 client.server = server;
                 client.workspaces = workspaces;
+                client.commands = commands;
             }
             _ => anyhow::bail!("incompatible server handshake"),
         };
@@ -100,6 +104,18 @@ impl Client {
                 code: tuty_protocol::ErrorCode::Unsupported,
                 message: "the running server predates workspaces; existing sessions remain available through session commands".into(),
             }.into());
+        }
+        if !self.commands
+            && matches!(
+                request,
+                Request::Commands { .. } | Request::RunCommand { .. } | Request::ReloadConfig
+            )
+        {
+            return Err(RemoteError {
+                code: tuty_protocol::ErrorCode::Unsupported,
+                message: "the running server predates user commands and hooks".into(),
+            }
+            .into());
         }
         let bytes = serde_json::to_vec(&request)?;
         anyhow::ensure!(bytes.len() <= MAX_FRAME, "request too large");

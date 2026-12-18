@@ -50,6 +50,7 @@ const COMMANDS: &[(Builtin, &str, &str)] = &[
 pub(super) enum Target {
     Builtin(Builtin),
     Navigate(LayoutAction),
+    User { workspace: WorkspaceId, id: String },
 }
 struct Row {
     title: String,
@@ -198,6 +199,32 @@ impl WorkspaceView {
                         format!("Command  ·  {keys}")
                     },
                     Target::Builtin(builtin),
+                );
+            }
+        }
+        if let Some(workspace) = palette.origin.workspace.filter(|id| {
+            self.connected
+                && self
+                    .layout
+                    .as_ref()
+                    .is_some_and(|layout| layout.tree.workspace(*id).is_some())
+        }) {
+            for (command, binding) in &self.custom.items {
+                let detail = command
+                    .shortcut
+                    .as_ref()
+                    .filter(|_| binding.is_some())
+                    .map_or_else(
+                        || "User command".into(),
+                        |key| format!("User command  ·  {key}"),
+                    );
+                add(
+                    &command.title,
+                    detail,
+                    Target::User {
+                        workspace,
+                        id: command.id.clone(),
+                    },
                 );
             }
         }

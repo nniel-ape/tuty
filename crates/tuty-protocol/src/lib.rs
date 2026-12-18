@@ -40,7 +40,9 @@ macro_rules! identifier {
 identifier!(SessionId);
 mod automation;
 mod workspace;
-pub use automation::{Activity, ActivityUpdate, Event, EventBatch, EventKind, EventTarget};
+pub use automation::{
+    Activity, ActivityUpdate, CommandList, Event, EventBatch, EventKind, EventTarget, UserCommand,
+};
 pub use workspace::{
     Launch, LaunchInfo, Layout, LayoutAction, Placement, SurfaceId, SurfaceInfo, Tab, TabId, Tree,
     Workspace, WorkspaceId,
@@ -236,6 +238,14 @@ pub enum Request {
     Events {
         after: Option<u64>,
     },
+    Commands {
+        revision: Option<u64>,
+    },
+    RunCommand {
+        workspace: WorkspaceId,
+        id: String,
+    },
+    ReloadConfig,
     GuiPresence,
     PresentOverlay {
         workspace: WorkspaceId,
@@ -253,12 +263,15 @@ pub enum Response {
         server: Uuid,
         #[serde(default)]
         workspaces: bool,
+        #[serde(default)]
+        commands: bool,
     },
     Created(SessionInfo),
     Layout(Layout),
     Workspace(WorkspaceId),
     Launched(LaunchInfo),
     EventBatch(EventBatch),
+    Commands(CommandList),
     Sessions(Vec<SessionInfo>),
     Screen(Screen),
     Text(String),

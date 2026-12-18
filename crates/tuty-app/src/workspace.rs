@@ -1,5 +1,6 @@
 //! Native window projection of the server workspace tree.
 mod connection;
+mod custom;
 mod palette;
 
 use crate::{CloseWindow, NewSession, Reconnect, Terminate, terminal::TerminalView};
@@ -34,7 +35,6 @@ actions!(
 
 pub(super) fn bind(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-shift-p", OpenPalette, None),
         KeyBinding::new("cmd-o", OpenProject, None),
         KeyBinding::new("cmd-t", NewSession, None),
         KeyBinding::new("cmd-d", SplitRight, None),
@@ -60,6 +60,7 @@ pub(super) struct WorkspaceView {
     palette_input: Entity<InputState>,
     palette: Option<Palette>,
     connected: bool,
+    custom: custom::Commands,
     message: String,
     split_bounds: Rc<Cell<Bounds<Pixels>>>,
     drag: Option<(TabId, u16)>,
@@ -111,6 +112,7 @@ impl WorkspaceView {
             palette_input,
             palette: None,
             connected: false,
+            custom: custom::Commands::default(),
             message: "Connecting…".into(),
             split_bounds: Rc::new(Cell::new(Bounds::default())),
             drag: None,
@@ -169,12 +171,16 @@ impl WorkspaceView {
         let changed = completed
             || update.layout.is_some()
             || update.connected.is_some()
-            || update.message.is_some();
+            || update.message.is_some()
+            || update.commands.is_some();
         if let Some(connected) = update.connected {
             self.connected = connected;
         }
         if let Some(message) = update.message {
             self.message = message;
+        }
+        if let Some(commands) = update.commands {
+            self.configure(commands, cx);
         }
         if let Some(layout) = update.layout {
             let previous = self.active().and_then(Workspace::focused);
@@ -422,6 +428,7 @@ impl WorkspaceView {
                 }
             }
             Target::Navigate(action) => self.navigate(Request::Layout(action), window, cx),
+            Target::User { workspace, id } => self.user_command(workspace, id, window, cx),
         }
         cx.notify();
     }
@@ -498,6 +505,45 @@ impl WorkspaceView {
                         })),
                 )
             }))
+    }
+
+    fn workspace_activity(&self, workspace: &Workspace, cx: &Context<Self>) -> Vec<AnyElement> {
+        let Some(layout) = &self.layout else {
+            return Vec::new();
+        };
+        workspace
+            .tabs()
+            .flat_map(Tab::surfaces)
+            .filter_map(|surface| {
+                let session = layout.surface(surface)?.session?;
+                let activity = layout.activity.get(&session)?;
+                let message = activity
+                    .notification
+                    .as_ref()
+                    .or(activity.status.as_ref())
+                    .cloned();
+                if message.is_none() && activity.progress.is_none() {
+                    return None;
+                }
+                let theme = cx.theme();
+                Some(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .items_center()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .min_w_0()
+                        .children(message.map(|message| div().truncate().child(message)))
+                        .children(
+                            activity
+                                .progress
+                                .map(|percent| div().flex_shrink_0().child(format!("{percent}%"))),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
     }
 
     fn terminal_area(&self, workspace: &Workspace, cx: &Context<Self>) -> AnyElement {
@@ -755,6 +801,7 @@ impl Render for WorkspaceView {
                                                 .text_color(theme.muted_foreground)
                                                 .child(item.root.display().to_string()),
                                         )
+                                        .children(self.workspace_activity(item, cx))
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.navigate(
                                                 Request::Layout(LayoutAction::ActivateWorkspace {
@@ -770,11 +817,11 @@ impl Render for WorkspaceView {
                 .child(
                     div().p_2().border_t_1().border_color(theme.border).child(
                         Button::new("open-palette")
-                            .label("Commands  ⇧⌘P")
+                            .label(format!("Commands  {}", self.custom.palette_label))
                             .ghost()
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.show_palette(None, window, cx)
-                            })),
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(OpenPalette), cx)
+                            }),
                     ),
                 );
         let area = div()
@@ -789,13 +836,22 @@ impl Render for WorkspaceView {
                 (!self.message.is_empty())
                     .then(|| div().px_3().py_2().text_sm().child(self.message.clone())),
             )
-            .children((!self.connected && self.layout.is_some()).then(|| {
-                Button::new("reconnect-workspaces")
-                    .label("Reconnect")
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.perform(Builtin::Reconnect, window, cx)
-                    }))
-            }))
+            .children(
+                self.custom
+                    .error
+                    .as_ref()
+                    .map(|error| div().px_3().py_2().text_sm().child(error.clone())),
+            )
+            .children(
+                (!self.connected && !self.message.is_empty() && self.message != "Connecting…")
+                    .then(|| {
+                        Button::new("reconnect-workspaces")
+                            .label("Reconnect")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.perform(Builtin::Reconnect, window, cx)
+                            }))
+                    }),
+            )
             .child(
                 div()
                     .min_h_0()
@@ -844,6 +900,7 @@ impl Render for WorkspaceView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::custom_key))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(cx.listener(|view, _: &OpenPalette, window, cx| {
                 if view.palette.take().is_some() {

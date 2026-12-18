@@ -81,6 +81,11 @@ pub struct Server {
 }
 impl Server {
     pub fn bind(path: &Path) -> Result<Self> {
+        Self::bind_with_config(path, None)
+    }
+
+    /// The caller selects a trusted configuration independently from the socket.
+    pub fn bind_with_config(path: &Path, config: Option<PathBuf>) -> Result<Self> {
         let directory = path.parent().context("socket has no parent directory")?;
         fs::DirBuilder::new()
             .recursive(true)
@@ -134,7 +139,11 @@ impl Server {
                 attachments: HashMap::new(),
                 gui: HashSet::new(),
                 running: HashSet::new(),
-                automation: Automation::default(),
+                automation: Automation::new(
+                    config
+                        .map(|path| std::env::current_dir().map(|directory| directory.join(path)))
+                        .transpose()?,
+                ),
                 socket: std::env::current_dir()?.join(path),
             })),
             instance: Uuid::new_v4(),
@@ -143,6 +152,7 @@ impl Server {
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         tokio::pin!(shutdown);
         let mut clients = JoinSet::new();
+        let (stop_hooks, hooks) = automation::spawn_hooks(self.registry.clone());
         let mut lifecycle = tokio::time::interval(Duration::from_millis(50));
         lifecycle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let result = loop {
@@ -167,6 +177,7 @@ impl Server {
                 }
             }
         };
+        let _ = stop_hooks.send(());
         clients.abort_all();
         while clients.join_next().await.is_some() {}
         let _mutation = self.workspaces.mutation.lock().await;
@@ -182,6 +193,7 @@ impl Server {
             session.terminate();
         }
         tokio::task::spawn_blocking(move || drop(sessions)).await?;
+        hooks.await?;
         result
     }
 }
@@ -486,6 +498,49 @@ impl Connection {
                 Request::Layout(action) => self.change_layout(action, false).await?,
                 Request::Launch(launch) => self.launch(Some(launch), None).await?,
                 Request::Restore { surface } => self.launch(None, Some(surface)).await?,
+                Request::Commands { revision } => self
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .automation
+                    .commands(revision)
+                    .map_or(Response::Unchanged, Response::Commands),
+                Request::RunCommand { workspace, id } => {
+                    let launch = self
+                        .registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .automation
+                        .launch(workspace, &id)
+                        .map_err(invalid)?;
+                    self.launch(Some(launch), None).await?
+                }
+                Request::ReloadConfig => {
+                    let path = self
+                        .registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .automation
+                        .config_path
+                        .clone()
+                        .ok_or_else(|| {
+                            failure(
+                                ErrorCode::InvalidRequest,
+                                "this server instance has no configured TUTY_CONFIG path",
+                            )
+                        })?;
+                    let loaded = tokio::task::spawn_blocking(move || Automation::load(&path))
+                        .await
+                        .map_err(internal)?;
+                    let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    registry.automation.reload(loaded).map_err(invalid)?;
+                    Response::Commands(
+                        registry
+                            .automation
+                            .commands(None)
+                            .expect("unconditional command list"),
+                    )
+                }
                 Request::GuiPresence => {
                     self.registry
                         .lock()
@@ -639,6 +694,7 @@ async fn connection_loop(
             version: VERSION,
             server: instance,
             workspaces: true,
+            commands: true,
         },
     )
     .await?;
