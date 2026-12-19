@@ -6,8 +6,8 @@ use std::{
 };
 use tuty_client::Client;
 use tuty_protocol::{
-    Input, Launch, LaunchInfo, Layout, LayoutAction, Placement, Request, Response, Status,
-    SurfaceId, WorkspaceId,
+    Extension, Input, Launch, LaunchInfo, Layout, LayoutAction, Placement, Request, Response,
+    Status, SurfaceId, WorkspaceId,
 };
 
 fn tree(client: &mut Client) -> Layout {
@@ -77,6 +77,84 @@ async fn serve<T: Send + 'static>(
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
     result.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_is_unique_movable_and_never_restores_as_a_shell() {
+    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = runtime.path().join("control.sock");
+    let surface = serve(&socket, |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let project = workspace(&mut client, socket.parent().unwrap());
+        let terminal = launch(&mut client, project, Placement::Tab);
+        let open = LayoutAction::OpenExtension {
+            workspace: project,
+            extension: Extension {
+                key: "fixture".into(),
+                title: "Test view".into(),
+            },
+        };
+        let layout = action(&mut client, open.clone());
+        let project = layout.tree.active_workspace().unwrap();
+        assert!(project.overlay_visible);
+        let tab = project.active_tab.unwrap();
+        let surface = project.focused().unwrap();
+        for placement in [
+            Placement::Right { tab },
+            Placement::Left { tab },
+            Placement::Tab,
+            Placement::Overlay,
+        ] {
+            let moved = action(&mut client, LayoutAction::Move { surface, placement });
+            let row = moved
+                .tree
+                .active_workspace()
+                .unwrap()
+                .visible_tab()
+                .unwrap();
+            assert_eq!(row.focus, surface);
+            assert_eq!(live_surface(&moved, terminal.surface), terminal.session.id);
+            if matches!(placement, Placement::Right { .. }) {
+                assert_eq!(row.right, Some(surface));
+            } else {
+                assert_eq!(row.left, surface);
+            }
+            action(
+                &mut client,
+                LayoutAction::Focus {
+                    surface: terminal.surface,
+                },
+            );
+            let again = action(&mut client, open.clone());
+            assert_eq!(again.surfaces.len(), 2);
+            assert_eq!(
+                again.tree.active_workspace().unwrap().focused(),
+                Some(surface)
+            );
+        }
+        surface
+    })
+    .await;
+    serve(&socket, move |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let layout = tree(&mut client);
+        let info = layout.surface(surface).unwrap();
+        assert_eq!(info.extension.as_ref().unwrap().key, "fixture");
+        assert!(info.session.is_none());
+        assert!(client.request(Request::Restore { surface }).is_err());
+        let project = layout.tree.active_workspace().unwrap();
+        let target = layout
+            .close_target(project.id, project.overlay_tab.unwrap(), None)
+            .unwrap();
+        client
+            .request(Request::CloseTerminals {
+                target,
+                confirmed: false,
+            })
+            .unwrap();
+        assert!(tree(&mut client).surface(surface).is_none());
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

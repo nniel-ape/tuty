@@ -670,9 +670,11 @@ fn display_tree(layout: &Layout) {
             };
             println!("    {group}  {}  {}", tab.id, tab.name);
             for surface in tab.surfaces().filter_map(|id| layout.surface(id)) {
-                let session = surface
-                    .session
-                    .map_or_else(|| "restorable".into(), |id| id.to_string());
+                let session = match (&surface.extension, surface.session) {
+                    (Some(extension), _) => extension.title.clone(),
+                    (_, Some(id)) => id.to_string(),
+                    _ => "restorable".into(),
+                };
                 println!(
                     "        {}  {}  {}",
                     surface.id,

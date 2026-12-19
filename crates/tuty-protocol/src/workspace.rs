@@ -52,7 +52,7 @@ impl Workspace {
 pub struct Tab {
     pub id: TabId,
     pub name: String,
-    /// Follow the focused terminal's title, falling back to the stored name.
+    /// Follow the focused surface's title, falling back to the stored name.
     #[serde(default)]
     pub automatic_title: bool,
     pub left: SurfaceId,
@@ -122,7 +122,16 @@ pub struct CloseTarget {
 pub struct SurfaceInfo {
     pub id: SurfaceId,
     pub directory: PathBuf,
+    /// Only terminals can be bound to a session, including after a restart.
+    pub extension: Option<Extension>,
     pub session: Option<SessionId>,
+}
+
+/// Build-time registration identity and a fallback title for headless clients.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Extension {
+    pub key: String,
+    pub title: String,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(tag = "placement", rename_all = "snake_case")]
@@ -136,6 +145,11 @@ pub enum Placement {
 #[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LayoutAction {
+    /// Reveal this workspace's existing instance, or open it in the overlay.
+    OpenExtension {
+        workspace: WorkspaceId,
+        extension: Extension,
+    },
     CreateWorkspace {
         root: PathBuf,
         name: Option<String>,

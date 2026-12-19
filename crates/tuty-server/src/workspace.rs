@@ -8,8 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use tuty_protocol::{
-    CloseTarget, EventTarget, Launch, Layout, LayoutAction, Placement, SessionId, SurfaceId,
-    SurfaceInfo, Tab, TabId, Tree, Workspace, WorkspaceId,
+    CloseTarget, EventTarget, Extension, Launch, Layout, LayoutAction, Placement, SessionId,
+    SurfaceId, SurfaceInfo, Tab, TabId, Tree, Workspace, WorkspaceId,
 };
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -20,6 +20,7 @@ pub(super) struct Model {
 #[derive(Clone, Deserialize, Serialize)]
 struct Surface {
     directory: PathBuf,
+    extension: Option<Extension>,
     #[serde(skip)]
     session: Option<SessionId>,
 }
@@ -86,7 +87,8 @@ impl Store {
 impl Model {
     pub fn layout_target(&self, action: &LayoutAction) -> EventTarget {
         match *action {
-            LayoutAction::ActivateWorkspace { workspace }
+            LayoutAction::OpenExtension { workspace, .. }
+            | LayoutAction::ActivateWorkspace { workspace }
             | LayoutAction::RenameWorkspace { workspace, .. }
             | LayoutAction::CloseWorkspace { workspace }
             | LayoutAction::Overlay { workspace, .. }
@@ -183,6 +185,7 @@ impl Model {
                 .map(|(&id, surface)| SurfaceInfo {
                     id,
                     directory: surface.directory.clone(),
+                    extension: surface.extension.clone(),
                     session: surface.session,
                 })
                 .collect(),
@@ -192,6 +195,12 @@ impl Model {
     /// Returns false for a no-op, so polling and repeated focus do not write to disk.
     pub fn apply(&mut self, action: LayoutAction) -> Result<bool> {
         match action {
+            LayoutAction::OpenExtension {
+                workspace,
+                extension,
+            } => {
+                return self.open_extension(workspace, extension);
+            }
             LayoutAction::EnsureWorkspace { root } => {
                 if self.tree.active.is_some() {
                     return Ok(false);
@@ -242,13 +251,19 @@ impl Model {
             }
             LayoutAction::Move { surface, placement } => {
                 let (workspace, source) = self.locate(surface)?;
+                let extension = self
+                    .surfaces
+                    .get(&surface)
+                    .and_then(|s| s.extension.clone());
                 let item = self.workspace_mut(workspace)?;
                 let tab = item
                     .tabs()
                     .find(|tab| tab.id == source)
                     .context("unknown source tab")?;
-                let name = tab.name.clone();
-                let automatic_title = tab.automatic_title;
+                let (name, automatic_title) = match extension {
+                    Some(extension) if tab.right.is_some() => (extension.title, true),
+                    _ => (tab.name.clone(), tab.automatic_title),
+                };
                 if let Placement::Left { tab } | Placement::Right { tab } = placement
                     && tab == source
                 {
@@ -347,6 +362,8 @@ impl Model {
                 return Ok(changed);
             }
             LayoutAction::UseTerminalTitle { tab } => {
+                let focus = self.tab_mut(tab)?.focus;
+                self.restore(focus)?;
                 let tab = self.tab_mut(tab)?;
                 if tab.automatic_title {
                     return Ok(false);
@@ -388,8 +405,50 @@ impl Model {
         Ok(())
     }
 
+    fn open_extension(&mut self, workspace: WorkspaceId, extension: Extension) -> Result<bool> {
+        ensure!(
+            !extension.key.is_empty()
+                && extension.key.len() <= 64
+                && extension
+                    .key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')),
+            "invalid extension key"
+        );
+        let project = self.workspace(workspace)?;
+        let existing = project.tabs().flat_map(Tab::surfaces).find(|id| {
+            self.surfaces
+                .get(id)
+                .and_then(|s| s.extension.as_ref())
+                .is_some_and(|e| e.key == extension.key)
+        });
+        if let Some(surface) = existing {
+            return self.apply(LayoutAction::Focus { surface });
+        }
+        ensure!(self.surfaces.len() < 512, "surface limit reached");
+        let directory = project.root.clone();
+        let surface = SurfaceId::new();
+        let tab = place(
+            self.workspace_mut(workspace)?,
+            surface,
+            valid_name(extension.title.clone())?,
+            true,
+            Placement::Overlay,
+        )?;
+        self.surfaces.insert(
+            surface,
+            Surface {
+                directory,
+                extension: Some(extension),
+                session: None,
+            },
+        );
+        self.activate_tab(workspace, tab)?;
+        Ok(true)
+    }
+
     pub fn add(&mut self, launch: &Launch, directory: PathBuf) -> Result<SurfaceId> {
-        ensure!(self.surfaces.len() < 512, "terminal surface limit reached");
+        ensure!(self.surfaces.len() < 512, "surface limit reached");
         let name = valid_name(launch.name.clone().unwrap_or_else(|| "Terminal".into()))?;
         let surface = SurfaceId::new();
         let item = self.workspace_mut(launch.workspace)?;
@@ -398,6 +457,7 @@ impl Model {
             surface,
             Surface {
                 directory,
+                extension: None,
                 session: None,
             },
         );
@@ -407,12 +467,14 @@ impl Model {
 
     pub fn bind(&mut self, surface: SurfaceId, id: SessionId, directory: PathBuf) -> Result<()> {
         let surface = self.surfaces.get_mut(&surface).context("unknown surface")?;
+        ensure!(surface.extension.is_none(), "expected a terminal");
         surface.session = Some(id);
         surface.directory = directory;
         Ok(())
     }
     pub fn restore(&self, id: SurfaceId) -> Result<(&Path, Option<SessionId>)> {
         let surface = self.surfaces.get(&id).context("unknown surface")?;
+        ensure!(surface.extension.is_none(), "expected a terminal");
         Ok((&surface.directory, surface.session))
     }
 

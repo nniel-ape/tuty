@@ -296,9 +296,9 @@ impl Worker {
                 .into_iter()
                 .flat_map(|tab| tab.surfaces())
                 .filter(|&id| {
-                    layout
-                        .surface(id)
-                        .is_some_and(|surface| surface.session.is_none())
+                    layout.surface(id).is_some_and(|surface| {
+                        surface.extension.is_none() && surface.session.is_none()
+                    })
                 })
                 .collect();
             self.restores.retain(|id, state| match state {

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const MAX_INPUT: usize = 64 * 1024;
 
@@ -44,8 +44,8 @@ pub use automation::{
     Activity, ActivityUpdate, CommandList, Event, EventBatch, EventKind, EventTarget, UserCommand,
 };
 pub use workspace::{
-    CloseTarget, Launch, LaunchInfo, Layout, LayoutAction, Placement, SurfaceId, SurfaceInfo, Tab,
-    TabId, Tree, Workspace, WorkspaceId,
+    CloseTarget, Extension, Launch, LaunchInfo, Layout, LayoutAction, Placement, SurfaceId,
+    SurfaceInfo, Tab, TabId, Tree, Workspace, WorkspaceId,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
