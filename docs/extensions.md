@@ -20,7 +20,7 @@ Create an instance once, then show, focus, blur, hide or move it as needed. On c
 
 ## Editor
 
-The application registers `tuty-editor` through the `tuty-extension` host contract. The server persists the surface and its placement. Open documents, selections, previews and language services belong to the live GUI. Save edits before restarting the app. A checked close asks about unsaved files before stopping a sibling session. If a different window closes the editor, choose **Reopen** to recover the local view or **Save or discard…** to review those changes. Unchecked terminal close commands cannot remove a native surface.
+The application registers `tuty-editor` through the `tuty-extension` host contract. The server persists the surface and its placement. Open documents, selections, previews and language services belong to the live GUI. Save edits before restarting the app. A checked close asks about unsaved files before stopping a sibling session. If a different window closes the editor, **Reopen** restores the local view to its workspace. **Review changes…** opens the same editor in a dialog even after another client has removed the workspace. Copy your edits there or choose **Save or discard…**. A save conflict leaves the dialog open with the error and the draft. Unchecked terminal close commands cannot remove a native surface.
 
 | Task | Control |
 | --- | --- |
