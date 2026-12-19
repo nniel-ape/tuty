@@ -34,10 +34,56 @@ impl Source {
             .replace("\r\n", "\n")
     }
 
+    fn restore_endings(&self, text: &str) -> String {
+        if !self
+            .original
+            .split_inclusive('\n')
+            .any(|s| s.ends_with('\n') && !s.ends_with("\r\n"))
+        {
+            return text.replace('\n', "\r\n");
+        }
+        let endings: Vec<_> = self
+            .original
+            .split_inclusive('\n')
+            .map(|s| s.ends_with("\r\n"))
+            .collect();
+        // Only mixed files need alignment. Preserve the old ending on replacements
+        // and use the surrounding convention for newly inserted lines.
+        let old = self.text();
+        let before: Vec<_> = old.split_inclusive('\n').collect();
+        let after: Vec<_> = text.split_inclusive('\n').collect();
+        let changes = similar::capture_diff_slices_deadline(
+            similar::Algorithm::Myers,
+            &before,
+            &after,
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(300)),
+        );
+        let mut result = String::with_capacity(text.len());
+        for change in changes {
+            let replaced = change.old_range();
+            for (offset, line) in after[change.new_range()].iter().enumerate() {
+                let original = if offset < replaced.len() {
+                    replaced.start + offset
+                } else {
+                    replaced.end.saturating_sub(1)
+                };
+                if let Some(content) = line.strip_suffix('\n')
+                    && endings.get(original) == Some(&true)
+                {
+                    result.push_str(content);
+                    result.push_str("\r\n");
+                } else {
+                    result.push_str(line);
+                }
+            }
+        }
+        result
+    }
+
     /// Keep the previous snapshot on failure so a retry still checks for conflicts.
     pub fn save(&self, mut text: String) -> Result<Self> {
         if self.original.contains("\r\n") {
-            text = text.replace('\n', "\r\n");
+            text = self.restore_endings(&text);
         }
         if self.original.starts_with('\u{feff}') {
             text.insert(0, '\u{feff}');
@@ -123,6 +169,20 @@ pub(super) fn language(path: &Path) -> &'static str {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn mixed_line_endings_survive_edits_and_insertions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes");
+        std::fs::write(&path, "a\r\nb\nc\n").unwrap();
+        let source = Source::read(path.clone(), dir.path()).unwrap();
+        let saved = source.save("a\nb\nchanged\n".into()).unwrap();
+        assert_eq!(saved.original.as_ref(), "a\r\nb\nchanged\n");
+        let saved = saved.save("new\na\nb\nchanged\n".into()).unwrap();
+        assert!(saved.original.ends_with("a\r\nb\nchanged\n"));
+        let saved = saved.save("b\nchanged\n".into()).unwrap();
+        assert_eq!(saved.original.as_ref(), "b\nchanged\n");
+    }
 
     #[test]
     fn save_preserves_executable_bit_bom_and_crlf_and_rejects_external_edits() {
