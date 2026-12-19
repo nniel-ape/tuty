@@ -76,6 +76,10 @@ pub(super) struct LineHistory {
     pub replay: Option<Replay>,
     deleted: String,
     undone: String,
+    // Row boundaries moved since the on-disk snapshot. A save can finish
+    // while the user is still editing, so it only consumes its own prefix.
+    shifts: Vec<(usize, usize)>,
+    saving_through: usize,
 }
 
 impl LineHistory {
@@ -93,18 +97,63 @@ impl LineHistory {
         // GPUI Kit 1.0 reports committed IME text as a single whole-buffer
         // replacement. Exclude the unchanged tail from the replaced rows.
         // Ordinary edits and replay already have their exact ranges.
-        let tail = if matches!(endings, Endings::Mixed(_))
-            && self.replay.is_none()
+        let whole = self.replay.is_none()
             && old_end != new_end
             && edit.start_byte == 0
             && edit.old_end_byte == before.len()
-            && edit.new_end_byte == after.len()
-        {
+            && edit.new_end_byte == after.len();
+        let tail = if whole {
             unchanged_tail(before, after, cursor())
         } else {
             0
         };
-        self.edit(endings, start, old_end - tail, new_end - tail);
+        let old_end = old_end - tail;
+        let new_end = new_end - tail;
+        if old_end != new_end {
+            // Inserting a newline midway through a line leaves the start of
+            // that line in place. Inserting at column zero shifts it too.
+            let keep_start =
+                usize::from(!whole && old_end < new_end && edit.old_end_position.column > 0);
+            self.shift(old_end + keep_start, new_end + keep_start);
+        }
+        self.edit(endings, start, old_end, new_end);
+    }
+
+    fn shift(&mut self, from: usize, to: usize) {
+        // Undoing a deletion restores all the original rows. Do not fold a
+        // change into an earlier edit already captured by an in-flight save.
+        if self.shifts.len() > self.saving_through && self.shifts.last() == Some(&(to, from)) {
+            self.shifts.pop();
+        } else {
+            self.shifts.push((from, to));
+        }
+    }
+
+    pub fn begin_save(&mut self) {
+        self.saving_through = self.shifts.len();
+    }
+
+    pub fn finish_save(&mut self, success: bool) {
+        if success {
+            self.shifts.drain(..self.saving_through);
+        }
+        self.saving_through = 0;
+    }
+
+    pub fn clear_shifts(&mut self) {
+        self.shifts.clear();
+    }
+
+    /// Convert a zero-based disk row to its current buffer row. Deleted
+    /// sections resolve to the nearest surviving row at the edit boundary.
+    pub fn buffer_row(&self, row: usize) -> usize {
+        self.shifts.iter().fold(row, |row, &(before, after)| {
+            if row >= before {
+                after + (row - before)
+            } else {
+                row.min(after)
+            }
+        })
     }
 
     fn edit(&mut self, endings: &mut Endings, start: usize, old_end: usize, new_end: usize) {
@@ -295,6 +344,24 @@ pub(super) fn language(path: &Path) -> &'static str {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn disk_locations_follow_inserts_deletions_and_in_flight_saves() {
+        let mut history = LineHistory::default();
+        history.shift(0, 3);
+        assert_eq!(history.buffer_row(2), 5);
+        history.shift(5, 3);
+        history.shift(3, 5);
+        assert_eq!(history.buffer_row(0), 3);
+        history.begin_save();
+        history.shift(5, 3);
+        assert_eq!(history.buffer_row(2), 3);
+        assert_eq!(history.buffer_row(3), 4);
+        history.finish_save(true);
+        assert_eq!(history.buffer_row(1), 1);
+        assert_eq!(history.buffer_row(4), 3);
+        assert_eq!(history.buffer_row(8), 6);
+    }
 
     #[test]
     fn mixed_line_endings_survive_edits_and_insertions() {

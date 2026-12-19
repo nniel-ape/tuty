@@ -431,6 +431,9 @@ impl Editor {
                     binding.change(&input, &buffer.committed, buffer.saving, cx);
                 }
                 let dirty = buffer.modified();
+                if !dirty && !buffer.saving {
+                    buffer.line_history.clear_shifts();
+                }
                 if dirty != buffer.dirty {
                     buffer.dirty = dirty;
                     view.changed(cx);
@@ -504,7 +507,12 @@ impl Editor {
             buffer.input.update(cx, |state, cx| {
                 let at = match target {
                     Target::Point(line, column) => Position::new(
-                        line.saturating_sub(1)
+                        buffer
+                            .line_history
+                            .buffer_row(
+                                line.saturating_sub(1)
+                                    .min(buffer.saved.lines_len().saturating_sub(1)),
+                            )
                             .min(state.text().lines_len().saturating_sub(1))
                             as u32,
                         column.saturating_sub(1).min(u32::MAX as usize) as u32,
@@ -532,6 +540,7 @@ impl Editor {
             return Task::ready(false);
         };
         let snapshot = buffer.committed.clone();
+        buffer.line_history.begin_save();
         let data = snapshot.clone();
         let source = buffer.source.clone();
         let endings = buffer.endings.clone();
@@ -553,6 +562,7 @@ impl Editor {
                     return false;
                 };
                 buffer.saving = false;
+                buffer.line_history.finish_save(result.is_ok());
                 if let Some(binding) = &mut buffer.lsp {
                     binding.finish_save(&buffer.input, &buffer.committed, result.is_ok(), cx);
                 }
@@ -561,6 +571,9 @@ impl Editor {
                         buffer.source = source;
                         buffer.saved = snapshot;
                         buffer.dirty = buffer.modified();
+                        if !buffer.dirty {
+                            buffer.line_history.clear_shifts();
+                        }
                     }
                     Err(error) => {
                         view.error = Some(format!(
