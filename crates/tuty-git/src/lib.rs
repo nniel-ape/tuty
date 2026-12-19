@@ -1,13 +1,17 @@
-//! Native Git viewer. The view owns browsing state, while one worker owns
-//! the lifetime of Git subprocesses for this surface.
+//! Native Git extension. Views own browsing state and commit drafts.
 pub mod repository;
 mod view;
 mod worker;
+mod writes;
+pub use writes::drain_writes;
 
 use anyhow::Result;
 use gpui_kit::{
     assets::IconName,
-    component::diff::{DiffFile, DiffMode, DiffSide, DiffState},
+    component::{
+        diff::{DiffFile, DiffMode, DiffSide, DiffState},
+        input::InputState,
+    },
     *,
 };
 use repository::{Area, Change, Details, History, Repository};
@@ -99,6 +103,10 @@ pub struct Git {
     worker: Option<Worker>,
     pending: Option<(Request, Task<()>)>,
     repo: Option<Arc<Repository>>,
+    draft: Option<Entity<InputState>>,
+    write_feedback: Option<(bool, String)>,
+    seen_write: u64,
+    shown: bool,
     lazygit: Option<String>,
     log: Option<Log>,
     commits: UniformListScrollHandle,
@@ -126,6 +134,31 @@ impl Extension for Git {
     const TITLE: &'static str = "Git";
     const ICON: IconName = IconName::GitBranch;
     const COMMANDS: &'static [Command] = &[
+        Command {
+            id: "git-stage",
+            title: "Stage selected file",
+            shortcut: "cmd-alt-shift-s",
+        },
+        Command {
+            id: "git-unstage",
+            title: "Unstage selected file",
+            shortcut: "cmd-alt-shift-u",
+        },
+        Command {
+            id: "git-commit",
+            title: "Commit staged changes",
+            shortcut: "cmd-alt-shift-c",
+        },
+        Command {
+            id: "git-pull",
+            title: "Pull from upstream",
+            shortcut: "cmd-alt-shift-p",
+        },
+        Command {
+            id: "git-push",
+            title: "Push to upstream",
+            shortcut: "cmd-alt-shift-h",
+        },
         Command {
             id: "history",
             title: "Toggle commit history",
@@ -183,6 +216,10 @@ impl Extension for Git {
             worker: None,
             pending: None,
             repo: None,
+            draft: None,
+            write_feedback: None,
+            seen_write: 0,
+            shown: true,
             lazygit: None,
             log: None,
             commits: UniformListScrollHandle::new(),
@@ -197,11 +234,13 @@ impl Extension for Git {
             sidebar: None,
             error: None,
         };
+        writes::observe(cx);
         view.refresh(cx);
         view
     }
 
     fn visible(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.shown = shown;
         if shown {
             self.refresh(cx);
         } else {
@@ -210,10 +249,13 @@ impl Extension for Git {
         }
     }
 
-    fn available(&self, command: &str, _: &App) -> bool {
+    fn available(&self, command: &str, cx: &App) -> bool {
         match command {
             "refresh" | "files" | "history" => true,
             "lazygit" => self.repo.is_some(),
+            "git-stage" | "git-unstage" | "git-commit" | "git-pull" | "git-push" => {
+                self.write_available(command, cx)
+            }
             "next" | "previous" | "mode" => self.diff.is_some(),
             "open" => {
                 !self.loading(Request::Refresh)
@@ -231,6 +273,9 @@ impl Extension for Git {
             return;
         }
         match id {
+            "git-stage" | "git-unstage" | "git-commit" | "git-pull" | "git-push" => {
+                self.write_command(id, window, cx);
+            }
             "history" => {
                 self.focus.focus(window, cx);
                 self.sidebar = self.log.is_none().then_some(true);
@@ -368,6 +413,7 @@ impl Git {
 
     fn refresh_list(&mut self, limit: Option<usize>, cx: &mut Context<Self>) {
         let project = self.project.clone();
+        let write_revision = writes::revision(cx);
         self.request(
             Request::Refresh,
             async move {
@@ -378,7 +424,13 @@ impl Git {
                 };
                 Ok((Arc::new(repo), history, files, lazygit()))
             },
-            |view, (repo, history, files, lazygit), cx| {
+            move |view, (repo, history, files, lazygit), cx| {
+                if writes::publish(view, &repo, cx)
+                    .is_some_and(|revision| revision > write_revision)
+                {
+                    view.refresh_list(limit, cx);
+                    return;
+                }
                 view.lazygit = lazygit;
                 if let Some(history) = history {
                     let active = view

@@ -323,3 +323,186 @@ async fn original_rename_locations_follow_both_diffs_even_when_similarity_is_los
         );
     }
 }
+
+#[tokio::test]
+async fn commit_uses_the_index_and_rejects_stale_staged_contents() {
+    use tuty_git::repository::Operation;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root);
+    fs::write(root.join("note"), "original\n").unwrap();
+    git(root, &["add", "note"]);
+    commit(root, "Initial");
+    fs::write(root.join("note"), "staged once\n").unwrap();
+    let repo = Repository::open(root).await.unwrap();
+    repo.apply(Operation::Stage(
+        file(&repo, Area::Worktree, "note").clone(),
+    ))
+    .await
+    .unwrap();
+    let repo = Repository::open(root).await.unwrap();
+    fs::write(root.join("note"), "staged twice\n").unwrap();
+    git(root, &["add", "note"]);
+    assert!(
+        repo.apply(Operation::Commit("Stale".into()))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Staged changes changed")
+    );
+
+    let repo = Repository::open(root).await.unwrap();
+    fs::write(root.join("note"), "unstaged\n").unwrap();
+    fs::write(root.join("other"), "untracked\n").unwrap();
+    repo.apply(Operation::Commit("Reviewed index".into()))
+        .await
+        .unwrap();
+    assert_eq!(git(root, &["show", "HEAD:note"]), "staged twice");
+    assert_eq!(git(root, &["diff", "--name-only"]), "note");
+    assert_eq!(git(root, &["ls-files"]), "note");
+}
+
+#[tokio::test]
+async fn unstage_rename_and_stage_file_to_directory_only_touch_selected_entries() {
+    use tuty_git::repository::Operation;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root);
+    fs::write(root.join("old"), "original\n").unwrap();
+    git(root, &["add", "old"]);
+    commit(root, "Initial");
+    git(root, &["mv", "old", "new"]);
+    let repo = Repository::open(root).await.unwrap();
+    repo.apply(Operation::Unstage(file(&repo, Area::Index, "new").clone()))
+        .await
+        .unwrap();
+    assert_eq!(git(root, &["ls-files"]), "old");
+    assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "");
+
+    fs::create_dir(root.join("old")).unwrap();
+    fs::write(root.join("old/child"), "keep unstaged\n").unwrap();
+    let repo = Repository::open(root).await.unwrap();
+    repo.apply(Operation::Stage(file(&repo, Area::Worktree, "old").clone()))
+        .await
+        .unwrap();
+    assert_eq!(git(root, &["diff", "--cached", "--name-status"]), "D\told");
+    assert_eq!(
+        git(root, &["ls-files", "--others", "--exclude-standard"]),
+        "new\nold/child"
+    );
+}
+
+#[tokio::test]
+async fn pull_protects_ignored_files_and_push_updates_only_the_configured_branch() {
+    use tuty_git::repository::Operation;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let local = root.join("local");
+    let other = root.join("other");
+    let remote = root.join("remote.git");
+    git(
+        root,
+        &["init", "--bare", "-b", "main", remote.to_str().unwrap()],
+    );
+    git(
+        root,
+        &["clone", remote.to_str().unwrap(), local.to_str().unwrap()],
+    );
+    setup(&local);
+    fs::write(local.join(".gitignore"), "private\n").unwrap();
+    git(&local, &["add", ".gitignore"]);
+    commit(&local, "Initial");
+    git(&local, &["push", "-u", "origin", "HEAD:main"]);
+    git(
+        root,
+        &["clone", remote.to_str().unwrap(), other.to_str().unwrap()],
+    );
+    setup(&other);
+    fs::write(other.join("private"), "upstream\n").unwrap();
+    git(&other, &["add", "-f", "private"]);
+    commit(&other, "Remote change");
+    git(&other, &["push", "origin", "main"]);
+    fs::write(local.join("private"), "local content\n").unwrap();
+    let base = git(&local, &["rev-parse", "HEAD"]);
+    let repo = Repository::open(&local).await.unwrap();
+    assert!(repo.apply(Operation::Pull).await.is_err());
+    assert_eq!(git(&local, &["rev-parse", "HEAD"]), base);
+    assert_eq!(
+        fs::read_to_string(local.join("private")).unwrap(),
+        "local content\n"
+    );
+
+    fs::remove_file(local.join("private")).unwrap();
+    git(&local, &["config", "branch.main.mergeOptions", "--squash"]);
+    Repository::open(&local)
+        .await
+        .unwrap()
+        .apply(Operation::Pull)
+        .await
+        .unwrap();
+    assert_eq!(
+        git(&local, &["rev-parse", "HEAD"]),
+        git(&other, &["rev-parse", "HEAD"])
+    );
+    git(&local, &["branch", "topic"]);
+    fs::write(local.join("local"), "push me\n").unwrap();
+    git(&local, &["add", "local"]);
+    commit(&local, "Local change");
+    git(&local, &["tag", "-a", "local-tag", "-m", "Local tag"]);
+    git(&local, &["config", "push.followTags", "true"]);
+    Repository::open(&local)
+        .await
+        .unwrap()
+        .apply(Operation::Push)
+        .await
+        .unwrap();
+    assert_eq!(
+        git(&remote, &["for-each-ref", "--format=%(refname)"]),
+        "refs/heads/main"
+    );
+    assert_eq!(
+        git(&remote, &["rev-parse", "main"]),
+        git(&local, &["rev-parse", "HEAD"])
+    );
+
+    fs::write(other.join("other"), "diverge\n").unwrap();
+    git(&other, &["add", "other"]);
+    commit(&other, "Diverge");
+    git(&other, &["push", "--force", "origin", "main"]);
+    let local_head = git(&local, &["rev-parse", "HEAD"]);
+    assert!(
+        Repository::open(&local)
+            .await
+            .unwrap()
+            .apply(Operation::Pull)
+            .await
+            .is_err()
+    );
+    assert_eq!(git(&local, &["rev-parse", "HEAD"]), local_head);
+    assert_eq!(git(&local, &["status", "--porcelain"]), "");
+}
+
+#[tokio::test]
+async fn staging_an_embedded_repository_reports_its_limitation() {
+    use tuty_git::repository::Operation;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root);
+    let nested = root.join("inner");
+    fs::create_dir(&nested).unwrap();
+    setup(&nested);
+    fs::write(nested.join("note"), "nested\n").unwrap();
+    git(&nested, &["add", "note"]);
+    commit(&nested, "Nested");
+    let repo = Repository::open(root).await.unwrap();
+    let change = file(&repo, Area::Worktree, "inner");
+    let error = repo
+        .apply(Operation::Stage(change.clone()))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("embedded repository"),
+        "{error:#}"
+    );
+    assert!(git(root, &["ls-files"]).is_empty());
+}

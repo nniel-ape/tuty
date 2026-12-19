@@ -1,5 +1,5 @@
 //! Parse Git's machine-readable records. Never round-trip paths through UI text.
-use super::{Area, Change, Commit, Head};
+use super::{Area, Change, Commit, Head, IndexEntry};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::OsStr,
@@ -60,6 +60,7 @@ pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
                     path: path(line.strip_prefix(b"? ").context("Invalid untracked path")?)?,
                     original: None,
                     kind: '?',
+                    index: None,
                     area: Area::Worktree,
                 });
                 continue;
@@ -80,6 +81,7 @@ pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
                 path: file,
                 original: None,
                 kind: 'U',
+                index: None,
                 area: Area::Conflict,
             });
             continue;
@@ -99,6 +101,16 @@ pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
                         None
                     },
                     kind: char::from(code),
+                    index: if area == Area::Index {
+                        Some(IndexEntry {
+                            head_mode: std::str::from_utf8(row[3])?.into(),
+                            index_mode: std::str::from_utf8(row[4])?.into(),
+                            head_oid: oid(row[6])?,
+                            index_oid: oid(row[7])?,
+                        })
+                    } else {
+                        None
+                    },
                     area,
                 });
             }
@@ -150,6 +162,7 @@ pub(super) fn committed(id: &str, bytes: &[u8]) -> Result<Vec<Change>> {
             path: next()?,
             original,
             kind,
+            index: None,
             area: Area::Commit(id.into()),
         });
     }

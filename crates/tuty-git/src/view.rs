@@ -8,6 +8,7 @@ use gpui_kit::{
         ActiveTheme, Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
         diff::{Diff, DiffHoverHighlight, DiffMode},
+        input::Input,
     },
     prelude::FluentBuilder,
     *,
@@ -156,6 +157,67 @@ impl Git {
                 .when(self.width > 500., |button| button.label("Lazygit")),
             )
             .child(self.button("refresh", IconName::RefreshCw, "Refresh repository  ⌘R", cx))
+    }
+
+    fn operations(&self, cx: &Context<Self>) -> Div {
+        let action = |id, label| {
+            Button::new(id)
+                .xsmall()
+                .label(label)
+                .disabled(!self.available(id, cx))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.handle(Intent::Command(id), window, cx)
+                }))
+        };
+        let target = self
+            .repo
+            .as_ref()
+            .and_then(|repo| repo.push_target.as_ref());
+        bar(cx)
+            .child(action("git-stage", "Stage"))
+            .child(action("git-unstage", "Unstage"))
+            .child(action("git-commit", "Commit…"))
+            .child(action("git-pull", "Pull"))
+            .child(action("git-push", "Push"))
+            .when_some(target, |d, target| {
+                let label = format!("{}/{}", target.remote, target.branch);
+                d.child(
+                    div()
+                        .id("git-target")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(label.clone())
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .child(label),
+                )
+            })
+    }
+
+    fn commit_form(&self, cx: &Context<Self>) -> Option<Div> {
+        let draft = self.draft.as_ref()?;
+        let enabled = self.available("git-commit", cx) && !draft.read(cx).value().trim().is_empty();
+        Some(
+            bar(cx)
+                .child(
+                    div()
+                        .id("git-message")
+                        .test_support()
+                        .role(Role::Group)
+                        .aria_label("Commit message")
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(draft).small().disabled(self.writing(cx))),
+                )
+                .child(
+                    Button::new("git-submit")
+                        .xsmall()
+                        .label("Commit staged")
+                        .disabled(!enabled)
+                        .on_click(cx.listener(|view, _, _, cx| view.submit_commit(cx))),
+                ),
+        )
     }
 
     fn file_row(&self, row: usize, cx: &Context<Self>) -> Option<AnyElement> {
@@ -650,6 +712,42 @@ impl Render for Git {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .child(self.header(cx))
+            .when(self.repo.is_some() && self.log.is_none(), |d| {
+                d.child(self.operations(cx)).children(self.commit_form(cx))
+            })
+            .when(self.writing(cx), |d| {
+                d.child(
+                    div()
+                        .id("git-writing")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label("Git operation in progress")
+                        .px_2()
+                        .text_xs()
+                        .child("Git operation in progress…"),
+                )
+            })
+            .when_some(self.write_feedback.as_ref(), |d, (error, message)| {
+                d.child(
+                    div()
+                        .id("git-result")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(message.clone())
+                        .max_h(px(94.))
+                        .flex_shrink_0()
+                        .overflow_y_scroll()
+                        .px_2()
+                        .py_1()
+                        .text_sm()
+                        .text_color(if *error {
+                            theme.danger
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(message.clone()),
+                )
+            })
             .when_some(self.error.as_ref(), |d, error| {
                 d.child(
                     div()

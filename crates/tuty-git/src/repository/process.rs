@@ -16,6 +16,7 @@ use tokio::{
 pub(super) enum Mode {
     Read,
     Untracked,
+    Write,
 }
 
 struct Group(Child);
@@ -62,16 +63,24 @@ pub(super) async fn run(
             "-c",
             "core.quotePath=false",
         ])
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
+    if mode == Mode::Write {
+        command
+            .args(["-c", "credential.interactive=false", "-c", "core.askPass="])
+            .env_remove("GIT_ASKPASS")
+            .env_remove("SSH_ASKPASS")
+            .env("SSH_ASKPASS_REQUIRE", "never");
+    }
+    command.args(args);
     let mut child = Group(command.spawn().context("Start Git")?);
     let stdout = child.0.stdout.take().context("Missing Git output")?;
     let stderr = child.0.stderr.take().context("Missing Git diagnostics")?;
-    let (status, out, err) = timeout(Duration::from_secs(20), async {
+    let deadline = if mode == Mode::Write { 300 } else { 20 };
+    let (status, out, err) = timeout(Duration::from_secs(deadline), async {
         // Keep the child ID reserved until helpers have closed both pipes.
         // On cancellation the entire process group can still be stopped.
         let (out, err) = tokio::try_join!(capture(stdout, LIMIT), capture(stderr, 64 * 1024),)?;
@@ -79,7 +88,11 @@ pub(super) async fn run(
         Ok::<_, io::Error>((status, out, err))
     })
     .await
-    .context("Git timed out")??;
+    .context(if mode == Mode::Write {
+        "Git timed out. Check the refreshed repository and remote before retrying."
+    } else {
+        "Git timed out"
+    })??;
     if !(status.success() || mode == Mode::Untracked && status.code() == Some(1)) {
         let message = if err.is_empty() { &out } else { &err };
         let details = String::from_utf8_lossy(message);
@@ -88,7 +101,7 @@ pub(super) async fn run(
         bail!("{}", details.chars().take(2048).collect::<String>());
     }
     ensure!(
-        out.len() <= LIMIT,
+        mode == Mode::Write || out.len() <= LIMIT,
         "Git output exceeds the 8 MiB viewer limit"
     );
     Ok(out)

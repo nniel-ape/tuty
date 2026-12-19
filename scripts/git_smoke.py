@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the native Git surface and Editor on a private macOS workspace."""
 import argparse
+import fcntl
 import os
 import shutil
 import subprocess
@@ -37,6 +38,7 @@ def controlled_window(root):
 for arg in "$@"; do
     case "$arg" in
         status) gate=status;;
+        fetch) gate=fetch;;
         --unified=0) gate=location;;
         *) continue;;
     esac
@@ -145,9 +147,171 @@ def lazygit_workflow(root, wire, window):
     print("Lazygit in its own Tuty tab staged, unstaged, committed, pushed, fetched, pulled and switched branches.")
 
 
+def native_write_workflow(root, wire, window):
+    project, remote = root / "Native", root / "native-remote.git"
+    project.mkdir()
+    setup(project)
+    git(root, "init", "--bare", "-b", "main", str(remote))
+    git(project, "remote", "add", "origin", str(remote))
+    (project / "notes").write_text("initial\n")
+    git(project, "add", "notes")
+    git(project, "commit", "-qm", "Initial")
+    git(project, "push", "-u", "origin", "main")
+    git(project, "branch", "topic")
+    (project / "notes").write_text("native change\n")
+    workspace = wire.request("layout", {"action": "create_workspace", "root": str(project)})["value"]["tree"]["active"]
+    command = window.command
+
+    def shown(name):
+        return command(f"find id:{name}")["elements"]
+
+    def tree():
+        return wire.request("tree", {"revision": None})["value"]
+
+    def result(message):
+        return any(message in row["label"] for row in shown("git-result")) and not shown("git-loading")
+
+    shell = until(lambda: next((s["id"] for s in tree()["surfaces"]
+                                if s.get("session") and Path(s["directory"]).resolve() == project.resolve()), None))
+    until(lambda: shown(f"pane-{shell}") and shown("terminal") and not shown("switching-terminal"))
+    command("key cmd-alt-g")
+    until(lambda: shown("git-path") and shown("git-path")[0]["label"] == "notes" and not shown("git-loading"))
+    for action, message, staged in [("stage", "File staged", "notes"),
+                                    ("unstage", "File unstaged", ""),
+                                    ("stage", "File staged", "notes")]:
+        command(f"click id:git-{action}")
+        until(lambda: result(message))
+        assert git(project, "diff", "--cached", "--name-only") == staged
+
+    hooks = project / ".git/hooks"
+    git(project, "config", "core.hooksPath", str(hooks))
+    hook = hooks / "pre-commit"
+    hook.write_text("#!/bin/sh\necho 'Expected hook rejection' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    command("click id:git-commit")
+    until(lambda: shown("git-message"))
+    command("type delay=2 Native commit")
+    command("click id:git-submit")
+    until(lambda: result("Expected hook rejection"))
+    assert any(e["value"] == "Native commit" for e in
+               command("find role:textinput within=git-message")["elements"])
+
+    # Exercise an accepted write while the initiating view is gone.
+    gate, ready = root / "hold-commit", root / "hook-ready"
+
+    def gate_hook(exit_code):
+        ready.unlink(missing_ok=True)
+        gate.touch()
+        hook.write_text(f"""#!/bin/sh
+touch "{ready}"
+n=0
+while test -e "{gate}" && test "$n" -lt 900; do
+    sleep .02
+    n=$((n + 1))
+done
+test ! -e "{gate}" || exit 1
+[ {exit_code} -eq 0 ] || echo 'Delayed hook rejection' >&2
+exit {exit_code}
+""")
+
+    gate_hook(1)
+    command("click id:git-submit")
+    until(ready.exists)
+    active = next(w for w in tree()["tree"]["workspaces"] if w["id"] == workspace)
+    tab = next(t for t in active["overlay"] if t["id"] == active["overlay_tab"])
+    command(f"click id:close-tab-{tab['id']}")
+    until(lambda: not any(s["id"] == tab["left"] for s in tree()["surfaces"])
+          and not shown("git") and shown("terminal"))
+    command("key cmd-alt-g")
+    until(lambda: shown("git-writing"))
+    gate.unlink()
+    until(lambda: result("Delayed hook rejection"))
+    command("click id:git-commit")
+    assert until(lambda: any(e["value"] == "Native commit" for e in
+                             command("find role:textinput within=git-message")["elements"]))
+
+    # Tuty CLI creates windows in separate processes. Attach another driver
+    # to the same server and check the repository lock and completion refresh.
+    second_root = root / "second"
+    second_root.mkdir()
+    (second_root / "control.sock").symlink_to(root / "control.sock")
+    second = Window(second_root, None)
+    try:
+        assert window.process.pid != second.process.pid
+        second_shown = lambda name: second.command(f"find id:{name}")["elements"]
+        until(lambda: second_shown("git-path"))
+        (project / "other").write_text("untracked during commit\n")
+        second.command("key cmd-r")
+        until(lambda: second_shown("git-file-1") and not second_shown("git-loading"))
+        second.command("click id:git-file-0")
+        until(lambda: any(row["label"] == "other" for row in second_shown("git-path")))
+        gate_hook(0)
+        command("click id:git-submit")
+        until(ready.exists)
+        second.command("click id:git-stage")
+        until(lambda: any("Another Tuty window" in row["label"] for row in second_shown("git-result")))
+        assert git(project, "diff", "--cached", "--name-only") == "notes"
+        gate.unlink()
+        until(lambda: result("Commit created"))
+        until(lambda: not second_shown("git-file-1") and not second_shown("git-loading"))
+        assert git(project, "log", "-1", "--format=%s") == "Native commit"
+        assert git(project, "status", "--porcelain") == "?? other"
+    finally:
+        gate.unlink(missing_ok=True)
+        second.close()
+    command("click id:git-push")
+    until(lambda: result("Push complete"))
+    assert git(project, "rev-parse", "HEAD") == git(remote, "rev-parse", "main")
+
+    (root / "fetch").touch()
+    command("click id:git-pull")
+    until((root / "fetch.waiting").exists)
+    git(project, "switch", "topic")
+    (root / "fetch").unlink()
+    until(lambda: result("active branch changed"))
+    assert git(project, "branch", "--show-current") == "topic"
+    print("Native Git staged, unstaged, retained a rejected draft, recovered a rejected commit after closing the tab, synchronized two processes, pushed and rejected a stale pull.")
+
+    # Normal app exit must keep the advisory lease until the accepted Git
+    # command has actually finished, even after the last window closes.
+    git(project, "add", "other")
+    command("click id:refresh")
+    until(lambda: any(row["label"] == "Staged · other" for row in shown("git-file-0"))
+          and not shown("git-loading"))
+    command("click id:git-commit")
+    command("type delay=2 Commit during quit")
+    gate_hook(0)
+    command("click id:git-submit")
+    until(ready.exists)
+
+    def lease_is_held():
+        with (project / ".git/tuty-write.lock").open("rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
+
+    try:
+        assert lease_is_held()
+        command("key cmd-q", allow_disconnect=True)
+        until(lambda: window.process.poll() is not None
+              or not (command("windows", allow_disconnect=True) or {}).get("windows"))
+        assert window.process.poll() is None, "Tuty exited while its Git hook was still running"
+        assert lease_is_held(), "Tuty released the repository lease during normal quit"
+    finally:
+        gate.unlink(missing_ok=True)
+    assert window.process.wait(timeout=8) == 0
+    assert git(project, "log", "-1", "--format=%s") == "Commit during quit"
+    assert not lease_is_held()
+    print("Normal quit waited for the accepted commit and released the lease after it finished.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lazygit", action="store_true", help="exercise the installed Lazygit in a Tuty tab")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--lazygit", action="store_true", help="exercise the installed Lazygit in a Tuty tab")
+    mode.add_argument("--native-writes", action="store_true", help="run only the native write workflow")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="tuty-git-", dir="/tmp"))
     print(f"Git artifacts: {root}", flush=True)
@@ -209,6 +373,9 @@ def main():
         until(lambda: shown("terminal"))
         if args.lazygit:
             lazygit_workflow(root, wire, window)
+            return
+        if args.native_writes:
+            native_write_workflow(root, wire, window)
             return
         command("key cmd-alt-g")
         until(lambda: shown("git-error"))
@@ -434,6 +601,7 @@ def main():
         assert any(s["session"] == terminal["session"]["id"] for s in tree()["surfaces"])
         print("Git and Editor kept separate surfaces and returned to the same shell.")
         assert not regressions, regressions
+        native_write_workflow(root, wire, window)
     except Exception:
         if window and window.process.poll() is None:
             screenshot("failure")

@@ -27,6 +27,14 @@ impl Worker {
         Ok(Self(send))
     }
 
+    /// Accepted writes finish independently of the caller's reply channel.
+    pub fn submit(&self, work: impl Future<Output = ()> + Send + 'static) -> Result<()> {
+        self.0
+            .try_send(Box::pin(work))
+            .ok()
+            .context("Git worker unavailable")
+    }
+
     pub async fn run<T: Send + 'static>(
         &self,
         work: impl Future<Output = Result<T>> + Send + 'static,

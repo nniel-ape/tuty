@@ -1,5 +1,8 @@
-//! Read-only snapshots produced by Git on the view worker.
+//! Worktree snapshots and operations backed by the system Git.
+mod operations;
 mod parse;
+pub(crate) use operations::write_stamp;
+pub use operations::{Operation, PushTarget};
 mod process;
 use anyhow::{Context, Result, ensure};
 use gpui_kit::component::diff::{DiffFile, DiffSide};
@@ -35,6 +38,7 @@ pub struct Change {
     pub path: PathBuf,
     pub original: Option<PathBuf>,
     pub kind: char,
+    index: Option<IndexEntry>,
 }
 
 impl Change {
@@ -47,6 +51,14 @@ impl Change {
         }
         args.push(self.path.clone().into());
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexEntry {
+    head_mode: String,
+    index_mode: String,
+    head_oid: String,
+    index_oid: String,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +85,9 @@ pub struct Repository {
     pub root: PathBuf,
     pub head: Head,
     pub changes: Vec<Change>,
+    pub common_dir: PathBuf,
+    pub(crate) write_stamp: Option<std::time::SystemTime>,
+    pub push_target: Option<PushTarget>,
 }
 
 async fn status(root: &Path) -> Result<(Head, Vec<Change>)> {
@@ -101,9 +116,24 @@ impl Repository {
             bytes.strip_suffix(b"\n").unwrap_or(&bytes),
         ));
         ensure!(root.is_absolute(), "Git did not return a worktree");
+        let common = read(
+            &root,
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .await?;
+        let common_dir = PathBuf::from(OsStr::from_bytes(
+            common.strip_suffix(b"\n").unwrap_or(&common),
+        ))
+        .canonicalize()
+        .context("Resolve Git common directory")?;
+        let write_stamp = write_stamp(&common_dir);
         let (head, changes) = status(&root).await?;
+        let target = operations::target(&root, &head).await?;
         Ok(Self {
             root,
+            common_dir,
+            write_stamp,
+            push_target: target,
             head,
             changes,
         })

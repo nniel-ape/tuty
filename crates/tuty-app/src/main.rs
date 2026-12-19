@@ -35,8 +35,9 @@ fn background_test() -> bool {
 fn quit(cx: &mut App) {
     let writes = settings::drain_writes(cx);
     let servers = tuty_editor::shutdown_language_servers(cx);
+    let git = tuty_git::drain_writes(cx);
     cx.spawn(async move |cx| {
-        tokio::join!(writes, servers);
+        tokio::join!(writes, servers, git);
         #[cfg(target_os = "macos")]
         if termination::finish() {
             return;
