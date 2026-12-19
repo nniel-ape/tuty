@@ -44,9 +44,18 @@ The editor uses the native GPUI Kit 1.0.0 component (Apache-2.0) on the same GPU
 
 ## Git
 
-Show working tree changes, staged and unstaged diffs, history, a commit graph and commit details. Support branch listing, creation and switching, stage, unstage, commit, fetch, pull and push. Open a file at the relevant line in Editor from a working tree diff.
+**⌥⌘G** opens `tuty-git`, a separate native extension for the working tree containing the workspace root. Changes on disk and changes in the index have separate rows. Files with conflicts have their own group. Use trusted repositories. Tuty uses the Git executable on the GUI's PATH with your Git configuration, hooks and credential helpers. Commands run on a worker with terminal prompts disabled. A read has a 20 second deadline, a write has 120 seconds. Each read is limited to 8 MiB and a single patch to 50,000 lines.
 
-Use system Git with the user's configuration and authentication. Show command failures and refresh repository state after operations. Leave complex rebases and conflict resolution to external tools.
+| Task | Control |
+| --- | --- |
+| Refresh from disk | **⌘R**. The view also refreshes on reveal and preserves the viewport for an unchanged patch |
+| Browse changes | **⌘B** toggles the file list. Up and Down move the selection. **F7** and **⇧F7** navigate changes |
+| Switch between unified and split views | **⇧⌘D**. Use the diff toolbar for full context or line wrapping |
+| Open the working file | **⌘Enter** opens the file. Command-click or double-click a line to jump there. For staged changes, Tuty maps the selected line through any unstaged edits |
+
+Stage and Unstage operate on individual index entries, including both sides of a rename. Resolve conflicts in external tools. A commit reserves the worktree's `index.lock` and rechecks the staged paths, object IDs and modes before running Git. A concurrent writer sees a busy index. Git hooks operate on the reserved copy. A successful commit publishes that index. If a hook rejects the commit, the original index stays in place. Hook edits to working files can remain on disk.
+
+Switch and Pull refuse to overwrite ignored files. Pull fetches the configured upstream and permits only a fast-forward, with no automatic stash. Push targets a single branch without force, automatic tag publication or submodule pushes.
 
 ## Future extension runtimes
 
