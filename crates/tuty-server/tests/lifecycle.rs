@@ -71,6 +71,43 @@ fn wait_screen(
 fn text(screen: &tuty_protocol::Screen) -> String {
     screen.cells.iter().map(|c| c.text.as_str()).collect()
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resize_rejects_one_column_and_transfers_the_largest_screen() {
+    with_server(|path| {
+        let mut client = Client::connect(path).unwrap();
+        let id = create(&mut client, "/bin/cat", &[]).id;
+        client.request(Request::Attach { id }).unwrap();
+        let resize = |columns, rows| Request::Resize {
+            id,
+            size: Size {
+                columns,
+                rows,
+                ..Size::default()
+            },
+        };
+        assert!(client.request(resize(1, 24)).is_err());
+        client.request(resize(Size::MIN_COLUMNS, 2)).unwrap();
+        client
+            .request(Request::Input {
+                id,
+                input: Input::Text("界".into()),
+            })
+            .unwrap();
+        wait_screen(&mut client, id, |s| s.size.columns == 2 && s.cells[0].wide);
+        client
+            .request(resize(Size::MAX_COLUMNS, Size::MAX_ROWS))
+            .unwrap();
+        let screen = wait_screen(&mut client, id, |s| s.size.columns == Size::MAX_COLUMNS);
+        assert_eq!(
+            screen.cells.len(),
+            usize::from(Size::MAX_COLUMNS) * usize::from(Size::MAX_ROWS)
+        );
+        client.request(Request::Terminate { id }).unwrap();
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn process_survives_disconnect_and_replies_without_gui() {
     with_server(|path|{

@@ -7,7 +7,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
-use tuty_protocol::{MAX_FRAME, Request, Response, VERSION};
+use tuty_protocol::{MAX_REQUEST_FRAME, MAX_RESPONSE_FRAME, Request, Response, VERSION};
 use uuid::Uuid;
 
 pub struct Client {
@@ -87,13 +87,16 @@ impl Client {
     /// A failed operation is never replayed: the server might have accepted input.
     pub fn request(&mut self, request: Request) -> Result<Response> {
         let bytes = serde_json::to_vec(&request)?;
-        anyhow::ensure!(bytes.len() <= MAX_FRAME, "request too large");
+        anyhow::ensure!(bytes.len() <= MAX_REQUEST_FRAME, "request too large");
         self.socket.write_all(&(bytes.len() as u32).to_be_bytes())?;
         self.socket.write_all(&bytes)?;
         let mut len = [0; 4];
         self.socket.read_exact(&mut len)?;
         let len = u32::from_be_bytes(len) as usize;
-        anyhow::ensure!(len > 0 && len <= MAX_FRAME, "invalid response length");
+        anyhow::ensure!(
+            len > 0 && len <= MAX_RESPONSE_FRAME,
+            "invalid response length"
+        );
         let mut bytes = vec![0; len];
         self.socket.read_exact(&mut bytes)?;
         let response = serde_json::from_slice(&bytes)?;

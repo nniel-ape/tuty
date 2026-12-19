@@ -21,7 +21,8 @@ use tokio::{
 };
 use tuty_protocol::{
     CloseTarget, Create, ErrorCode, EventKind, EventTarget, Launch, LaunchInfo, Layout,
-    LayoutAction, MAX_FRAME, Request, Response, SessionId, Size, Status, SurfaceId, VERSION,
+    LayoutAction, MAX_REQUEST_FRAME, MAX_RESPONSE_FRAME, Request, Response, SessionId, Size,
+    Status, SurfaceId, VERSION,
 };
 use uuid::Uuid;
 use workspace::Store;
@@ -838,21 +839,21 @@ fn internal(error: impl std::fmt::Display) -> Failure {
 }
 async fn read_request(socket: &mut UnixStream) -> Result<Request> {
     let len = socket.read_u32().await? as usize;
-    anyhow::ensure!(len > 0 && len <= MAX_FRAME, "invalid frame length");
+    anyhow::ensure!(len > 0 && len <= MAX_REQUEST_FRAME, "invalid frame length");
     let mut bytes = vec![0; len];
     tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut bytes)).await??;
     Ok(serde_json::from_slice(&bytes)?)
 }
 async fn respond(socket: &mut UnixStream, mut response: Response) -> Result<()> {
     let mut bytes = serde_json::to_vec(&response)?;
-    if bytes.len() > MAX_FRAME
+    if bytes.len() > MAX_RESPONSE_FRAME
         && let Response::Screen(screen) = &mut response
         && !screen.color_sources.is_empty()
     {
         screen.color_sources.clear();
         bytes = serde_json::to_vec(&response)?;
     }
-    anyhow::ensure!(bytes.len() <= MAX_FRAME, "response too large");
+    anyhow::ensure!(bytes.len() <= MAX_RESPONSE_FRAME, "response too large");
     tokio::time::timeout(Duration::from_secs(5), async {
         socket.write_u32(bytes.len() as u32).await?;
         socket.write_all(&bytes).await

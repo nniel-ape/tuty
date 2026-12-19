@@ -533,18 +533,43 @@ mod tests {
     }
 
     #[test]
-    fn color_metadata_fits_a_large_screen_with_alternating_attributes() {
+    fn smallest_valid_screen_handles_a_wide_glyph() {
+        assert!(
+            !Size {
+                columns: 1,
+                ..Size::default()
+            }
+            .is_valid()
+        );
         let size = Size {
-            columns: 400,
-            rows: 180,
+            columns: Size::MIN_COLUMNS,
+            rows: 1,
             ..Size::default()
         };
+        assert!(size.is_valid());
         let mut terminal = Terminal::new(size);
-        terminal.advance(&b"\x1b[31mX\x1b[32mY".repeat(36_000));
+        terminal.advance("界".as_bytes());
         let screen = terminal.screen(0, Status::Running);
-        assert_eq!(screen.color_sources.len(), 144_000);
+        assert_eq!(screen.cells[0].text, "界");
+        assert!(screen.cells[1].spacer);
+    }
+
+    #[test]
+    fn largest_valid_screen_fits_one_response() {
+        let size = Size {
+            columns: Size::MAX_COLUMNS,
+            rows: Size::MAX_ROWS,
+            ..Size::default()
+        };
+        assert!(size.is_valid());
+        let cells = usize::from(size.columns) * usize::from(size.rows);
+        let mut terminal = Terminal::new(size);
+        terminal.advance(&b"\x1b[31mX\x1b[32mY".repeat(cells / 2));
+        let screen = terminal.screen(0, Status::Running);
+        assert_eq!(screen.color_sources.len(), cells * 2);
         let response = tuty_protocol::Response::Screen(screen);
-        assert!(serde_json::to_vec(&response).unwrap().len() <= tuty_protocol::MAX_FRAME);
+        let bytes = serde_json::to_vec(&response).unwrap().len();
+        assert!(bytes <= tuty_protocol::MAX_RESPONSE_FRAME, "{bytes} bytes");
     }
 
     #[test]

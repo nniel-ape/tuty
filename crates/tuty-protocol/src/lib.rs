@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 pub const VERSION: u32 = 6;
-pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+pub const MAX_REQUEST_FRAME: usize = 16 * 1024 * 1024;
+// A 500 × 300 screen needs about 26 MB with JSON cell attributes.
+pub const MAX_RESPONSE_FRAME: usize = 32 * 1024 * 1024;
 pub const MAX_INPUT: usize = 64 * 1024;
 
 macro_rules! identifier {
@@ -66,11 +68,14 @@ impl Default for Size {
     }
 }
 impl Size {
+    // A wide character and its spacer must fit on the same row.
+    pub const MIN_COLUMNS: u16 = 2;
+    pub const MAX_COLUMNS: u16 = 500;
+    pub const MAX_ROWS: u16 = 300;
+
     pub fn is_valid(&self) -> bool {
-        self.columns > 0
-            && self.rows > 0
-            && self.columns <= 500
-            && self.rows <= 300
+        (Self::MIN_COLUMNS..=Self::MAX_COLUMNS).contains(&self.columns)
+            && (1..=Self::MAX_ROWS).contains(&self.rows)
             && self.cell_width <= 256
             && self.cell_height <= 256
     }

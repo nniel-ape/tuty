@@ -725,8 +725,9 @@ impl TerminalView {
             self.font = Some((family.clone(), font_size, prefs.line_height));
         }
         let geometry = Size {
-            columns: ((bounds.size.width / self.cell_width).floor() as u16).clamp(1, 500),
-            rows: ((bounds.size.height / self.cell_height).floor() as u16).clamp(1, 300),
+            columns: ((bounds.size.width / self.cell_width).floor() as u16)
+                .clamp(Size::MIN_COLUMNS, Size::MAX_COLUMNS),
+            rows: ((bounds.size.height / self.cell_height).floor() as u16).clamp(1, Size::MAX_ROWS),
             cell_width: f32::from(self.cell_width).round() as u16,
             cell_height: f32::from(self.cell_height) as u16,
         };
