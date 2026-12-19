@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the native Git surface and Editor on a private macOS workspace."""
+import argparse
 import os
 import shutil
 import subprocess
@@ -56,12 +57,107 @@ exec "$TEST_GIT" "$@"
         return Window(root, None)
 
 
+def lazygit_workflow(root, wire, window):
+    """Drive the installed Lazygit through Tuty. Only the local remote is reachable."""
+    local = root / "with space"
+    remote = root / "remote.git"
+    local.mkdir()
+    setup(local)
+    git(root, "init", "--bare", "-b", "main", str(remote))
+    git(local, "remote", "add", "origin", str(remote))
+    (local / "notes").write_text("original\n")
+    git(local, "add", "notes")
+    git(local, "commit", "-qm", "Initial")
+    git(local, "push", "-u", "origin", "main")
+    git(local, "branch", "topic")
+    (local / "notes").write_text("local change\n")
+    # Keep both the workspace and the project path distinct from the first fixture.
+    layout = wire.request("layout", {"action": "create_workspace", "root": str(local)})["value"]
+    workspace = layout["tree"]["active"]
+    command = window.command
+
+    def shown(name):
+        return command(f"find id:{name}")["elements"]
+
+    def current():
+        return wire.request("tree", {"revision": None})["value"]
+
+    def tool_session():
+        state = current()
+        project = next(w for w in state["tree"]["workspaces"] if w["id"] == workspace)
+        tool = next((t for t in project["tabs"] if t["name"] == "Lazygit"), None)
+        if tool and project["active_tab"] == tool["id"]:
+            return next(s["session"] for s in state["surfaces"] if s["id"] == tool["focus"])
+
+    surface = until(lambda: next((s["id"] for s in current()["surfaces"]
+                                  if Path(s["directory"]).resolve() == local.resolve()
+                                  and s.get("session")), None))
+    until(lambda: shown(f"pane-{surface}") and shown("terminal") and not shown("switching-terminal"))
+    command("key cmd-alt-g")
+    until(lambda: shown("git-path") and shown("git-path")[0]["label"] == "notes")
+    command("click id:lazygit")
+    session = until(tool_session)
+
+    def contains(text):
+        return text in wire.request("session_text", {"id": session, "scroll_offset": 0})["value"]
+
+    until(lambda: shown("terminal") and contains("notes") and contains("main") and contains("local change"))
+    command("frame 3")
+    command(f"screenshot {root / 'lazygit'}.png")
+    command("key 2 space")
+    until(lambda: git(local, "diff", "--cached", "--name-only") == "notes")
+    command("key space")
+    until(lambda: git(local, "diff", "--cached", "--name-only") == "")
+    command("key space")
+    until(lambda: git(local, "diff", "--cached", "--name-only") == "notes")
+    command("key c")
+    until(lambda: contains("Commit summary"))
+    window.type("Commit from Tuty")
+    until(lambda: git(local, "log", "-1", "--format=%s") == "Commit from Tuty")
+    command("key shift-p")
+    until(lambda: git(remote, "show", "main:notes") == "local change")
+    other = root / "other"
+    git(root, "clone", "-q", str(remote), str(other))
+    (other / "notes").write_text("remote change\n")
+    git(other, "add", "notes")
+    git(other, "-c", "user.name=Other", "-c", "user.email=other@example.invalid",
+        "commit", "-qm", "Upstream update")
+    git(other, "push", "origin", "main")
+    command("key 2 f")
+    until(lambda: git(local, "show", "origin/main:notes") == "remote change")
+    assert (local / "notes").read_text() == "local change\n"
+    command("key p")
+    until(lambda: (local / "notes").read_text() == "remote change\n")
+    until(lambda: contains("Upstream") and contains("main ✓"))
+    command("key 3 down")
+    until(lambda: contains("Checkout:") and contains("(topic)"))
+    command("key space")
+    until(lambda: git(local, "branch", "--show-current") == "topic")
+    command("key cmd-alt-g")
+    until(lambda: shown("git-branch") and shown("git-branch")[0]["label"] == "topic")
+    print("Lazygit in its own Tuty tab staged, unstaged, committed, pushed, fetched, pulled and switched branches.")
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lazygit", action="store_true", help="exercise the installed Lazygit in a Tuty tab")
+    args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="tuty-git-", dir="/tmp"))
     print(f"Git artifacts: {root}", flush=True)
     project = root / "Project"
     project.mkdir()
     sock = root / "control.sock"
+    # Keep the optional TUI and all Git commands away from personal config and network remotes.
+    os.environ.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                      GIT_ALLOW_PROTOCOL="file", XDG_CONFIG_HOME=str(root / "config"),
+                      XDG_STATE_HOME=str(root / "state"), XDG_CACHE_HOME=str(root / "cache"))
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "LG_CONFIG_FILE"):
+        os.environ.pop(name, None)
+    if args.lazygit:
+        config = root / "config/lazygit"
+        config.mkdir(parents=True)
+        (config / "config.yml").write_text(
+            "git:\n  autoFetch: false\nupdate:\n  method: never\ndisableStartupPopups: true\n")
     server = subprocess.Popen([BIN / "tuty-server", "--socket", sock])
     window = wire = None
     try:
@@ -94,6 +190,9 @@ def main():
             command(f"screenshot {root / name}.png")
 
         until(lambda: shown("terminal"))
+        if args.lazygit:
+            lazygit_workflow(root, wire, window)
+            return
         command("key cmd-alt-g")
         until(lambda: shown("git-error"))
         screenshot("no-repo")
@@ -215,7 +314,7 @@ def main():
         if shown("project-editor") or not shown("terminal"):
             regressions.append("Late Git lookup stole terminal focus")
         layout("move", surface=extensions["git"], placement={"placement": "overlay"})
-        until(lambda: shown("git-diff") and not shown("git-loading"))
+        until(lambda: shown("git-diff") and not shown("terminal") and not shown("git-loading"))
         conflict = project / "conflict.txt"
         for branch, content in [("main", "base"), ("incoming", "theirs"), ("main", "ours")]:
             if content == "theirs":

@@ -73,6 +73,17 @@ impl Git {
 
     fn header(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
+        let branch = self.repo.as_ref().map_or_else(
+            || "Git".into(),
+            |repo| {
+                repo.head.name.clone().unwrap_or_else(|| {
+                    format!(
+                        "Detached at {}",
+                        repo.head.oid.as_ref().map_or("", |id| &id[..8])
+                    )
+                })
+            },
+        );
         bar(cx)
             .bg(theme.sidebar)
             .child(
@@ -91,17 +102,8 @@ impl Git {
                     .role(Role::Status)
                     .text_sm()
                     .truncate()
-                    .child(self.repo.as_ref().map_or_else(
-                        || "Git".into(),
-                        |repo| {
-                            repo.head.name.clone().unwrap_or_else(|| {
-                                format!(
-                                    "Detached at {}",
-                                    repo.head.oid.as_ref().map_or("", |id| &id[..8])
-                                )
-                            })
-                        },
-                    )),
+                    .aria_label(branch.clone())
+                    .child(branch),
             )
             .when_some(self.repo.as_ref(), |d, repo| {
                 let head = &repo.head;
@@ -128,6 +130,15 @@ impl Git {
                         .child("Refreshing…"),
                 )
             })
+            .child(
+                self.button(
+                    "lazygit",
+                    IconName::SquareTerminal,
+                    "Open Lazygit in a new tab  ⌥⌘L",
+                    cx,
+                )
+                .when(self.width > 500., |button| button.label("Lazygit")),
+            )
             .child(self.button("refresh", IconName::RefreshCw, "Refresh repository  ⌘R", cx))
     }
 

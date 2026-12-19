@@ -1,5 +1,5 @@
 //! Parse Git's machine-readable records. Never round-trip paths through UI text.
-use super::{Area, Branch, Change, Commit, Head};
+use super::{Area, Change, Commit, Head};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::OsStr,
@@ -61,8 +61,6 @@ pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
                     original: None,
                     kind: '?',
                     area: Area::Worktree,
-                    index: None,
-                    base: None,
                 });
                 continue;
             }
@@ -83,8 +81,6 @@ pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
                 original: None,
                 kind: 'U',
                 area: Area::Conflict,
-                index: None,
-                base: None,
             });
             continue;
         }
@@ -103,12 +99,6 @@ pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
                         None
                     },
                     kind: char::from(code),
-                    index: Some((oid(row[7])?, std::str::from_utf8(row[4])?.into())),
-                    base: if area == Area::Index && !matches!(code, b'A' | b'C') {
-                        Some((oid(row[6])?, std::str::from_utf8(row[3])?.into()))
-                    } else {
-                        None
-                    },
                     area,
                 });
             }
@@ -120,42 +110,6 @@ pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
     );
     changes.sort_by(|a, b| a.area.cmp(&b.area).then_with(|| a.path.cmp(&b.path)));
     Ok((head, changes))
-}
-
-pub(super) fn branches(output: &[u8]) -> Result<Vec<Branch>> {
-    let mut branches = Vec::new();
-    for line in output.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
-        // Git ref names cannot contain LF or NUL.
-        let row: Vec<_> = line.split(|&b| b == 0).collect();
-        ensure!(row.len() == 6, "Invalid branch record");
-        if !row[5].is_empty() {
-            continue; // symbolic reference such as origin/HEAD
-        }
-        let (name, remote) = if let Some(name) = row[0].strip_prefix(b"refs/heads/") {
-            (name, false)
-        } else if let Some(name) = row[0].strip_prefix(b"refs/remotes/") {
-            (name, true)
-        } else {
-            continue;
-        };
-        let destination = if row[3].is_empty() || row[4].is_empty() {
-            None
-        } else {
-            Some((
-                std::str::from_utf8(row[3])?.into(),
-                std::str::from_utf8(row[4])?.into(),
-            ))
-        };
-        branches.push(Branch {
-            name: std::str::from_utf8(name)?.into(),
-            remote,
-            short_id: std::str::from_utf8(row[1])?.into(),
-            upstream: (!row[2].is_empty()).then(|| String::from_utf8_lossy(row[2]).into_owned()),
-            destination,
-        });
-    }
-    branches.sort_by_key(|b| b.remote);
-    Ok(branches)
 }
 
 pub(super) fn log(bytes: &[u8]) -> Result<Vec<Commit>> {
@@ -197,8 +151,6 @@ pub(super) fn committed(id: &str, bytes: &[u8]) -> Result<Vec<Change>> {
             original,
             kind,
             area: Area::Commit(id.into()),
-            index: None,
-            base: None,
         });
     }
     Ok(changes)

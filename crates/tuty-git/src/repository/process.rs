@@ -16,7 +16,6 @@ use tokio::{
 pub(super) enum Mode {
     Read,
     Untracked,
-    Write,
 }
 
 struct Group(Child);
@@ -48,15 +47,6 @@ pub(super) async fn run(
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     mode: Mode,
 ) -> Result<Vec<u8>> {
-    run_with_index(root, args, mode, None).await
-}
-
-pub(super) async fn run_with_index(
-    root: &Path,
-    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    mode: Mode,
-    index: Option<&Path>,
-) -> Result<Vec<u8>> {
     const LIMIT: usize = 8 * 1024 * 1024;
     let mut command = Command::new("git");
     command
@@ -69,6 +59,7 @@ pub(super) async fn run_with_index(
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env_remove("GIT_PREFIX")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "--no-pager",
             "--literal-pathspecs",
@@ -81,35 +72,18 @@ pub(super) async fn run_with_index(
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
-    }
-    let deadline = if mode == Mode::Write {
-        Duration::from_secs(120)
-    } else {
-        command.env("GIT_OPTIONAL_LOCKS", "0");
-        Duration::from_secs(20)
-    };
     let mut child = Group(command.spawn().context("Start Git")?);
     let stdout = child.0.stdout.take().context("Missing Git output")?;
     let stderr = child.0.stderr.take().context("Missing Git diagnostics")?;
-    let result = timeout(deadline, async {
+    let (status, out, err) = timeout(Duration::from_secs(20), async {
         // Keep the child ID reserved until helpers have closed both pipes.
         // On cancellation the entire process group can still be stopped.
         let (out, err) = tokio::try_join!(capture(stdout, LIMIT), capture(stderr, 64 * 1024),)?;
         let status = child.0.wait().await?;
         Ok::<_, io::Error>((status, out, err))
     })
-    .await;
-    if result.is_err()
-        && mode == Mode::Write
-        && let Some(pid) = child.0.id()
-    {
-        // Give Git a chance to remove its lockfiles before a hard timeout.
-        let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGTERM);
-        let _ = timeout(Duration::from_secs(2), child.0.wait()).await;
-    }
-    let (status, out, err) = result.context("Git timed out")??;
+    .await
+    .context("Git timed out")??;
     if !(status.success() || mode == Mode::Untracked && status.code() == Some(1)) {
         let message = if err.is_empty() { &out } else { &err };
         let details = String::from_utf8_lossy(message);
@@ -118,7 +92,7 @@ pub(super) async fn run_with_index(
         bail!("{}", details.chars().take(2048).collect::<String>());
     }
     ensure!(
-        mode == Mode::Write || out.len() <= LIMIT,
+        out.len() <= LIMIT,
         "Git output exceeds the 8 MiB viewer limit"
     );
     Ok(out)

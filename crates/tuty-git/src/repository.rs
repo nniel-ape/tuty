@@ -1,12 +1,9 @@
-//! Immutable, repository-relative snapshots. Run all methods on the Git worker.
-//! The caller refreshes after each attempted mutation, including failures.
-mod index;
+//! Read-only snapshots produced by Git on the view worker.
 mod parse;
 mod process;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use gpui_kit::component::diff::{DiffFile, DiffSide};
-use index::CommitIndex;
-use process::{Mode, read, run, run_with_index};
+use process::{Mode, read, run};
 use std::{
     ffi::{OsStr, OsString},
     io::Read,
@@ -24,15 +21,6 @@ pub struct Head {
     pub behind: usize,
 }
 
-#[derive(Clone, Debug)]
-pub struct Branch {
-    pub name: String,
-    pub remote: bool,
-    pub short_id: String,
-    pub upstream: Option<String>,
-    destination: Option<(String, String)>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Area {
     Conflict,
@@ -47,11 +35,6 @@ pub struct Change {
     pub path: PathBuf,
     pub original: Option<PathBuf>,
     pub kind: char,
-    // Snapshot the index blob and mode, so a commit cannot silently include
-    // intervening edits staged from a terminal or another Tuty window.
-    index: Option<(String, String)>,
-    // Exact HEAD entry for restoring this path without traversing a directory.
-    base: Option<(String, String)>,
 }
 
 impl Change {
@@ -86,27 +69,14 @@ pub struct History {
     pub more: bool,
 }
 
-#[derive(Clone, Debug)]
-pub enum Operation {
-    Stage(Change),
-    Unstage(Change),
-    Commit(String),
-    Switch(String),
-    Create(String),
-    Fetch,
-    Pull,
-    Push,
-}
-
 pub struct Repository {
     pub root: PathBuf,
     pub head: Head,
     pub changes: Vec<Change>,
-    pub branches: Vec<Branch>,
 }
 
-async fn status(root: &Path, index: Option<&Path>) -> Result<(Head, Vec<Change>)> {
-    let output = run_with_index(
+async fn status(root: &Path) -> Result<(Head, Vec<Change>)> {
+    let output = read(
         root,
         [
             "status",
@@ -117,8 +87,6 @@ async fn status(root: &Path, index: Option<&Path>) -> Result<(Head, Vec<Change>)
             "--renames",
             "--ahead-behind",
         ],
-        Mode::Read,
-        index,
     )
     .await?;
     parse::status(&output)
@@ -133,25 +101,11 @@ impl Repository {
             bytes.strip_suffix(b"\n").unwrap_or(&bytes),
         ));
         ensure!(root.is_absolute(), "Git did not return a worktree");
-        let ((head, changes), refs) = tokio::try_join!(
-            status(&root, None),
-            read(
-                &root,
-                [
-                    "for-each-ref",
-                    "--sort=-committerdate",
-                    "--format=%(refname)%00%(objectname:short)%00%(upstream:short)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(symref)",
-                    "refs/heads",
-                    "refs/remotes"
-                ]
-            ),
-        )?;
-        let branches = parse::branches(&refs)?;
+        let (head, changes) = status(&root).await?;
         Ok(Self {
             root,
             head,
             changes,
-            branches,
         })
     }
 
@@ -373,167 +327,5 @@ impl Repository {
             args.push(file.path.clone().into());
         }
         parse::worktree_line(&read(&self.root, args).await?, line)
-    }
-
-    /// Explicit push destination for this branch. Publishing an untracked
-    /// branch never implicitly pushes the other branches in the repository.
-    pub fn push_target(&self) -> Option<(String, String)> {
-        let local = self.head.name.as_ref()?;
-        if self.head.upstream.is_some() {
-            let branch = self
-                .branches
-                .iter()
-                .find(|b| !b.remote && &b.name == local)?;
-            let (remote, reference) = branch.destination.as_ref()?;
-            if remote == "." || remote.starts_with('-') {
-                return None;
-            }
-            Some((
-                remote.clone(),
-                reference.strip_prefix("refs/heads/")?.to_owned(),
-            ))
-        } else {
-            Some(("origin".into(), local.clone()))
-        }
-    }
-
-    /// Apply one explicit user command to the state shown in this snapshot.
-    /// No force, destructive checkout, automatic stash, merge or rebase.
-    pub async fn apply(&self, action: &Operation) -> Result<()> {
-        let locked = if matches!(action, Operation::Commit(_)) {
-            ensure!(
-                self.changes.iter().any(|c| c.area == Area::Index),
-                "Stage changes before committing"
-            );
-            Some(CommitIndex::acquire(&self.root).await?)
-        } else {
-            None
-        };
-        let index = locked.as_ref().map(CommitIndex::path);
-        let (head, changes) = status(&self.root, index).await?;
-        ensure!(
-            head.name == self.head.name && head.oid == self.head.oid,
-            "The active branch changed. Review the refreshed state and try again."
-        );
-        let mut args = Vec::<OsString>::new();
-        match action {
-            Operation::Stage(file) | Operation::Unstage(file) => {
-                let stage = matches!(action, Operation::Stage(_));
-                ensure!(
-                    file.area == if stage { Area::Worktree } else { Area::Index }
-                        && changes.contains(file),
-                    "The selected change is no longer available"
-                );
-                args = file.stage_args(stage);
-            }
-            Operation::Commit(message) => {
-                let message = message.trim();
-                ensure!(!message.is_empty(), "Enter a commit message");
-                ensure!(
-                    !changes.iter().any(|c| c.area == Area::Conflict),
-                    "Resolve the conflicts before committing"
-                );
-                let staged = |c: &&Change| c.area == Area::Index;
-                ensure!(
-                    self.changes
-                        .iter()
-                        .filter(staged)
-                        .eq(changes.iter().filter(staged)),
-                    "Staged changes changed. Review the index before committing."
-                );
-                args.extend(["commit", "-m", message].map(OsString::from));
-            }
-            Operation::Switch(name) | Operation::Create(name) => {
-                ensure!(
-                    !name.is_empty() && !name.starts_with('-'),
-                    "Invalid branch name"
-                );
-                read(
-                    &self.root,
-                    ["check-ref-format", &format!("refs/heads/{name}")],
-                )
-                .await
-                .context("Invalid branch name")?;
-                if matches!(action, Operation::Create(_)) {
-                    args.extend(["switch", "-c", name].map(OsString::from));
-                } else {
-                    ensure!(
-                        self.branches.iter().any(|b| !b.remote && &b.name == name),
-                        "Select a local branch"
-                    );
-                    args.extend(
-                        ["switch", "--no-overwrite-ignore", "--no-guess", "--", name]
-                            .map(OsString::from),
-                    );
-                }
-            }
-            Operation::Fetch => args.push("fetch".into()),
-            Operation::Pull => {
-                ensure!(
-                    head.upstream.is_some() && self.head.upstream == head.upstream,
-                    "Select a branch with a configured upstream"
-                );
-                // pull does not forward --no-overwrite-ignore. Fetch the
-                // configured upstream, then let merge protect ignored files.
-                let (remote, reference) = self
-                    .branches
-                    .iter()
-                    .find(|b| !b.remote && Some(&b.name) == head.name.as_ref())
-                    .and_then(|b| b.destination.as_ref())
-                    .context("Missing upstream destination")?;
-                if remote != "." {
-                    run(
-                        &self.root,
-                        ["fetch", "--no-recurse-submodules", "--", remote, reference],
-                        Mode::Write,
-                    )
-                    .await?;
-                    let (current, _) = status(&self.root, None).await?;
-                    ensure!(
-                        current.name == head.name
-                            && current.oid == head.oid
-                            && current.upstream == head.upstream,
-                        "The branch changed during fetch. Review the refreshed state."
-                    );
-                }
-                args.extend(
-                    [
-                        "merge",
-                        "--ff-only",
-                        "--no-autostash",
-                        "--no-overwrite-ignore",
-                        "--no-edit",
-                        "@{upstream}",
-                    ]
-                    .map(OsString::from),
-                );
-            }
-            Operation::Push => {
-                ensure!(
-                    head.upstream == self.head.upstream,
-                    "The upstream changed. Review the new destination."
-                );
-                let Some((remote, name)) = self.push_target() else {
-                    bail!("Select a branch with a remote push destination");
-                };
-                // The user confirms exactly one branch. Do not send other
-                // refs or submodule commits through push.followTags or
-                // push.recurseSubmodules in their Git configuration.
-                args.extend(
-                    ["push", "--no-follow-tags", "--recurse-submodules=no"].map(OsString::from),
-                );
-                if head.upstream.is_none() {
-                    args.push("--set-upstream".into());
-                }
-                args.push(remote.into());
-                let local = head.name.context("Select a local branch to push")?;
-                args.push(format!("refs/heads/{local}:refs/heads/{name}").into());
-            }
-        }
-        run_with_index(&self.root, args, Mode::Write, index).await?;
-        if let Some(locked) = locked {
-            locked.publish()?;
-        }
-        Ok(())
     }
 }

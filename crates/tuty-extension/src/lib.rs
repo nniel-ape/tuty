@@ -24,6 +24,11 @@ impl From<PathBuf> for FileLocation {
 
 pub enum Event {
     Open(FileLocation),
+    /// Ask the host to start a trusted executable in a new project terminal.
+    OpenTerminal {
+        name: &'static str,
+        program: String,
+    },
     StatusChanged,
 }
 

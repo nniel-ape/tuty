@@ -12,7 +12,9 @@ use gpui_kit::{
 use std::path::PathBuf;
 use tuty_editor::Editor;
 use tuty_extension::{Command, Event, Extension, Intent};
-use tuty_protocol::{CloseTarget, Layout, LayoutAction, Request, SurfaceId, WorkspaceId};
+use tuty_protocol::{
+    CloseTarget, Launch, Layout, LayoutAction, Placement, Request, SurfaceId, WorkspaceId,
+};
 
 struct Registration {
     key: &'static str,
@@ -125,36 +127,55 @@ fn create<T: Extension>(
     cx: &mut Context<WorkspaceView>,
 ) -> Instance {
     let view = cx.new(|cx| T::new(root, window, cx));
-    let events = cx.subscribe_in(
-        &view,
-        window,
-        move |host, source, event, window, cx| match event {
-            Event::StatusChanged => cx.notify(),
-            Event::Open(location) => {
-                // Both panes of a split are visible. A late lookup from the
-                // inactive one must not redirect keyboard input.
-                if !source.focus_handle(cx).contains_focused(window, cx) {
-                    return;
-                }
-                if let Some(workspace) = host.active().filter(|w| {
-                    w.visible_tab().is_some_and(|t| {
-                        t.surfaces().any(|id| {
-                            host.extensions.get(&id).is_some_and(|instance| {
-                                instance.view().entity_id() == source.entity_id()
-                            })
+    let events = cx.subscribe_in(&view, window, move |host, source, event, window, cx| {
+        if matches!(event, Event::StatusChanged) {
+            cx.notify();
+            return;
+        }
+        // Both panes of a split are visible. A late lookup from the
+        // inactive one must not redirect keyboard input.
+        if host.navigation.is_some()
+            || !host.connected
+            || !source.focus_handle(cx).contains_focused(window, cx)
+        {
+            return;
+        }
+        let Some(workspace) = host
+            .active()
+            .filter(|w| {
+                w.visible_tab().is_some_and(|t| {
+                    t.surfaces().any(|id| {
+                        host.extensions.get(&id).is_some_and(|instance| {
+                            instance.view().entity_id() == source.entity_id()
                         })
                     })
-                }) {
-                    host.open_extension::<Editor>(
-                        workspace.id,
-                        Some(Intent::Open(location.clone())),
-                        window,
-                        cx,
-                    );
-                }
-            }
-        },
-    );
+                })
+            })
+            .map(|w| w.id)
+        else {
+            return;
+        };
+        match event {
+            Event::Open(location) => host.open_extension::<Editor>(
+                workspace,
+                Some(Intent::Open(location.clone())),
+                window,
+                cx,
+            ),
+            Event::OpenTerminal { name, program } => host.navigate(
+                Request::Launch(Launch {
+                    workspace,
+                    placement: Placement::Tab,
+                    name: Some((*name).into()),
+                    program: Some(program.clone()),
+                    args: Vec::new(),
+                }),
+                window,
+                cx,
+            ),
+            Event::StatusChanged => {}
+        }
+    });
     let bindings = T::COMMANDS
         .iter()
         .map(|command| {

@@ -11,9 +11,23 @@ use gpui_kit::{
     *,
 };
 use repository::{Area, Change, Repository};
-use std::{path::PathBuf, sync::Arc};
+use std::{env, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
 use tuty_extension::{Command, Event, Extension, Intent};
 use worker::Worker;
+
+// Finder's PATH may omit Homebrew. Keep lookup off the UI thread and never
+// resolve an executable against a repository-relative PATH entry.
+fn lazygit() -> Option<String> {
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .filter(|p| p.is_absolute())
+        .chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()])
+        .map(|dir| dir.join("lazygit"))
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .and_then(|path| path.into_os_string().into_string().ok())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Request {
@@ -66,6 +80,7 @@ pub struct Git {
     worker: Option<Worker>,
     pending: Option<(Request, Task<()>)>,
     repo: Option<Arc<Repository>>,
+    lazygit: Option<String>,
     rows: Vec<Row>,
     selected: Option<usize>,
     files: UniformListScrollHandle,
@@ -90,6 +105,11 @@ impl Extension for Git {
     const TITLE: &'static str = "Git";
     const ICON: IconName = IconName::GitBranch;
     const COMMANDS: &'static [Command] = &[
+        Command {
+            id: "lazygit",
+            title: "Open Lazygit in a new tab",
+            shortcut: "cmd-alt-l",
+        },
         Command {
             id: "refresh",
             title: "Refresh repository",
@@ -137,6 +157,7 @@ impl Extension for Git {
             worker: None,
             pending: None,
             repo: None,
+            lazygit: None,
             rows: vec![],
             selected: None,
             files: UniformListScrollHandle::new(),
@@ -164,6 +185,7 @@ impl Extension for Git {
     fn available(&self, command: &str, _: &App) -> bool {
         match command {
             "refresh" | "files" => true,
+            "lazygit" => self.repo.is_some(),
             "next" | "previous" | "mode" => self.diff.is_some(),
             "open" => {
                 !self.loading(Request::Refresh)
@@ -175,12 +197,26 @@ impl Extension for Git {
         }
     }
 
-    fn handle(&mut self, intent: Intent, _: &mut Window, cx: &mut Context<Self>) {
+    fn handle(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
         let Intent::Command(id) = intent else { return };
         if !self.available(id, cx) {
             return;
         }
         match id {
+            "lazygit" => {
+                if let Some(program) = &self.lazygit {
+                    self.focus.focus(window, cx);
+                    cx.emit(Event::OpenTerminal {
+                        name: "Lazygit",
+                        program: program.clone(),
+                    });
+                } else {
+                    self.error = Some(
+                        "Lazygit not found. Install lazygit and refresh, or run Git in a terminal."
+                            .into(),
+                    );
+                }
+            }
             "refresh" => self.refresh(cx),
             "files" => self.sidebar = Some(!self.show_files()),
             "open" => self.open(None, cx),
@@ -285,9 +321,10 @@ impl Git {
             async move {
                 let repo = Repository::open(&project).await?;
                 let rows = rows(&repo.changes);
-                Ok((Arc::new(repo), rows))
+                Ok((Arc::new(repo), rows, lazygit()))
             },
-            |view, (repo, rows), cx| {
+            |view, (repo, rows, lazygit), cx| {
+                view.lazygit = lazygit;
                 let selected = view
                     .current()
                     .and_then(|current| {
