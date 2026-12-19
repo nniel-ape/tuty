@@ -215,6 +215,18 @@ def main():
         until(lambda: any("note from" in e["value"] for e in inputs()))
         assert any("note from a" in e["value"] for e in inputs()), inputs()
         print("Command-click kept the original output directory after a later cd.")
+
+        for n, expected in enumerate([b"same\nlast\n", b"same\r\nlast\n"]):
+            duplicate = project / f"duplicate-{n}.txt"
+            duplicate.write_bytes(b"same\r\nsame\nlast\n")
+            pick(duplicate.name)
+            until(lambda: any(e["focused"] and "same\nsame" in e["value"] for e in inputs()))
+            command("key cmd-up" + " down" * n + " shift-down backspace")
+            until(lambda: any(e["value"] == "same\nlast\n" for e in inputs()))
+            command("key cmd-s")
+            until(lambda: duplicate.read_bytes().count(b"same") == 1)
+            assert duplicate.read_bytes() == expected, (n, duplicate.read_bytes())
+        print("Deleting either of two identical lines preserved the other line's ending.")
     except Exception:
         if window and window.process.poll() is None:
             screenshot("failure")

@@ -14,7 +14,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariants},
-        input::{Editor as CodeEditor, EditorState, InputEvent, Position, Rope, RopeExt},
+        input::{Editor as CodeEditor, EditorState, InputEditsEvent, Position, Rope, RopeExt},
         text::TextViewState,
     },
     prelude::FluentBuilder,
@@ -51,6 +51,7 @@ struct Buffer {
     input: Entity<EditorState>,
     lsp: Option<lsp::Binding>,
     saved: Rope,
+    endings: files::Endings,
     markdown: Option<Entity<TextViewState>>,
     dirty: bool,
     saving: bool,
@@ -375,14 +376,24 @@ impl Editor {
                 .default_value(source.text())
         });
         let lsp = self.attach_server(&source, &input, cx);
-        let changes = cx.subscribe(&input, |view, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change)
-                && let Some(buffer) = view
-                    .documents
-                    .iter_mut()
-                    .filter_map(Document::buffer_mut)
-                    .find(|b| b.input == input)
+        let changes = cx.subscribe(&input, |view, input, event: &InputEditsEvent, cx| {
+            if let Some(buffer) = view
+                .documents
+                .iter_mut()
+                .filter_map(Document::buffer_mut)
+                .find(|b| b.input == input)
             {
+                for (edit, after) in event.edits() {
+                    buffer.endings.edit(
+                        edit.start_position.row,
+                        edit.old_end_position.row,
+                        edit.new_end_position.row,
+                    );
+                    if after == &buffer.saved {
+                        // Undo back to the saved revision restores its exact bytes.
+                        buffer.endings = buffer.source.endings.clone();
+                    }
+                }
                 if let Some(binding) = &mut buffer.lsp {
                     binding.change(&input, buffer.saving, cx);
                 }
@@ -396,6 +407,7 @@ impl Editor {
         let cursor = cx.observe(&input, |_, _, cx| cx.notify());
         self.documents.push(Document::Text(Box::new(Buffer {
             markdown: None,
+            endings: source.endings.clone(),
             source,
             lsp,
             saved: input.read(cx).text().clone(),
@@ -458,12 +470,13 @@ impl Editor {
         let snapshot = buffer.input.read(cx).text().clone();
         let data = snapshot.clone();
         let source = buffer.source.clone();
+        let endings = buffer.endings.clone();
         buffer.saving = true;
         self.error = None;
         cx.notify();
         let task = cx
             .background_executor()
-            .spawn(async move { source.save(data.to_string()) });
+            .spawn(async move { source.save(data.to_string(), endings) });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             view.update(cx, |view, cx| {

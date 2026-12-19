@@ -1,5 +1,6 @@
 //! File system work runs on the background executor.
 use anyhow::{Context, Result, ensure};
+use gpui_kit::component::input::Rope;
 use std::{
     fs,
     io::{Read, Write},
@@ -9,9 +10,84 @@ use std::{
 
 const MAX_TEXT: u64 = 32 * 1024 * 1024;
 
+/// Only mixed files need an index. One byte per newline in a persistent rope
+/// lets an in-flight save share its snapshot with the next edit.
+#[derive(Clone)]
+pub(super) enum Endings {
+    Lf,
+    Crlf,
+    Mixed(Rope),
+}
+
+impl Endings {
+    fn read(original: &str) -> Self {
+        if !original.contains("\r\n") {
+            return Self::Lf;
+        }
+        let lines = || {
+            original
+                .split_inclusive('\n')
+                .filter(|line| line.ends_with('\n'))
+        };
+        if lines().all(|line| line.ends_with("\r\n")) {
+            return Self::Crlf;
+        }
+        let tags: String = lines()
+            .map(|line| if line.ends_with("\r\n") { 'C' } else { 'L' })
+            .collect();
+        Self::Mixed(Rope::from(tags.as_str()))
+    }
+
+    /// The range of newline tokens replaced by an edit is exactly the range
+    /// of rows it crosses. Keep shared tokens and inherit the nearest style
+    /// for new ones, even when two adjacent lines have identical text.
+    pub fn edit(&mut self, start: usize, old_end: usize, new_end: usize) {
+        let Self::Mixed(tags) = self else { return };
+        if new_end < old_end {
+            tags.remove(new_end..old_end);
+        } else if new_end > old_end {
+            let neighbor = if old_end == start && start < tags.len() {
+                start
+            } else {
+                old_end.saturating_sub(1)
+            };
+            let style = if tags.get_byte(neighbor) == Some(b'C') {
+                "C"
+            } else {
+                "L"
+            };
+            tags.insert(old_end, &style.repeat(new_end - old_end));
+        }
+    }
+
+    fn encode(&self, text: String) -> Result<String> {
+        let tags = match self {
+            Self::Lf => return Ok(text),
+            Self::Crlf => return Ok(text.replace('\n', "\r\n")),
+            Self::Mixed(tags) => tags,
+        };
+        let mut styles = tags.bytes();
+        let mut result = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            if let Some(content) = line.strip_suffix('\n') {
+                result.push_str(content);
+                if styles.next().context("Missing line ending")? == b'C' {
+                    result.push('\r');
+                }
+                result.push('\n');
+            } else {
+                result.push_str(line);
+            }
+        }
+        ensure!(styles.next().is_none(), "Unmatched line ending");
+        Ok(result)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Source {
     pub path: PathBuf,
+    pub endings: Endings,
     pub project: Option<super::lsp::Project>,
     /// Exact bytes last observed on disk, including the BOM and line endings.
     original: Arc<str>,
@@ -23,6 +99,7 @@ impl Source {
         Ok(Self {
             project: super::lsp::Project::discover(&path, workspace),
             path,
+            endings: Endings::read(&original),
             original: original.into(),
         })
     }
@@ -34,57 +111,9 @@ impl Source {
             .replace("\r\n", "\n")
     }
 
-    fn restore_endings(&self, text: &str) -> String {
-        if !self
-            .original
-            .split_inclusive('\n')
-            .any(|s| s.ends_with('\n') && !s.ends_with("\r\n"))
-        {
-            return text.replace('\n', "\r\n");
-        }
-        let endings: Vec<_> = self
-            .original
-            .split_inclusive('\n')
-            .map(|s| s.ends_with("\r\n"))
-            .collect();
-        // Only mixed files need alignment. Preserve the old ending on replacements
-        // and use the surrounding convention for newly inserted lines.
-        let old = self.text();
-        let before: Vec<_> = old.split_inclusive('\n').collect();
-        let after: Vec<_> = text.split_inclusive('\n').collect();
-        let changes = similar::capture_diff_slices_deadline(
-            similar::Algorithm::Myers,
-            &before,
-            &after,
-            Some(std::time::Instant::now() + std::time::Duration::from_millis(300)),
-        );
-        let mut result = String::with_capacity(text.len());
-        for change in changes {
-            let replaced = change.old_range();
-            for (offset, line) in after[change.new_range()].iter().enumerate() {
-                let original = if offset < replaced.len() {
-                    replaced.start + offset
-                } else {
-                    replaced.end.saturating_sub(1)
-                };
-                if let Some(content) = line.strip_suffix('\n')
-                    && endings.get(original) == Some(&true)
-                {
-                    result.push_str(content);
-                    result.push_str("\r\n");
-                } else {
-                    result.push_str(line);
-                }
-            }
-        }
-        result
-    }
-
     /// Keep the previous snapshot on failure so a retry still checks for conflicts.
-    pub fn save(&self, mut text: String) -> Result<Self> {
-        if self.original.contains("\r\n") {
-            text = self.restore_endings(&text);
-        }
+    pub fn save(&self, text: String, endings: Endings) -> Result<Self> {
+        let mut text = endings.encode(text)?;
         if self.original.starts_with('\u{feff}') {
             text.insert(0, '\u{feff}');
         }
@@ -111,6 +140,7 @@ impl Source {
         Ok(Self {
             path: self.path.clone(),
             project: self.project.clone(),
+            endings,
             original: text.into(),
         })
     }
@@ -176,12 +206,33 @@ mod tests {
         let path = dir.path().join("notes");
         std::fs::write(&path, "a\r\nb\nc\n").unwrap();
         let source = Source::read(path.clone(), dir.path()).unwrap();
-        let saved = source.save("a\nb\nchanged\n".into()).unwrap();
+        let mut styles = source.endings.clone();
+        let saved = source
+            .save("a\nb\nchanged\n".into(), styles.clone())
+            .unwrap();
         assert_eq!(saved.original.as_ref(), "a\r\nb\nchanged\n");
-        let saved = saved.save("new\na\nb\nchanged\n".into()).unwrap();
-        assert!(saved.original.ends_with("a\r\nb\nchanged\n"));
-        let saved = saved.save("b\nchanged\n".into()).unwrap();
+        styles.edit(0, 0, 1);
+        let saved = saved
+            .save("new\na\nb\nchanged\n".into(), styles.clone())
+            .unwrap();
+        assert_eq!(saved.original.as_ref(), "new\r\na\r\nb\nchanged\n");
+        styles.edit(0, 2, 0);
+        let saved = saved.save("b\nchanged\n".into(), styles).unwrap();
         assert_eq!(saved.original.as_ref(), "b\nchanged\n");
+    }
+
+    #[test]
+    fn duplicate_lines_have_independent_endings_and_snapshots() {
+        let first = Endings::read("same\r\nsame\nlast\n");
+        for (row, expected) in [(0, "same\nlast\n"), (1, "same\r\nlast\n")] {
+            let mut styles = first.clone();
+            styles.edit(row, row + 1, row);
+            assert_eq!(styles.encode("same\nlast\n".into()).unwrap(), expected);
+        }
+        assert_eq!(
+            first.encode("same\nsame\nlast\n".into()).unwrap(),
+            "same\r\nsame\nlast\n"
+        );
     }
 
     #[test]
@@ -192,11 +243,13 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o751)).unwrap();
         let source = Source::read(path.clone(), dir.path()).unwrap();
         assert_eq!(source.text(), "hello\n");
-        let saved = source.save("界🦀\n".into()).unwrap();
+        let saved = source
+            .save("界🦀\n".into(), source.endings.clone())
+            .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}界🦀\r\n");
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o751);
         fs::write(&path, "other changes").unwrap();
-        assert!(saved.save("stale".into()).is_err());
+        assert!(saved.save("stale".into(), saved.endings.clone()).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "other changes");
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
