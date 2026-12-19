@@ -1,0 +1,25 @@
+[package]
+name = "tuty-editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gpui-kit = { workspace = true, features = [
+    "tree-sitter-rust", "tree-sitter-go", "tree-sitter-markdown", "tree-sitter-toml",
+    "tree-sitter-python", "tree-sitter-bash", "tree-sitter-typescript", "tree-sitter-tsx",
+    "tree-sitter-javascript", "tree-sitter-css", "tree-sitter-html", "tree-sitter-yaml",
+    "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-java",
+    "tree-sitter-swift", "tree-sitter-diff",
+] }
+ignore.workspace = true
+tempfile.workspace = true
+tuty-extension.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

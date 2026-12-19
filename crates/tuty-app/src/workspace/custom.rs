@@ -93,6 +93,8 @@ impl WorkspaceView {
                 self.user_command(workspace, command.id.clone(), window, cx);
             }
             cx.stop_propagation();
+        } else {
+            self.extension_key(event, window, cx);
         }
     }
 }

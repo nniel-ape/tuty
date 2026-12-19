@@ -12,7 +12,7 @@ use gpui_kit::{
 use tuty_protocol::{CloseTarget, Request, SessionId, Tab};
 
 impl WorkspaceView {
-    fn closing_tab(&self, target: &CloseTarget) -> Option<&Tab> {
+    pub(super) fn closing_tab(&self, target: &CloseTarget) -> Option<&Tab> {
         let layout = self.layout.as_ref()?;
         let current = layout.close_target(target.workspace, target.tab, target.pane)?;
         if current != *target {

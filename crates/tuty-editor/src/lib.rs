@@ -1,0 +1,646 @@
+//! Native editor. Each open document owns its GPUI editing state for its whole lifetime.
+mod files;
+mod project;
+
+use anyhow::Context as _;
+use files::{Source, language};
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        ActiveTheme, Icon, Sizable,
+        button::{Button, ButtonVariants},
+        input::{Editor as CodeEditor, EditorState, InputEvent, Position, Rope, RopeExt},
+    },
+    prelude::FluentBuilder,
+    *,
+};
+use project::Project;
+use std::path::{Path, PathBuf};
+use tuty_extension::{Command, Event, Extension, FileLocation, Intent};
+
+fn name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn file_icon(path: &Path) -> IconName {
+    match language(path) {
+        "markdown" => IconName::FileText,
+        "plaintext" => IconName::File,
+        _ => IconName::FileCode,
+    }
+}
+
+struct Buffer {
+    source: Source,
+    input: Entity<EditorState>,
+    saved: Rope,
+    dirty: bool,
+    saving: bool,
+    _changes: Subscription,
+    _cursor: Subscription,
+}
+
+pub struct Editor {
+    root: PathBuf,
+    focus: FocusHandle,
+    project: Project,
+    compact: bool,
+    buffers: Vec<Buffer>,
+    active: Option<usize>,
+    tabs: ScrollHandle,
+    loading: Option<Task<()>>,
+    error: Option<String>,
+}
+
+impl EventEmitter<Event> for Editor {}
+
+impl Focusable for Editor {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.picker_focus(cx)
+            .or_else(|| self.current().map(|b| b.input.focus_handle(cx)))
+            .unwrap_or_else(|| self.focus.clone())
+    }
+}
+
+impl Extension for Editor {
+    const KEY: &'static str = "editor";
+    const TITLE: &'static str = "Editor";
+    const ICON: IconName = IconName::FileCode;
+    const COMMANDS: &'static [Command] = &[
+        Command {
+            id: "save",
+            title: "Save file",
+            shortcut: "cmd-s",
+        },
+        Command {
+            id: "close",
+            title: "Close file",
+            shortcut: "cmd-w",
+        },
+        Command {
+            id: "tree",
+            title: "Toggle project files",
+            shortcut: "cmd-b",
+        },
+    ];
+
+    fn new(root: PathBuf, _: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut editor = Self {
+            root,
+            focus: cx.focus_handle(),
+            project: Project::default(),
+            compact: false,
+            buffers: vec![],
+            active: None,
+            tabs: ScrollHandle::new(),
+            loading: None,
+            error: None,
+        };
+        editor.refresh_tree(cx);
+        editor
+    }
+
+    fn title(&self, _: &App) -> String {
+        if self.buffers.iter().any(|b| b.dirty) {
+            format!("● {}", Self::TITLE)
+        } else {
+            Self::TITLE.into()
+        }
+    }
+
+    fn visible(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if shown {
+            self.refresh_tree(cx);
+        }
+    }
+
+    fn available(&self, command: &str, _: &App) -> bool {
+        match command {
+            "save" => self.current().is_some_and(|b| b.dirty && !b.saving),
+            "close" => self.current().is_some(),
+            "tree" | "files" | "search" => true,
+            _ => false,
+        }
+    }
+
+    fn handle(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        match intent {
+            Intent::Open(location) => self.open(location, window, cx),
+            Intent::Command("files") => self.show_picker(false, window, cx),
+            Intent::Command("search") => self.show_picker(true, window, cx),
+            Intent::Command("tree") => {
+                self.project.show_tree = Some(!self.show_tree());
+                cx.notify();
+            }
+            Intent::Command("save") => {
+                if let Some(buffer) = self.current() {
+                    self.save(buffer.input.entity_id(), cx).detach();
+                }
+            }
+            Intent::Command("close") => {
+                if let Some(buffer) = self.current() {
+                    self.close_file(buffer.input.entity_id(), window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn needs_confirmation(&self, _: &App) -> bool {
+        self.buffers.iter().any(|b| b.dirty || b.saving)
+    }
+
+    fn prepare_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        self.confirm(None, window, cx)
+    }
+}
+
+impl Editor {
+    fn show_tree(&self) -> bool {
+        self.project
+            .show_tree
+            .unwrap_or(!self.compact || self.active.is_none())
+    }
+
+    fn current(&self) -> Option<&Buffer> {
+        self.buffers.get(self.active?)
+    }
+
+    fn current_path(&self) -> Option<&Path> {
+        self.current().map(|b| b.source.path.as_path())
+    }
+
+    fn changed(&self, cx: &mut Context<Self>) {
+        cx.emit(Event::StatusChanged);
+        cx.notify();
+    }
+
+    fn open(&mut self, location: FileLocation, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        self.project.picker = None;
+        self.loading = None;
+        let FileLocation { path, position } = location;
+        if let Some(index) = self.buffers.iter().position(|b| b.source.path == path) {
+            self.select(index, position, window, cx);
+            return;
+        }
+        let job = cx.background_executor().spawn(async move {
+            path.canonicalize()
+                .map_err(anyhow::Error::from)
+                .and_then(Source::read)
+                .with_context(|| format!("Open {}", path.display()))
+        });
+        self.loading = Some(cx.spawn_in(window, async move |view, cx| {
+            let loaded = job.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.loading = None;
+                match loaded {
+                    Ok(source) => {
+                        let index = view
+                            .buffers
+                            .iter()
+                            .position(|b| b.source.path == source.path)
+                            .unwrap_or_else(|| view.add(source, window, cx));
+                        view.select(index, position, window, cx);
+                    }
+                    Err(e) => view.error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn add(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let lang = language(&source.path);
+        let input = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(lang)
+                .line_number(true)
+                .soft_wrap(false)
+                .default_value(source.text())
+        });
+        let changes = cx.subscribe(&input, |view, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(buffer) = view.buffers.iter_mut().find(|b| b.input == input)
+            {
+                let dirty = input.read(cx).text() != &buffer.saved;
+                if dirty != buffer.dirty {
+                    buffer.dirty = dirty;
+                    view.changed(cx);
+                }
+            }
+        });
+        let cursor = cx.observe(&input, |_, _, cx| cx.notify());
+        self.buffers.push(Buffer {
+            source,
+            saved: input.read(cx).text().clone(),
+            input,
+            dirty: false,
+            saving: false,
+            _changes: changes,
+            _cursor: cursor,
+        });
+        self.buffers.len() - 1
+    }
+
+    fn select(
+        &mut self,
+        index: usize,
+        position: Option<(usize, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(buffer) = self.buffers.get(index) else {
+            return;
+        };
+        let owns_focus =
+            self.focus.contains_focused(window, cx) || self.focus_handle(cx).is_focused(window);
+        self.active = Some(index);
+        if let Some((line, column)) = position {
+            buffer.input.update(cx, |state, cx| {
+                let row = line
+                    .saturating_sub(1)
+                    .min(state.text().lines_len().saturating_sub(1));
+                let at = Position::new(
+                    row as u32,
+                    column.saturating_sub(1).min(u32::MAX as usize) as u32,
+                );
+                let offset = state.text().position_to_offset(&at);
+                state.set_selected_range(offset..offset, cx);
+            });
+        }
+        if owns_focus {
+            cx.focus_view(&buffer.input, window);
+        }
+        self.tabs.scroll_to_item(index);
+        self.changed(cx);
+    }
+
+    fn save(&mut self, id: EntityId, cx: &mut Context<Self>) -> Task<bool> {
+        let Some(buffer) = self
+            .buffers
+            .iter_mut()
+            .find(|b| b.input.entity_id() == id && !b.saving)
+        else {
+            return Task::ready(false);
+        };
+        let snapshot = buffer.input.read(cx).text().clone();
+        let data = snapshot.clone();
+        let source = buffer.source.clone();
+        buffer.saving = true;
+        self.error = None;
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { source.save(data.to_string()) });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            view.update(cx, |view, cx| {
+                let Some(buffer) = view.buffers.iter_mut().find(|b| b.input.entity_id() == id)
+                else {
+                    return false;
+                };
+                buffer.saving = false;
+                match result {
+                    Ok(source) => {
+                        buffer.source = source;
+                        buffer.saved = snapshot;
+                        buffer.dirty = buffer.input.read(cx).text() != &buffer.saved;
+                    }
+                    Err(error) => {
+                        view.error = Some(format!(
+                            "Save {} failed · {error:#}",
+                            name(&buffer.source.path)
+                        ));
+                    }
+                }
+                let saved = !buffer.dirty && view.error.is_none();
+                view.changed(cx);
+                saved
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    fn confirm(
+        &mut self,
+        only: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let mut pending = Vec::new();
+        for b in self
+            .buffers
+            .iter()
+            .filter(|b| only.is_none_or(|id| b.input.entity_id() == id))
+        {
+            if b.saving {
+                self.error = Some("Saving in progress. Try closing again when it finishes.".into());
+                cx.notify();
+                return Task::ready(false);
+            }
+            if b.dirty {
+                pending.push((b.input.entity_id(), name(&b.source.path)));
+            }
+        }
+        if pending.is_empty() {
+            return Task::ready(true);
+        }
+        let (question, save) = if pending.len() == 1 {
+            (format!("Save changes to {}?", pending[0].1), "Save")
+        } else {
+            (
+                format!("Save changes to {} files?", pending.len()),
+                "Save All",
+            )
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &question,
+            Some("Discarding changes loses your unsaved edits."),
+            &[
+                PromptButton::ok(save),
+                PromptButton::cancel("Cancel"),
+                PromptButton::new("Discard"),
+            ],
+            cx,
+        );
+        cx.spawn(async move |view, cx| match answer.await {
+            Ok(0) => {
+                for (id, _) in pending {
+                    let Ok(write) = view.update(cx, |view, cx| view.save(id, cx)) else {
+                        return false;
+                    };
+                    if !write.await {
+                        return false;
+                    }
+                }
+                view.update(cx, |v, _| {
+                    !v.buffers
+                        .iter()
+                        .any(|b| b.dirty && only.is_none_or(|id| b.input.entity_id() == id))
+                })
+                .unwrap_or(false)
+            }
+            Ok(2) => true,
+            _ => false,
+        })
+    }
+
+    fn close_file(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let confirm = self.confirm(Some(id), window, cx);
+        cx.spawn_in(window, async move |view, cx| {
+            if !confirm.await {
+                return;
+            }
+            let _ = view.update_in(cx, |view, w, cx| {
+                let Some(i) = view.buffers.iter().position(|b| b.input.entity_id() == id) else {
+                    return;
+                };
+                let active = view.active.unwrap_or_default();
+                view.buffers.remove(i);
+                view.active = view.buffers.len().checked_sub(1).map(|last| {
+                    if i < active {
+                        active - 1
+                    } else {
+                        active.min(last)
+                    }
+                });
+                view.focus_handle(cx).focus(w, cx);
+                view.changed(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn tab(&self, index: usize, b: &Buffer, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let active = self.active == Some(index);
+        let id = b.input.entity_id();
+        let label = name(&b.source.path);
+        let path = b.source.path.display().to_string();
+        div()
+            .id(("file-tab", id))
+            .test_support()
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .flex_shrink_0()
+            .flex()
+            .gap_1p5()
+            .px_2()
+            .items_center()
+            .h_full()
+            .cursor_pointer()
+            .border_r_1()
+            .border_color(theme.border)
+            .when(active, |d| {
+                d.bg(theme.background)
+                    .border_t_2()
+                    .border_color(theme.primary)
+                    .border_r_0()
+            })
+            .when(!active, |d| {
+                d.text_color(theme.muted_foreground)
+                    .hover(|d| d.bg(theme.list_hover))
+            })
+            .tooltip(move |w, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(path.clone()).build(w, cx)
+            })
+            .on_click(cx.listener(move |v, _, w, cx| {
+                v.loading = None;
+                v.select(index, None, w, cx);
+            }))
+            .child(Icon::new(file_icon(&b.source.path)).small())
+            .child(div().max_w(px(180.)).truncate().text_sm().child(label))
+            .when(b.dirty, |d| {
+                d.child(div().rounded_full().size(px(6.)).bg(theme.primary))
+            })
+            .child(
+                Button::new(("close-file", id))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::X)
+                    .accessibility_label("Close file")
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        cx.stop_propagation();
+                        v.close_file(id, w, cx);
+                    })),
+            )
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let current = self.current();
+        let tabs = div()
+            .h(px(32.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .bg(theme.sidebar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                Button::new("toggle-files")
+                    .ghost()
+                    .small()
+                    .icon(IconName::PanelLeft)
+                    .tooltip("Toggle files  ⌘B")
+                    .on_click(cx.listener(|v, _, w, cx| v.handle(Intent::Command("tree"), w, cx))),
+            )
+            .child(
+                div()
+                    .id("file-tabs")
+                    .flex()
+                    .flex_1()
+                    .h_full()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.tabs)
+                    .children(
+                        self.buffers
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| self.tab(i, b, cx)),
+                    ),
+            )
+            .child(
+                Button::new("quick-open")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Search)
+                    .tooltip("Find file  ⌘P")
+                    .on_click(cx.listener(|v, _, w, cx| v.show_picker(false, w, cx))),
+            );
+        let body = if let Some(buffer) = current {
+            let path = buffer
+                .source
+                .path
+                .strip_prefix(&self.root)
+                .unwrap_or(&buffer.source.path)
+                .display()
+                .to_string();
+            let state = buffer.input.read(cx);
+            let position = state.cursor_position();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div().flex_1().min_h_0().overflow_hidden().py_1().child(
+                        CodeEditor::new(&buffer.input)
+                            .appearance(false)
+                            .bordered(false)
+                            .size_full()
+                            .aria_label(name(&buffer.source.path)),
+                    ),
+                )
+                .child(
+                    div()
+                        .h(px(24.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_2()
+                        .text_xs()
+                        .bg(theme.sidebar)
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_color(theme.muted_foreground)
+                        .child(div().flex_1().truncate().child(path))
+                        .when(buffer.saving, |d| d.child("Saving…"))
+                        .child(format!("{}:{}", position.line + 1, position.character + 1))
+                        .child(state.language_name()),
+                )
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    Button::new("find-file")
+                        .ghost()
+                        .icon(IconName::FileSearch)
+                        .label("Find file    ⌘P")
+                        .on_click(cx.listener(|v, _, w, cx| v.show_picker(false, w, cx))),
+                )
+                .child(
+                    Button::new("find-text")
+                        .ghost()
+                        .icon(IconName::Search)
+                        .label("Search project    ⇧⌘F")
+                        .on_click(cx.listener(|v, _, w, cx| v.show_picker(true, w, cx))),
+                )
+        };
+        let host = cx.weak_entity();
+        let compact = self.compact;
+        let tree = self.show_tree();
+        div()
+            .on_children_prepainted(move |children, window, cx| {
+                let count = if tree { 2 } else { 1 };
+                let width = children
+                    .iter()
+                    .take(count)
+                    .fold(px(0.), |total, b| total + b.size.width);
+                let narrow = width < px(540.);
+                if width > px(0.) && narrow != compact {
+                    let host = host.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = host.update(cx, |v, cx| {
+                            v.compact = narrow;
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .id("project-editor")
+            .test_support()
+            .role(Role::Group)
+            .aria_label("Editor")
+            .track_focus(&self.focus)
+            .relative()
+            .size_full()
+            .flex()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .children(tree.then(|| self.tree(cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(tabs)
+                    .children(self.error.as_ref().map(|message| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .px_2()
+                            .py_1()
+                            .text_sm()
+                            .text_color(theme.danger)
+                            .child(div().flex_1().child(message.clone()))
+                            .child(
+                                Button::new("editor-dismiss")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::X)
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.error = None;
+                                        cx.notify();
+                                    })),
+                            )
+                    }))
+                    .child(div().flex_1().min_h_0().child(body)),
+            )
+            .children(self.picker(cx))
+    }
+}

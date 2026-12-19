@@ -10,8 +10,15 @@ use tuty_protocol::{LayoutAction, WorkspaceId};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Builtin(Builtin),
+    Extension {
+        surface: tuty_protocol::SurfaceId,
+        id: &'static str,
+    },
     Navigate(LayoutAction),
-    User { workspace: WorkspaceId, id: String },
+    User {
+        workspace: WorkspaceId,
+        id: String,
+    },
 }
 impl Target {
     fn element_id(&self) -> String {
@@ -100,8 +107,18 @@ impl WorkspaceView {
         for &builtin in Builtin::ALL {
             if self.available(builtin, cx) {
                 let keys = builtin.shortcut();
+                let title = if palette
+                    .origin
+                    .surface
+                    .is_some_and(|id| self.extensions.contains_key(&id))
+                    && builtin.title().starts_with("Move terminal")
+                {
+                    builtin.title().replace("terminal", "pane")
+                } else {
+                    builtin.title().to_owned()
+                };
                 add(
-                    builtin.title(),
+                    &title,
                     if keys.is_empty() {
                         "Command".into()
                     } else {
@@ -110,6 +127,24 @@ impl WorkspaceView {
                     None,
                     builtin.icon(),
                     Target::Builtin(builtin),
+                );
+            }
+        }
+        if let Some(surface) = palette.origin.surface
+            && let Some(instance) = self.extensions.get(&surface)
+            && let Some(icon) = self.extension_icon(surface)
+        {
+            for (command, binding) in instance.commands(cx) {
+                let shortcut = super::custom::shortcut_label(binding).unwrap_or_default();
+                add(
+                    command.title,
+                    format!("Command  ·  {shortcut}"),
+                    None,
+                    icon,
+                    Target::Extension {
+                        surface,
+                        id: command.id,
+                    },
                 );
             }
         }
@@ -164,7 +199,7 @@ impl WorkspaceView {
                             if tab.right.is_some() {
                                 IconName::Columns2
                             } else {
-                                icon
+                                self.extension_icon(tab.focus).unwrap_or(icon)
                             },
                             Target::Navigate(LayoutAction::ActivateTab {
                                 workspace: workspace.id,

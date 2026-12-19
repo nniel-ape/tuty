@@ -3,6 +3,7 @@ mod close;
 mod commands;
 mod connection;
 mod custom;
+mod extensions;
 mod menus;
 mod palette;
 mod rename;
@@ -134,6 +135,9 @@ pub(super) struct WorkspaceView {
     expanded: HashSet<WorkspaceId>,
     pending_fold: Option<Task<()>>,
     panes: HashMap<SurfaceId, Pane>,
+    extensions: HashMap<SurfaceId, extensions::Instance>,
+    pending_intent: Option<extensions::PendingIntent>,
+    confirming: bool,
     restores: HashMap<SurfaceId, ShellRestore>,
     focus: FocusHandle,
     palette_input: Entity<InputState>,
@@ -210,6 +214,17 @@ impl WorkspaceView {
         })
         .detach();
         let switcher_keys = Self::intercept_switcher_keys(window, cx);
+        let host = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            host.update(cx, |view, cx| {
+                if !view.needs_confirmation(cx) {
+                    return true;
+                }
+                view.close_with_extensions(None, window, cx);
+                false
+            })
+            .unwrap_or(true)
+        });
         Self {
             socket,
             connection,
@@ -217,6 +232,9 @@ impl WorkspaceView {
             expanded: HashSet::new(),
             pending_fold: None,
             panes: HashMap::new(),
+            extensions: HashMap::new(),
+            pending_intent: None,
+            confirming: false,
             restores: HashMap::new(),
             focus,
             palette_input,
@@ -353,6 +371,7 @@ impl WorkspaceView {
                 .tree
                 .active_workspace()
                 .and_then(Workspace::visible_tab);
+            self.update_extensions(&layout, window, cx);
             self.panes.retain(|id, pane| {
                 layout
                     .surface(*id)
@@ -449,6 +468,9 @@ impl WorkspaceView {
         {
             self.restore_focus(window, cx);
         }
+        if completed {
+            self.deliver_intent(update.navigation, window, cx);
+        }
         if let Some((target, busy)) = update.confirm_close {
             self.confirm_close(target, &busy, window, cx);
         }
@@ -460,15 +482,18 @@ impl WorkspaceView {
     pub(super) fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.switcher.is_none()
             && self.navigation.is_none()
-            && let Some(pane) = self
-                .active()
-                .and_then(Workspace::focused)
-                .and_then(|id| self.panes.get(&id))
+            && let Some(id) = self.active().and_then(Workspace::focused)
         {
-            cx.focus_view(&pane.view, window);
-        } else {
-            self.focus.focus(window, cx);
+            if let Some(instance) = self.extensions.get(&id) {
+                instance.focus(window, cx);
+                return;
+            }
+            if let Some(pane) = self.panes.get(&id) {
+                cx.focus_view(&pane.view, window);
+                return;
+            }
         }
+        self.focus.focus(window, cx);
     }
 
     pub(super) fn prepare_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -530,13 +555,14 @@ impl WorkspaceView {
         match target {
             Target::Builtin(command) => {
                 if origin.is_some_and(|origin| origin != self.origin()) {
-                    self.message = "The active terminal changed while the palette was open".into();
+                    self.message = "The active pane changed while the palette was open".into();
                     self.restore_focus(window, cx);
                 } else {
                     self.restore_focus(window, cx);
                     self.perform(command, window, cx);
                 }
             }
+            Target::Extension { surface, id } => self.extension_command(surface, id, window, cx),
             Target::Navigate(action) => self.navigate(Request::Layout(action), window, cx),
             Target::User { workspace, id } => self.user_command(workspace, id, window, cx),
         }
@@ -600,6 +626,7 @@ impl WorkspaceView {
             ..self.origin()
         };
         let surface = self.layout.as_ref().and_then(|layout| layout.surface(id));
+        let native = surface.and_then(|s| s.extension.as_ref());
         let theme = cx.theme();
         let restore_error = match self.restores.get(&id) {
             Some(ShellRestore::Failed(error)) => Some(error),
@@ -633,7 +660,13 @@ impl WorkspaceView {
             .id(format!("pane-{id}"))
             .test_support()
             .role(Role::Group)
-            .aria_label(if focused {
+            .aria_label(if native.is_some() {
+                if focused {
+                    "Focused extension pane"
+                } else {
+                    "Extension pane"
+                }
+            } else if focused {
                 "Focused terminal pane"
             } else {
                 "Terminal pane"
@@ -702,7 +735,31 @@ impl WorkspaceView {
                     .context_menu(self.menu_for(MenuFor::Pane, target, cx))
                     .occlude(true)
             }))
-            .children(view.is_none().then_some(empty))
+            .children(native.map(|info| {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .size_full()
+                    .overflow_hidden()
+                    .capture_any_mouse_down(cx.listener(move |v, event: &MouseDownEvent, w, cx| {
+                        if event.button == MouseButton::Left
+                            && !focused
+                            && v.navigation.is_none()
+                            && let Some(instance) = v.extensions.get(&id)
+                        {
+                            instance.focus(w, cx);
+                            v.action(LayoutAction::Focus { surface: id }, cx);
+                        }
+                    }))
+                    .child(match self.extensions.get(&id) {
+                        Some(instance) => instance.view().into_any_element(),
+                        None => div()
+                            .p_3()
+                            .child(format!("Unavailable extension · {}", info.title))
+                            .into_any_element(),
+                    })
+            }))
+            .children((view.is_none() && native.is_none()).then_some(empty))
             .children((!focused && split).then(|| {
                 div().absolute().inset_0().bg(black()
                     .opacity(f32::from(settings::current(cx).appearance.inactive_mute) / 100.))
@@ -910,6 +967,11 @@ impl WorkspaceView {
     }
 
     fn tab_title(&self, tab: &Tab, cx: &App) -> String {
+        if tab.automatic_title
+            && let Some(instance) = self.extensions.get(&tab.focus)
+        {
+            return instance.title(cx);
+        }
         if tab.automatic_title
             && let Some(title) = self
                 .panes
@@ -1130,6 +1192,15 @@ impl WorkspaceView {
                 ),
             )
             .children(self.tab_transfer_target(cx))
+            .children((!transferring && viewport - leading > px(230.)).then(|| {
+                self.tool(
+                    "open-editor",
+                    IconName::FileCode,
+                    "Open Editor",
+                    Builtin::OpenEditor,
+                    cx,
+                )
+            }))
             .children(
                 (opts.split && !transferring && (split || !overlay)).then(|| {
                     let (id, label, action) = if let Some(t) = tab.filter(|_| split) {
@@ -1310,7 +1381,12 @@ impl Render for WorkspaceView {
                     }
                 }),
             )
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(cx.listener(|view, _: &CloseWindow, window, cx| {
+                view.close_with_extensions(None, window, cx)
+            }))
+            .on_action(cx.listener(|view, _: &crate::Quit, window, cx| {
+                view.close_with_extensions(None, window, cx)
+            }))
             .on_action(cx.listener(|view, _: &OpenPalette, window, cx| {
                 view.dismiss_switcher(window, cx);
                 if view.palette.take().is_some() {

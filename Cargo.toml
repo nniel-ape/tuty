@@ -14,6 +14,7 @@ alacritty_terminal = "0.26.0"
 clap = { version = "4.6.10", features = ["derive"] }
 fs2 = "0.4.3"
 gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+ignore = "0.4.35"
 nix = { version = "0.32.0", features = ["signal", "process", "fs", "poll", "user"] }
 portable-pty = "0.9.0"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -25,6 +26,8 @@ toml = "1.2.3"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal", "process"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 tuty-client = { path = "crates/tuty-client" }
+tuty-editor = { path = "crates/tuty-editor" }
+tuty-extension = { path = "crates/tuty-extension" }
 tuty-protocol = { path = "crates/tuty-protocol" }
 tuty-terminal = { path = "crates/tuty-terminal" }
 

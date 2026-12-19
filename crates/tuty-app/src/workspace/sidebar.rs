@@ -540,9 +540,12 @@ impl WorkspaceView {
         } else if tab.right.is_some() {
             IconName::Columns2
         } else {
-            IconName::SquareTerminal
+            self.extension_icon(tab.focus)
+                .unwrap_or(IconName::SquareTerminal)
         };
-        let action = if tab.right.is_some() {
+        let action = if tab.surfaces().any(|s| self.extension_icon(s).is_some()) {
+            "Close tab"
+        } else if tab.right.is_some() {
             "Close tab and stop both sessions"
         } else if exited || target.session.is_none() {
             "Close tab"

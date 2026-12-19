@@ -1,0 +1,66 @@
+//! The native host contract. Views own their content and ask the workspace to navigate.
+use gpui_kit::{assets::IconName, *};
+use std::path::PathBuf;
+
+/// Coordinates from terminal output and diffs are one-based. With no position,
+/// an already open file should keep its selection.
+#[derive(Clone, Debug)]
+pub struct FileLocation {
+    pub path: PathBuf,
+    pub position: Option<(usize, usize)>,
+}
+
+impl From<PathBuf> for FileLocation {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            position: None,
+        }
+    }
+}
+
+pub enum Event {
+    Open(FileLocation),
+    StatusChanged,
+}
+
+pub enum Intent {
+    Open(FileLocation),
+    Command(&'static str),
+}
+
+/// Contextual commands are contributed only while this surface is focused.
+pub struct Command {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub shortcut: &'static str,
+}
+
+pub trait Extension: Render + Focusable + EventEmitter<Event> + Sized {
+    const KEY: &'static str;
+    const TITLE: &'static str;
+    const ICON: IconName;
+    const COMMANDS: &'static [Command];
+
+    fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self;
+
+    fn title(&self, _: &App) -> String {
+        Self::TITLE.into()
+    }
+
+    fn visible(&mut self, _: bool, _: &mut Context<Self>) {}
+
+    fn available(&self, command: &str, cx: &App) -> bool;
+
+    fn handle(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>);
+
+    /// The host revalidates the original close target when the task resolves.
+    /// A refusal must keep the entire tab, including any running sibling.
+    fn prepare_close(&mut self, _: &mut Window, _: &mut Context<Self>) -> Task<bool> {
+        Task::ready(true)
+    }
+
+    fn needs_confirmation(&self, _: &App) -> bool {
+        false
+    }
+}

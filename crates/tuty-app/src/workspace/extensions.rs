@@ -1,0 +1,513 @@
+//! A surface ID names a live view. Placement and visibility never construct a second one.
+use super::{OpenPalette, WorkspaceView};
+use gpui_kit::{assets::IconName, component::WindowExt, *};
+use std::path::PathBuf;
+use tuty_editor::Editor;
+use tuty_extension::{Command, Event, Extension, Intent};
+use tuty_protocol::{CloseTarget, Layout, LayoutAction, Request, SurfaceId, WorkspaceId};
+
+struct Registration {
+    key: &'static str,
+    icon: IconName,
+    create: fn(PathBuf, SurfaceId, &mut Window, &mut Context<WorkspaceView>) -> Instance,
+}
+
+impl Registration {
+    const fn of<T: Extension>() -> Self {
+        Self {
+            key: T::KEY,
+            icon: T::ICON,
+            create: create::<T>,
+        }
+    }
+}
+
+const EXTENSIONS: &[Registration] = &[Registration::of::<Editor>()];
+
+/// Erase only at the host boundary. Extension implementations work with typed GPUI contexts.
+trait Hosted {
+    fn view(&self) -> AnyView;
+    fn focus(&self, cx: &App) -> FocusHandle;
+    fn title(&self, cx: &App) -> String;
+    fn visible(&self, visible: bool, cx: &mut App);
+    fn available(&self, command: &str, cx: &App) -> bool;
+    fn handle(&self, intent: Intent, window: &mut Window, cx: &mut App);
+    fn needs_confirmation(&self, cx: &App) -> bool;
+    fn prepare_close(&self, window: &mut Window, cx: &mut App) -> Task<bool>;
+}
+
+impl<T: Extension> Hosted for Entity<T> {
+    fn view(&self) -> AnyView {
+        self.clone().into()
+    }
+    fn focus(&self, cx: &App) -> FocusHandle {
+        self.focus_handle(cx)
+    }
+    fn title(&self, cx: &App) -> String {
+        self.read(cx).title(cx)
+    }
+    fn visible(&self, visible: bool, cx: &mut App) {
+        self.update(cx, |v, cx| v.visible(visible, cx));
+    }
+    fn available(&self, command: &str, cx: &App) -> bool {
+        self.read(cx).available(command, cx)
+    }
+    fn handle(&self, intent: Intent, window: &mut Window, cx: &mut App) {
+        self.update(cx, |v, cx| v.handle(intent, window, cx));
+    }
+    fn needs_confirmation(&self, cx: &App) -> bool {
+        self.read(cx).needs_confirmation(cx)
+    }
+    fn prepare_close(&self, window: &mut Window, cx: &mut App) -> Task<bool> {
+        self.update(cx, |v, cx| v.prepare_close(window, cx))
+    }
+}
+
+pub(super) struct Instance {
+    content: Box<dyn Hosted>,
+    bindings: Vec<(&'static Command, KeyBinding)>,
+    _events: Subscription,
+    visible: bool,
+}
+
+impl Instance {
+    pub fn view(&self) -> AnyView {
+        self.content.view()
+    }
+    pub fn title(&self, cx: &App) -> String {
+        self.content.title(cx)
+    }
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.content.focus(cx).focus(window, cx);
+    }
+    pub fn commands<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> impl Iterator<Item = (&'static Command, &'a KeyBinding)> + 'a {
+        self.bindings
+            .iter()
+            .filter(|(cmd, _)| self.content.available(cmd.id, cx))
+            .map(|(cmd, b)| (*cmd, b))
+    }
+}
+
+fn create<T: Extension>(
+    root: PathBuf,
+    id: SurfaceId,
+    window: &mut Window,
+    cx: &mut Context<WorkspaceView>,
+) -> Instance {
+    let view = cx.new(|cx| T::new(root, window, cx));
+    let events = cx.subscribe_in(
+        &view,
+        window,
+        move |host, _, event, window, cx| match event {
+            Event::StatusChanged => cx.notify(),
+            Event::Open(location) => {
+                if let Some(workspace) = host.active().filter(|w| {
+                    w.visible_tab()
+                        .is_some_and(|t| t.surfaces().any(|s| s == id))
+                }) {
+                    host.open_extension::<Editor>(
+                        workspace.id,
+                        Some(Intent::Open(location.clone())),
+                        window,
+                        cx,
+                    );
+                }
+            }
+        },
+    );
+    let bindings = T::COMMANDS
+        .iter()
+        .map(|command| {
+            (
+                command,
+                KeyBinding::new(command.shortcut, OpenPalette, None),
+            )
+        })
+        .collect();
+    Instance {
+        content: Box::new(view),
+        bindings,
+        _events: events,
+        visible: true,
+    }
+}
+
+pub(super) struct PendingIntent {
+    navigation: u64,
+    workspace: WorkspaceId,
+    key: &'static str,
+    intent: Intent,
+}
+
+impl WorkspaceView {
+    pub(super) fn extension_icon(&self, id: SurfaceId) -> Option<IconName> {
+        let extension = self.layout.as_ref()?.surface(id)?.extension.as_ref()?;
+        EXTENSIONS
+            .iter()
+            .find(|r| r.key == extension.key)
+            .map(|r| r.icon)
+    }
+
+    pub(super) fn update_extensions(
+        &mut self,
+        layout: &Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let visible = layout.tree.active_workspace().and_then(|w| w.visible_tab());
+        self.extensions.retain(|id, instance| {
+            if layout.surface(*id).is_none() {
+                return false;
+            }
+            let shown = visible.is_some_and(|tab| tab.surfaces().any(|s| s == *id));
+            if instance.visible != shown {
+                instance.visible = shown;
+                instance.content.visible(shown, cx);
+            }
+            true
+        });
+        for id in visible.into_iter().flat_map(|t| t.surfaces()) {
+            let Some(info) = layout.surface(id) else {
+                continue;
+            };
+            let Some(extension) = &info.extension else {
+                continue;
+            };
+            if let Some(registration) = EXTENSIONS.iter().find(|r| r.key == extension.key) {
+                self.extensions.entry(id).or_insert_with(|| {
+                    (registration.create)(info.directory.clone(), id, window, cx)
+                });
+            }
+        }
+    }
+
+    pub(super) fn open_extension<T: Extension>(
+        &mut self,
+        workspace: WorkspaceId,
+        intent: Option<Intent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.navigation.is_some() || !self.connected {
+            return;
+        }
+        if let Some(instance) = self.focused_extension(workspace, T::KEY) {
+            instance.focus(window, cx);
+            if let Some(intent) = intent {
+                instance.content.handle(intent, window, cx);
+            }
+            return;
+        }
+        let extension = tuty_protocol::Extension {
+            key: T::KEY.into(),
+            title: T::TITLE.into(),
+        };
+        self.navigate(
+            Request::Layout(LayoutAction::OpenExtension {
+                workspace,
+                extension,
+            }),
+            window,
+            cx,
+        );
+        if let Some(nav) = &self.navigation {
+            self.pending_intent = intent.map(|intent| PendingIntent {
+                navigation: nav.id,
+                workspace,
+                key: T::KEY,
+                intent,
+            });
+        }
+    }
+
+    fn focused_extension(&self, workspace: WorkspaceId, key: &str) -> Option<&Instance> {
+        let id = self.active().filter(|w| w.id == workspace)?.focused()?;
+        let extension = self.layout.as_ref()?.surface(id)?.extension.as_ref()?;
+        self.extensions.get(&id).filter(|_| extension.key == key)
+    }
+
+    pub(super) fn deliver_intent(
+        &mut self,
+        navigation: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pending) = self.pending_intent.take()
+            && Some(pending.navigation) == navigation
+            && let Some(view) = self.focused_extension(pending.workspace, pending.key)
+        {
+            view.content.handle(pending.intent, window, cx);
+        }
+    }
+
+    pub(super) fn extension_command(
+        &mut self,
+        surface: SurfaceId,
+        id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_focus(window, cx);
+        if self.origin().surface == Some(surface)
+            && self.navigation.is_none()
+            && let Some(instance) = self.extensions.get(&surface)
+            && instance.content.available(id, cx)
+        {
+            instance.content.handle(Intent::Command(id), window, cx);
+        } else {
+            self.message = "This action is no longer available.".into();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn extension_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.navigation.is_some()
+            || self.palette.is_some()
+            || self.rename.is_some()
+            || self.menu.is_some()
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        let Some(surface) = self.origin().surface else {
+            return;
+        };
+        let Some(instance) = self.extensions.get(&surface) else {
+            return;
+        };
+        let matched = instance
+            .commands(cx)
+            .find(|(_, b)| {
+                b.match_keystrokes(std::slice::from_ref(&event.keystroke)) == Some(false)
+            })
+            .map(|(command, _)| command.id);
+        if let Some(id) = matched {
+            if !event.is_held {
+                self.extension_command(surface, id, window, cx);
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn needs_confirmation(&self, cx: &App) -> bool {
+        self.extensions
+            .values()
+            .any(|e| e.content.needs_confirmation(cx))
+    }
+
+    /// Check all affected native views before asking the server to stop any sibling shells.
+    pub(super) fn close_with_extensions(
+        &mut self,
+        target: Option<CloseTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.confirming {
+            return;
+        }
+        let ids: Vec<_> = self
+            .extensions
+            .iter()
+            .filter(|(id, instance)| {
+                target
+                    .as_ref()
+                    .is_none_or(|t| t.bindings.iter().any(|(s, _)| s == *id))
+                    && instance.content.needs_confirmation(cx)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if ids.is_empty() {
+            self.finish_close(target, window, cx);
+            return;
+        }
+        self.confirming = true;
+        cx.spawn_in(window, async move |host, cx| {
+            let mut allow = true;
+            for id in ids {
+                let Ok(Some(task)) = host.update_in(cx, |view, w, cx| {
+                    view.extensions
+                        .get(&id)
+                        .map(|instance| instance.content.prepare_close(w, cx))
+                }) else {
+                    allow = false;
+                    break;
+                };
+                if !task.await {
+                    allow = false;
+                    break;
+                }
+            }
+            let _ = host.update_in(cx, |v, w, cx| {
+                v.confirming = false;
+                if allow {
+                    v.finish_close(target, w, cx);
+                } else {
+                    v.restore_focus(w, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_close(
+        &mut self,
+        target: Option<CloseTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = target else {
+            window.remove_window();
+            return;
+        };
+        if self.connected && self.closing_tab(&target).is_some() {
+            self.navigate(
+                Request::CloseTerminals {
+                    target,
+                    confirmed: false,
+                },
+                window,
+                cx,
+            );
+        } else {
+            self.message = "The tab or session changed. Close canceled.".into();
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        settings::Startup,
+        workspace::{
+            Builtin, WorkspaceView,
+            connection::{Connection, Update},
+        },
+    };
+    use gpui_kit::{AppContext, TestAppContext, base::Root, test::TestWindowExt};
+    use tuty_extension::Intent;
+    use tuty_protocol::{
+        Extension, Layout, SurfaceId, SurfaceInfo, Tab, TabId, Tree, Workspace, WorkspaceId,
+    };
+
+    #[gpui_kit::test]
+    fn editor_commands_recheck_availability_and_cancel_keeps_the_tab(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("notes.txt");
+        std::fs::write(&file, "original").unwrap();
+        let (connection, requests) = Connection::for_test();
+        let workspace = WorkspaceId::new();
+        let tab = TabId::new();
+        let id = SurfaceId::new();
+        let layout = Layout {
+            tree: Tree {
+                active: Some(workspace),
+                workspaces: vec![Workspace {
+                    id: workspace,
+                    name: "Project".into(),
+                    root: root.path().into(),
+                    tabs: vec![Tab {
+                        id: tab,
+                        name: "Editor".into(),
+                        automatic_title: true,
+                        left: id,
+                        right: None,
+                        focus: id,
+                        ratio: 500,
+                    }],
+                    active_tab: Some(tab),
+                    overlay: vec![],
+                    overlay_tab: None,
+                    overlay_visible: false,
+                }],
+                ..Tree::default()
+            },
+            surfaces: vec![SurfaceInfo {
+                id,
+                directory: root.path().into(),
+                session: None,
+                extension: Some(Extension {
+                    key: "editor".into(),
+                    title: "Editor".into(),
+                }),
+            }],
+            activity: Default::default(),
+            activity_revision: 0,
+        };
+        let mut host = None;
+        let window = cx.add_window(|w, cx| {
+            Startup::for_test().install(w, cx);
+            let entity =
+                cx.new(|cx| WorkspaceView::with_connection(Default::default(), connection, w, cx));
+            host = Some(entity.clone());
+            Root::new(entity, w, cx)
+        });
+        let host = host.unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.activate_window();
+            host.update(cx, |v, cx| {
+                v.apply(
+                    Update {
+                        layout: Some(layout),
+                        connected: Some(true),
+                        ..Update::default()
+                    },
+                    w,
+                    cx,
+                );
+                v.extensions[&id]
+                    .content
+                    .handle(Intent::Open(file.clone().into()), w, cx);
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            host.update(cx, |v, cx| {
+                assert!(!v.extensions[&id].content.available("save", cx));
+                v.extension_command(id, "save", w, cx);
+                assert!(v.message.contains("no longer available"));
+            });
+            w.input("changed", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, w, cx| {
+            host.update(cx, |v, cx| {
+                assert!(v.extensions[&id].content.available("save", cx));
+                v.perform(Builtin::CloseTab, w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(requests.try_recv().is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+        cx.update_window(window.into(), |_, w, cx| {
+            host.update(cx, |v, cx| {
+                assert!(v.needs_confirmation(cx));
+                v.perform(Builtin::CloseTab, w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "changedoriginal");
+        assert!(requests.try_recv().is_ok());
+    }
+}

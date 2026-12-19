@@ -63,6 +63,9 @@ commands! {
     ToggleSidebar => PanelLeft, "Toggle sidebar", "cmd-ctrl-s", "⌃⌘S";
     Settings => Settings, "Settings", "cmd-,", "⌘,";
     OpenProject => FolderPlus, "Open project folder", "cmd-o", "⌘O";
+    OpenEditor => FileCode, "Open editor", "cmd-alt-e", "⌥⌘E";
+    FindFile => FileSearch, "Find file", "cmd-p", "⌘P";
+    SearchProject => Search, "Search project", "cmd-shift-f", "⇧⌘F";
     RenameWorkspace => Pencil, "Rename workspace";
     CloseProject => X, "Close empty workspace";
     NewTab => SquareTerminal, "New terminal tab", "cmd-t", "⌘T";
@@ -110,6 +113,10 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
         } else {
             Menu::new("File").items([
                 Item::action("Open Project…", OpenProject),
+                Item::action("Open Editor", OpenEditor),
+                Item::action("Find File…", FindFile),
+                Item::action("Search Project…", SearchProject),
+                Item::separator(),
                 Item::action("New Terminal Tab", NewTab),
                 Item::action("New Overlay Terminal", NewOverlay),
                 Item::separator(),
@@ -145,7 +152,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::separator(),
                 Item::action("Move Tab to Overlay", MoveTabToOverlay),
                 Item::action("Move Tab to Workspace", MoveTabToWorkspace),
-                Item::submenu(Menu::new("Move Terminal").items([
+                Item::submenu(Menu::new("Move Pane").items([
                     Item::action("New Tab", MoveToTab),
                     Item::action("Overlay", MoveToOverlay),
                     Item::action("Left Pane", MoveLeft),
@@ -326,7 +333,9 @@ impl WorkspaceView {
                     })
                 }
             }
-            UseTerminalTitle => tab.is_some_and(|tab| !tab.automatic_title),
+            UseTerminalTitle => tab.is_some_and(|tab| {
+                !tab.automatic_title && self.extension_icon(tab.focus).is_none()
+            }),
             RenameTab | CloseTab => tab.is_some(),
             RestartShell | Terminate => target
                 .surface
@@ -405,6 +414,14 @@ impl WorkspaceView {
         let id = workspace.id;
         let tab = self.tab_at(target);
         let action = match command {
+            OpenEditor | FindFile | SearchProject => {
+                let intent = match command {
+                    FindFile => Some(tuty_extension::Intent::Command("files")),
+                    SearchProject => Some(tuty_extension::Intent::Command("search")),
+                    _ => None,
+                };
+                return self.open_extension::<tuty_editor::Editor>(id, intent, window, cx);
+            }
             NewTab => return self.launch_in(id, Placement::Tab, window, cx),
             NewOverlay => return self.launch_in(id, Placement::Overlay, window, cx),
             SplitRight => {
@@ -504,14 +521,7 @@ impl WorkspaceView {
                     .as_ref()
                     .and_then(|l| l.close_target(id, tab.id, pane))
                 {
-                    self.navigate(
-                        Request::CloseTerminals {
-                            target,
-                            confirmed: false,
-                        },
-                        window,
-                        cx,
-                    );
+                    self.close_with_extensions(Some(target), window, cx);
                 }
                 return;
             }
