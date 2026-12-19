@@ -34,6 +34,8 @@ The application registers `tuty-editor` through the `tuty-extension` host contra
 | Review diagnostics | Click the language server in the status bar or press **⇧⌘M** in a source file. **F8** and **⇧F8** cycle through diagnostics |
 | Restart a language server | Use **Restart language server** in the palette or click its offline indicator |
 
+The file tree dims names that Git ignores. Expand folders to browse ignored files, or use **Refresh files** to pick up changes made outside the editor. Saving a `.gitignore` file in the editor refreshes the tree.
+
 Workspace terminals recognize local paths, line and column suffixes, GitHub line anchors and OSC 8 links. Command-click opens a file in the existing editor. For plain relative paths the server samples the shell's working directory when it reads the output. Synchronized terminal updates use the directory when the parser applies the buffered batch. The directory follows the text through scrolling and reflow. A command that switches directories several times in one read or changes directory only in a child can still need an absolute path or a file URL. The workspace root is the last lookup location. Web links open in the browser. The built-in handlers do not execute shell commands.
 
 The editor reads UTF-8 files up to 32 MiB. Saving uses a temporary file beside the original, preserves the executable bit, UTF-8 BOM and existing line endings, including mixed CRLF and LF, and checks for external edits before replacing the file. Undo and redo restore the line endings of removed rows, even after a save. Each direction keeps up to 32 MiB of newline markers. New lines inherit a neighboring style. On a conflict, copy unsaved changes before reopening.
