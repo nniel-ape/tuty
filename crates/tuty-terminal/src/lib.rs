@@ -1,13 +1,11 @@
 //! Alacritty adapter. Engine types never leave this crate.
 mod input;
+mod output;
 use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     grid::Dimensions,
     index::{Column, Line},
-    term::{
-        Config, Term, TermMode,
-        cell::{Flags, Hyperlink as GridLink},
-    },
+    term::{Config, Term, TermMode, cell::Flags},
     vte::ansi::{self, Color, NamedColor, Processor},
 };
 use std::sync::{Arc, Mutex};
@@ -35,10 +33,6 @@ impl Dimensions for Geometry {
         usize::from(self.0.columns)
     }
 }
-
-// An ESC byte terminates an OSC sequence and cannot occur in an OSC 8 ID.
-// Private attributes follow the grid through scrollback, reflow and cell edits.
-const DIRECTORY_ID: &str = "\x1btuty-directory";
 
 /// The session owner serializes calls. Only viewport cells are projected on demand.
 pub struct Terminal {
@@ -81,24 +75,8 @@ impl Terminal {
     /// hyperlink attribute. Real OSC 8 links always take precedence and the
     /// private tag is never exposed to the client as a URI.
     pub fn advance_in(&mut self, bytes: &[u8], directory: &std::path::Path) -> Vec<u8> {
-        let Some(path) = directory.to_str() else {
-            return self.advance(bytes);
-        };
-        // Recheck the template after possible OSC terminators, cursor restores
-        // (ESC 8, CSI u), screen switches (CSI ... h/l) and a full reset (ESC c).
-        // Splitting on final bytes also works for escapes spanning two PTY reads.
-        for part in bytes.split_inclusive(|&byte| {
-            matches!(byte, b'\x07' | b'\\' | b'8' | b'u' | b'h' | b'l' | b'c')
-        }) {
-            let template = &mut self.term.grid_mut().cursor.template;
-            if template
-                .hyperlink()
-                .is_none_or(|link| link.id() == DIRECTORY_ID && link.uri() != path)
-            {
-                template.set_hyperlink(Some(GridLink::new(Some(DIRECTORY_ID), path.to_owned())));
-            }
-            self.parser.advance(&mut self.term, part);
-        }
+        let mut output = output::Output::new(&mut self.term, directory.to_str());
+        self.parser.advance(&mut output, bytes);
         self.finish_output()
     }
 
@@ -189,7 +167,7 @@ impl Terminal {
                 }
                 if let Some(link) = c.hyperlink().filter(|_| !c.flags.contains(Flags::HIDDEN)) {
                     let index = cells.len();
-                    if link.id() == DIRECTORY_ID {
+                    if link.id() == output::DIRECTORY_ID {
                         if directories
                             .last()
                             .is_none_or(|last| last.directory.as_os_str() != link.uri())
@@ -475,6 +453,7 @@ mod tests {
     fn restoring_the_cursor_does_not_restore_an_old_output_directory() {
         for (save, restore) in [
             ("\x1b7", "\x1b8"),
+            ("\x1b7", "\x1b[?2026h\x1b8"),
             ("\x1b[s", "\x1b[u"),
             ("\x1b[?1049h", "\x1b[?1049l"),
             ("", "\x1bc"),
@@ -482,12 +461,47 @@ mod tests {
             let mut t = Terminal::new(Size::default());
             t.advance_in(format!("{save}STAGE").as_bytes(), "/a".as_ref());
             t.advance_in(format!("{restore}note.rs").as_bytes(), "/b".as_ref());
+            if restore.starts_with("\x1b[?2026h") {
+                assert_eq!(t.screen(0, Status::Running).cells[0].text, "S");
+                t.advance_in(b"\x1b[?2026l", "/b".as_ref());
+            }
             let screen = t.screen(0, Status::Running);
             assert_eq!(screen.cells[0].text, "n");
             let tag = screen.directories.first().expect("directory after restore");
             assert_eq!(tag.start, 0);
             assert_eq!(tag.directory.to_str(), Some("/b"), "{restore:?}");
         }
+    }
+
+    #[test]
+    fn synchronized_output_keeps_explicit_links_and_retags_after_their_terminator() {
+        let mut tagged = Terminal::new(Size::default());
+        let mut bare = Terminal::new(Size::default());
+        for (dir, bytes) in [
+            ("/a", "\x1b7STAGE"),
+            (
+                "/b",
+                "\x1b[?2026h\x1b8\x1b]8;;https://example.org\x07web\x1b]8;;\x07note.rs\x1b[?2026l",
+            ),
+            (
+                "/b",
+                "\x1b[6n\x1b[?2004h\x1b]2;Title\x07\r\n\x1b[32m界\x1b[0m",
+            ),
+        ] {
+            assert_eq!(
+                tagged.advance_in(bytes.as_bytes(), dir.as_ref()),
+                bare.advance(bytes.as_bytes())
+            );
+        }
+        let mut screen = tagged.screen(0, Status::Running);
+        assert_eq!(screen.links[0].uri, "https://example.org");
+        assert_eq!(screen.directories[0].directory.to_str(), Some("/b"));
+        assert_eq!(screen.directories[0].start, 3);
+        screen.directories.clear();
+        assert_eq!(
+            serde_json::to_value(screen).unwrap(),
+            serde_json::to_value(bare.screen(0, Status::Running)).unwrap()
+        );
     }
 
     #[test]
