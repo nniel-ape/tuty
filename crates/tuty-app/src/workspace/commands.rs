@@ -127,7 +127,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::action("Close Pane", ClosePane),
                 Item::action("Close Tab", CloseTab),
                 Item::action("Close Empty Workspace", CloseProject),
-                Item::action("Close Window", CloseWindow),
+                Item::action("Close File or Window", CloseWindow),
             ])
         },
         Menu::new("Edit").items([

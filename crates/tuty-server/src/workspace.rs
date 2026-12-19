@@ -140,6 +140,28 @@ impl Model {
         self.tree.revision
     }
 
+    /// Headless layout operations may detach terminals without ending their jobs.
+    /// A native view requires the host's checked close path first.
+    pub fn check_detach(&self, action: &LayoutAction) -> Result<()> {
+        match *action {
+            LayoutAction::Close { surface } => {
+                self.restore(surface)?;
+            }
+            LayoutAction::CloseTab { workspace, tab } => {
+                let row = self
+                    .workspace(workspace)?
+                    .tabs()
+                    .find(|row| row.id == tab)
+                    .context("unknown tab in workspace")?;
+                for surface in row.surfaces() {
+                    self.restore(surface)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn close_action(&self, target: &CloseTarget) -> Result<LayoutAction> {
         let workspace = self
             .tree

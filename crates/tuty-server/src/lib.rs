@@ -360,7 +360,10 @@ impl Connection {
             }
             let mut stop = Vec::new();
             let action = match edit {
-                LayoutEdit::Apply(action) | LayoutEdit::Present(action) => action,
+                LayoutEdit::Apply(action) | LayoutEdit::Present(action) => {
+                    store.model.check_detach(&action).map_err(invalid)?;
+                    action
+                }
                 LayoutEdit::Close { target, confirmed } => {
                     // A second client may have moved the tab or replaced a shell
                     // while the first client was showing the confirmation.

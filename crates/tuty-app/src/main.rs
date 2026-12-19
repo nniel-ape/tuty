@@ -51,7 +51,9 @@ fn main() -> Result<()> {
             KeyBinding::new("cmd-a", SelectScreen, Some("Terminal")),
         ]);
         workspace::bind(cx);
-        cx.on_action(|_: &Quit, cx| settings::quit(cx));
+        if options.session.is_some() {
+            cx.on_action(|_: &Quit, cx| settings::quit(cx));
+        }
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 settings::quit(cx);

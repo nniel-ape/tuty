@@ -1,6 +1,13 @@
 //! A surface ID names a live view. Placement and visibility never construct a second one.
 use super::{OpenPalette, WorkspaceView};
-use gpui_kit::{assets::IconName, component::WindowExt, *};
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        Sizable, WindowExt,
+        button::{Button, ButtonVariants},
+    },
+    *,
+};
 use std::path::PathBuf;
 use tuty_editor::Editor;
 use tuty_extension::{Command, Event, Extension, Intent};
@@ -9,7 +16,7 @@ use tuty_protocol::{CloseTarget, Layout, LayoutAction, Request, SurfaceId, Works
 struct Registration {
     key: &'static str,
     icon: IconName,
-    create: fn(PathBuf, SurfaceId, &mut Window, &mut Context<WorkspaceView>) -> Instance,
+    create: fn(PathBuf, &mut Window, &mut Context<WorkspaceView>) -> Instance,
 }
 
 impl Registration {
@@ -63,7 +70,15 @@ impl<T: Extension> Hosted for Entity<T> {
     }
 }
 
+/// Another client may close a clean view while this window has unsaved edits.
+struct Recovery {
+    workspace: WorkspaceId,
+    root: PathBuf,
+    extension: tuty_protocol::Extension,
+}
+
 pub(super) struct Instance {
+    recovery: Option<Recovery>,
     content: Box<dyn Hosted>,
     bindings: Vec<(&'static Command, KeyBinding)>,
     _events: Subscription,
@@ -93,7 +108,6 @@ impl Instance {
 
 fn create<T: Extension>(
     root: PathBuf,
-    id: SurfaceId,
     window: &mut Window,
     cx: &mut Context<WorkspaceView>,
 ) -> Instance {
@@ -101,12 +115,17 @@ fn create<T: Extension>(
     let events = cx.subscribe_in(
         &view,
         window,
-        move |host, _, event, window, cx| match event {
+        move |host, source, event, window, cx| match event {
             Event::StatusChanged => cx.notify(),
             Event::Open(location) => {
                 if let Some(workspace) = host.active().filter(|w| {
-                    w.visible_tab()
-                        .is_some_and(|t| t.surfaces().any(|s| s == id))
+                    w.visible_tab().is_some_and(|t| {
+                        t.surfaces().any(|id| {
+                            host.extensions.get(&id).is_some_and(|instance| {
+                                instance.view().entity_id() == source.entity_id()
+                            })
+                        })
+                    })
                 }) {
                     host.open_extension::<Editor>(
                         workspace.id,
@@ -128,6 +147,7 @@ fn create<T: Extension>(
         })
         .collect();
     Instance {
+        recovery: None,
         content: Box::new(view),
         bindings,
         _events: events,
@@ -154,13 +174,32 @@ impl WorkspaceView {
     pub(super) fn update_extensions(
         &mut self,
         layout: &Layout,
+        closed_here: &[SurfaceId],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let visible = layout.tree.active_workspace().and_then(|w| w.visible_tab());
         self.extensions.retain(|id, instance| {
             if layout.surface(*id).is_none() {
-                return false;
+                if closed_here.contains(id) || !instance.content.needs_confirmation(cx) {
+                    return false;
+                }
+                if instance.recovery.is_none()
+                    && let Some(previous) = self.layout.as_ref()
+                    && let Some(info) = previous.surface(*id)
+                    && let Some(extension) = &info.extension
+                    && let Some(owner) = previous
+                        .tree
+                        .workspaces
+                        .iter()
+                        .find(|ws| ws.tabs().any(|row| row.surfaces().any(|s| s == *id)))
+                {
+                    instance.recovery = Some(Recovery {
+                        workspace: owner.id,
+                        root: owner.root.clone(),
+                        extension: extension.clone(),
+                    });
+                }
             }
             let shown = visible.is_some_and(|tab| tab.surfaces().any(|s| s == *id));
             if instance.visible != shown {
@@ -176,12 +215,105 @@ impl WorkspaceView {
             let Some(extension) = &info.extension else {
                 continue;
             };
-            if let Some(registration) = EXTENSIONS.iter().find(|r| r.key == extension.key) {
-                self.extensions.entry(id).or_insert_with(|| {
-                    (registration.create)(info.directory.clone(), id, window, cx)
-                });
+            if self.extensions.contains_key(&id) {
+                continue;
+            }
+            let retained = self.extensions.iter().find_map(|(&old, instance)| {
+                let r = instance.recovery.as_ref()?;
+                (r.extension.key == extension.key
+                    && r.root == info.directory
+                    && (layout.tree.active == Some(r.workspace)
+                        || layout.tree.workspace(r.workspace).is_none()))
+                .then_some(old)
+            });
+            if let Some(old) = retained
+                && let Some(mut view) = self.extensions.remove(&old)
+            {
+                view.recovery = None;
+                view.visible = true;
+                view.content.visible(true, cx);
+                self.extensions.insert(id, view);
+            } else if let Some(registration) = EXTENSIONS.iter().find(|r| r.key == extension.key) {
+                self.extensions.insert(
+                    id,
+                    (registration.create)(info.directory.clone(), window, cx),
+                );
             }
         }
+    }
+
+    pub(super) fn recovery_notice(&self, cx: &Context<Self>) -> Option<Div> {
+        let (&id, recovery) = self
+            .extensions
+            .iter()
+            .find_map(|(id, view)| Some((id, view.recovery.as_ref()?)))?;
+        let title = format!(
+            "{} was closed elsewhere. Your unsaved changes in {} are still here.",
+            recovery.extension.title,
+            recovery.root.display()
+        );
+        let workspace = recovery.workspace;
+        let extension = recovery.extension.clone();
+        let reopen = self.connected && self.layout.as_ref()?.tree.workspace(workspace).is_some();
+        Some(
+            self.notice("recovery-notice", title, false, cx)
+                .children(reopen.then(|| {
+                    Button::new("recover-view")
+                        .small()
+                        .outline()
+                        .label("Reopen")
+                        .on_click(cx.listener(move |host, _, window, cx| {
+                            if host.navigation.is_none()
+                                && host
+                                    .extensions
+                                    .get(&id)
+                                    .is_some_and(|v| v.recovery.is_some())
+                            {
+                                host.navigate(
+                                    Request::Layout(LayoutAction::OpenExtension {
+                                        workspace,
+                                        extension: extension.clone(),
+                                    }),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
+                }))
+                .child(
+                    Button::new("review-view")
+                        .small()
+                        .ghost()
+                        .label("Save or discard…")
+                        .on_click(cx.listener(move |host, _, window, cx| {
+                            if host.confirming {
+                                return;
+                            }
+                            let Some(view) =
+                                host.extensions.get(&id).filter(|v| v.recovery.is_some())
+                            else {
+                                return;
+                            };
+                            host.confirming = true;
+                            let decision = view.content.prepare_close(window, cx);
+                            cx.spawn(async move |host, cx| {
+                                let close = decision.await;
+                                let _ = host.update(cx, |v, cx| {
+                                    v.confirming = false;
+                                    if close
+                                        && v.extensions
+                                            .get(&id)
+                                            .is_some_and(|e| e.recovery.is_some())
+                                    {
+                                        v.extensions.remove(&id);
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        })),
+                ),
+        )
     }
 
     pub(super) fn open_extension<T: Extension>(
@@ -260,6 +392,20 @@ impl WorkspaceView {
         } else {
             self.message = "This action is no longer available.".into();
             cx.notify();
+        }
+    }
+
+    pub(super) fn close_file_or_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.navigation.is_some() || self.confirming {
+            return;
+        }
+        if let Some(id) = self.origin().surface
+            && let Some(view) = self.extensions.get(&id)
+            && view.content.available("close", cx)
+        {
+            self.extension_command(id, "close", window, cx);
+        } else {
+            self.close_with_extensions(None, window, cx);
         }
     }
 
@@ -401,7 +547,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn editor_commands_recheck_availability_and_cancel_keeps_the_tab(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys([gpui_kit::KeyBinding::new("cmd-q", crate::Quit, None)]);
+        });
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("notes.txt");
         std::fs::write(&file, "original").unwrap();
@@ -458,7 +607,7 @@ mod tests {
             host.update(cx, |v, cx| {
                 v.apply(
                     Update {
-                        layout: Some(layout),
+                        layout: Some(layout.clone()),
                         connected: Some(true),
                         ..Update::default()
                     },
@@ -498,7 +647,53 @@ mod tests {
         assert!(requests.try_recv().is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
         cx.update_window(window.into(), |_, w, cx| {
+            crate::settings::show(Some(host.downgrade()), w, cx);
+            w.render_frame(cx);
+            w.press("cmd-q", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            cx.has_pending_prompt(),
+            "Quit from Settings should ask about edits"
+        );
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, w, cx| {
+            use gpui_kit::component::WindowExt;
+            w.close_dialog(cx);
             host.update(cx, |v, cx| {
+                let mut removed = layout.clone();
+                removed.surfaces.clear();
+                removed.tree.workspaces[0].tabs.clear();
+                removed.tree.workspaces[0].active_tab = None;
+                v.apply(
+                    Update {
+                        layout: Some(removed),
+                        ..Update::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(
+                    v.needs_confirmation(cx),
+                    "Another window cannot discard our edits"
+                );
+                let mut reopened = layout.clone();
+                let new_id = SurfaceId::new();
+                reopened.surfaces[0].id = new_id;
+                let row = &mut reopened.tree.workspaces[0].tabs[0];
+                row.left = new_id;
+                row.focus = new_id;
+                v.apply(
+                    Update {
+                        layout: Some(reopened),
+                        ..Update::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(v.extensions[&new_id].content.available("save", cx));
                 assert!(v.needs_confirmation(cx));
                 v.perform(Builtin::CloseTab, w, cx);
             });

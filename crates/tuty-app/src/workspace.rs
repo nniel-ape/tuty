@@ -215,6 +215,19 @@ impl WorkspaceView {
         .detach();
         let switcher_keys = Self::intercept_switcher_keys(window, cx);
         let host = cx.weak_entity();
+        // Each Tuty process owns one window. Dialogs (including Settings) are
+        // siblings of WorkspaceView and can bypass all view-level actions.
+        let handle = window.window_handle();
+        let owner = host.clone();
+        App::on_action(cx, move |_: &crate::Quit, cx| {
+            let owner = owner.clone();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ =
+                        owner.update(cx, |view, cx| view.close_with_extensions(None, window, cx));
+                });
+            });
+        });
         window.on_window_should_close(cx, move |window, cx| {
             host.update(cx, |view, cx| {
                 if !view.needs_confirmation(cx) {
@@ -371,7 +384,7 @@ impl WorkspaceView {
                 .tree
                 .active_workspace()
                 .and_then(Workspace::visible_tab);
-            self.update_extensions(&layout, window, cx);
+            self.update_extensions(&layout, &update.closed_here, window, cx);
             self.panes.retain(|id, pane| {
                 layout
                     .surface(*id)
@@ -1282,6 +1295,7 @@ impl Render for WorkspaceView {
             .flex_1()
             .flex()
             .flex_col()
+            .children(self.recovery_notice(cx))
             .children((!self.message.is_empty()).then(|| {
                 let connecting = self.message == "Connecting…";
                 self.notice("workspace-status", self.message.clone(), !connecting, cx)
@@ -1404,10 +1418,7 @@ impl Render for WorkspaceView {
                 }),
             )
             .on_action(cx.listener(|view, _: &CloseWindow, window, cx| {
-                view.close_with_extensions(None, window, cx)
-            }))
-            .on_action(cx.listener(|view, _: &crate::Quit, window, cx| {
-                view.close_with_extensions(None, window, cx)
+                view.close_file_or_window(window, cx)
             }))
             .on_action(cx.listener(|view, _: &OpenPalette, window, cx| {
                 view.dismiss_switcher(window, cx);

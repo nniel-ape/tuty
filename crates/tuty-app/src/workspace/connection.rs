@@ -30,6 +30,8 @@ pub(super) enum ShellRestore {
 #[derive(Default)]
 pub(super) struct Update {
     pub layout: Option<Layout>,
+    /// Confirmed by this window, recorded atomically with the resulting projection.
+    pub closed_here: Vec<SurfaceId>,
     pub connected: Option<bool>,
     pub message: Option<String>,
     pub navigation: Option<u64>,
@@ -162,7 +164,7 @@ impl Worker {
         self.workspace = None;
         self.restores
             .retain(|_, state| matches!(state, ShellRestore::Replaced(_)));
-        let startup = self.prepare_layout(layout);
+        let startup = self.prepare_layout(layout, vec![]);
         self.send(Request::Commands { revision: None })?;
         self.next_commands_poll = Instant::now() + Duration::from_secs(1);
         let mut update = self
@@ -183,6 +185,12 @@ impl Worker {
         let restoring = match &request {
             Request::Restore { surface } => Some(*surface),
             _ => None,
+        };
+        let closed = match &request {
+            Request::CloseTerminals { target, .. } => {
+                target.bindings.iter().map(|(id, _)| *id).collect()
+            }
+            _ => vec![],
         };
         let mut response = match client.request(request) {
             Ok(response) => response,
@@ -213,7 +221,7 @@ impl Worker {
             })?;
         }
         match response {
-            Response::Layout(layout) => self.prepare_layout(layout)?,
+            Response::Layout(layout) => self.prepare_layout(layout, closed)?,
             Response::ConfirmClose { target, busy } => {
                 self.update
                     .lock()
@@ -238,7 +246,7 @@ impl Worker {
         Ok(())
     }
 
-    fn prepare_layout(&mut self, mut layout: Layout) -> anyhow::Result<()> {
+    fn prepare_layout(&mut self, mut layout: Layout, closed: Vec<SurfaceId>) -> anyhow::Result<()> {
         let result = self.prepare_shells(&mut layout);
         self.revision = if matches!(result, Ok(true)) {
             Some(layout.tree.revision)
@@ -263,6 +271,7 @@ impl Worker {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         update.layout = Some(layout);
+        update.closed_here.extend(closed);
         update.restores = Some(self.restores.clone());
         result.map(|_| ())
     }

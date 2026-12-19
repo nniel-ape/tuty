@@ -62,10 +62,15 @@ impl WorkspaceView {
             } else {
                 "A process may still be running in the right pane."
             };
+            let sessions = if target.bindings.iter().all(|(_, id)| id.is_some()) {
+                "both sessions"
+            } else {
+                "the session"
+            };
             (
                 "Close tab?",
                 "Close Tab",
-                format!("{activity} Closing this tab stops both sessions."),
+                format!("{activity} Closing this tab stops {sessions}."),
             )
         } else {
             (

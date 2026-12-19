@@ -178,7 +178,28 @@ def main():
         command("click id:zoom-in")
         command("wait 500")  # Let GPUI decode the PNG on its background executor.
         scroll_preview("image")
-        print("Search, Markdown scrolling, PDF page navigation and zoomed image scrolling passed.")
+        command("key cmd-w")
+        until(lambda: shown("pdf-page"))
+        command("key cmd-w")
+        until(lambda: any("An **example**" in e["value"] for e in inputs()))
+        print("Search, preview scrolling and closing individual files with Command-W passed.")
+        command("key cmd-down")
+        command("type delay=2 retained draft")
+        until(lambda: any("retained draft" in e["value"] for e in inputs()))
+        # Another GUI can close the same view without knowing about this window's edits.
+        closed = wire.request("close_terminals", {"confirmed": False, "target": {
+            "workspace": workspace_id, "tab": workspace()["overlay_tab"], "overlay": True,
+            "pane": editor, "bindings": [[editor, None]],
+        }})
+        assert closed["result"] == "layout"
+        until(lambda: shown("recover-view"))
+        command("click id:recover-view")
+        until(lambda: any(e["focused"] and "retained draft" in e["value"] for e in inputs()))
+        assert not shown("recover-view")
+        assert editor not in [s["id"] for s in tree()["surfaces"]]
+        command("key cmd-s")
+        until(lambda: (project / "README.md").read_text().endswith("retained draft"))
+        print("External close retained the unsaved document and reopened it under a new surface ID.")
     except Exception:
         if window and window.process.poll() is None:
             screenshot("failure")

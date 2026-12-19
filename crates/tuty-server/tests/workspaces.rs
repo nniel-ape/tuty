@@ -143,6 +143,16 @@ async fn extension_is_unique_movable_and_never_restores_as_a_shell() {
         assert!(info.session.is_none());
         assert!(client.request(Request::Restore { surface }).is_err());
         let project = layout.tree.active_workspace().unwrap();
+        for action in [
+            LayoutAction::Close { surface },
+            LayoutAction::CloseTab {
+                workspace: project.id,
+                tab: project.overlay_tab.unwrap(),
+            },
+        ] {
+            assert!(client.request(Request::Layout(action)).is_err());
+            assert!(tree(&mut client).surface(surface).is_some());
+        }
         let target = layout
             .close_target(project.id, project.overlay_tab.unwrap(), None)
             .unwrap();
