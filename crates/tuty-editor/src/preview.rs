@@ -7,7 +7,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable,
         button::{Button, ButtonVariants},
-        text::TextView,
+        text::{TextView, TextViewState},
     },
     prelude::FluentBuilder,
     *,
@@ -270,7 +270,12 @@ impl Editor {
             if buffer.markdown.is_some() {
                 buffer.markdown = None;
             } else {
-                buffer.markdown = Some(buffer.input.read(cx).value());
+                let text = buffer.input.read(cx).value();
+                buffer.markdown = Some(cx.new(|cx| {
+                    TextViewState::markdown(&text, cx)
+                        .scrollable(true)
+                        .selectable(true)
+                }));
             }
             self.focus_handle(cx).focus(window, cx);
             cx.notify();
@@ -280,7 +285,7 @@ impl Editor {
     pub(super) fn markdown(
         &self,
         buffer: &Buffer,
-        source: SharedString,
+        source: Entity<TextViewState>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let editor = cx.weak_entity();
@@ -292,20 +297,42 @@ impl Editor {
             .to_path_buf();
         let images = base.clone();
         let id = buffer.input.entity_id();
+        let scroll = source.clone();
         div()
             .id(("markdown-preview", id))
             .test_support()
             .role(Role::Group)
             .aria_label("Markdown preview")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_hidden()
             .flex()
             .justify_center()
+            .on_key_down(move |event, _, cx| {
+                let key = &event.keystroke;
+                if key.modifiers.alt || key.modifiers.control || key.modifiers.shift {
+                    return;
+                }
+                let list = scroll.read(cx).list_state();
+                let page = (list.viewport_bounds().size.height - px(36.)).max(px(36.));
+                match (key.key.as_str(), key.modifiers.platform) {
+                    ("home", _) | ("up", true) => list.scroll_to_reveal_item(0),
+                    ("end", _) | ("down", true) => list.scroll_to_end(),
+                    ("up", false) => list.scroll_by(-px(36.)),
+                    ("down", false) => list.scroll_by(px(36.)),
+                    ("pageup", false) => list.scroll_by(-page),
+                    ("pagedown" | "space", false) => list.scroll_by(page),
+                    _ => return,
+                }
+                scroll.update(cx, |_, cx| cx.notify());
+                cx.stop_propagation();
+            })
             .child(
-                div().w_full().max_w(px(840.)).p_5().child(
-                    TextView::markdown(("markdown", id), source)
+                div().size_full().max_w(px(840.)).px_4().py_2().child(
+                    // The view virtualizes the Markdown blocks within this fixed viewport.
+                    TextView::new(&source)
                         .selectable(true)
-                        .scrollable(false)
+                        .scrollable(true)
+                        .size_full()
                         .image_source(move |uri| {
                             let path = uri.to_string();
                             if path.contains("://") {

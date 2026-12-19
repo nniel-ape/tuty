@@ -14,6 +14,7 @@ use gpui_kit::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariants},
         input::{Editor as CodeEditor, EditorState, InputEvent, Position, Rope, RopeExt},
+        text::TextViewState,
     },
     prelude::FluentBuilder,
     *,
@@ -48,7 +49,7 @@ struct Buffer {
     source: Source,
     input: Entity<EditorState>,
     saved: Rope,
-    markdown: Option<SharedString>,
+    markdown: Option<Entity<TextViewState>>,
     dirty: bool,
     saving: bool,
     _changes: Subscription,
@@ -104,9 +105,11 @@ impl Focusable for Editor {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.picker_focus(cx)
             .or_else(|| match self.document()? {
-                Document::Text(b) if b.markdown.is_none() => Some(b.input.focus_handle(cx)),
+                Document::Text(b) => Some(b.markdown.as_ref().map_or_else(
+                    || b.input.focus_handle(cx),
+                    |preview| preview.read(cx).focus_handle().clone(),
+                )),
                 Document::Media(_, view) => Some(view.focus_handle(cx)),
-                _ => None,
             })
             .unwrap_or_else(|| self.focus.clone())
     }

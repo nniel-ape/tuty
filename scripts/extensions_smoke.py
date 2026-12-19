@@ -37,7 +37,10 @@ def main():
     project.mkdir()
     source = project / "example.rs"
     source.write_text('fn main() {\n    println!("Hello, world!");\n}\n')
-    (project / "README.md").write_text("# Project\n\nAn **example** with a [source file](example.rs).\n")
+    (project / "README.md").write_text(
+        "# Project\n\nAn **example** with a [source file](example.rs).\n\n"
+        + "".join(f"## Section {n}\n\nBody of section {n}.\n\n" for n in range(1, 41))
+    )
     (project / "pages.pdf").write_bytes(pdf_fixture())
     socket = root / "control.sock"
     server = subprocess.Popen([BIN / "tuty-server", "--socket", socket])
@@ -138,7 +141,28 @@ def main():
         until(lambda: any(e["focused"] and "An **example**" in e["value"] for e in inputs()))
         command("key cmd-shift-m")
         until(lambda: command('find label:"Markdown preview"')["elements"])
-        screenshot("markdown")
+
+        def scroll_preview(name):
+            # Keep the pointer over the content in both frames.
+            command("move 512 300")
+            command("frame 3")
+            screenshot(name)
+            command("scroll 512 300 0 -18 line")
+            command("frame 3")
+            screenshot(name + "-scrolled")
+            assert (root / f"{name}.png").read_bytes() != (
+                root / f"{name}-scrolled.png"
+            ).read_bytes(), f"{name} did not scroll"
+
+        scroll_preview("markdown")
+        command("key cmd-down")
+        command("frame 3")
+        screenshot("markdown-end")
+        assert (root / "markdown-end.png").read_bytes() != (root / "markdown-scrolled.png").read_bytes()
+        command("key pageup")
+        command("frame 3")
+        screenshot("markdown-page-up")
+        assert (root / "markdown-page-up.png").read_bytes() != (root / "markdown-end.png").read_bytes()
         command("click id:markdown-toggle")
         until(lambda: inputs())
         pick("pages.pdf")
@@ -146,13 +170,15 @@ def main():
         command("click id:pdf-next")
         until(lambda: any(e["label"] == "Page 2 of 2" for e in shown("pdf-page")))
         screenshot("pdf")
+        command("click id:zoom-in")
+        scroll_preview("pdf-zoom")
         (project / "picture.png").write_bytes((root / "editor.png").read_bytes())
         pick("picture.png")
         until(lambda: any(e["label"] == "picture.png" for e in shown("media-preview")))
         command("click id:zoom-in")
         command("wait 500")  # Let GPUI decode the PNG on its background executor.
-        screenshot("image")
-        print("Project search, Markdown toggle, PDF page navigation and image zoom passed.")
+        scroll_preview("image")
+        print("Search, Markdown scrolling, PDF page navigation and zoomed image scrolling passed.")
     except Exception:
         if window and window.process.poll() is None:
             screenshot("failure")
