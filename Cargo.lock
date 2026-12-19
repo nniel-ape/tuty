@@ -7852,6 +7852,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tuty-git"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui-kit",
+ "nix 0.32.0",
+ "tempfile",
+ "tokio",
+ "tuty-extension",
+]
+
+[[package]]
 name = "tuty-protocol"
 version = "0.1.0"
 dependencies = [
