@@ -48,6 +48,15 @@ pub(super) async fn run(
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     mode: Mode,
 ) -> Result<Vec<u8>> {
+    run_with_index(root, args, mode, None).await
+}
+
+pub(super) async fn run_with_index(
+    root: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    mode: Mode,
+    index: Option<&Path>,
+) -> Result<Vec<u8>> {
     const LIMIT: usize = 8 * 1024 * 1024;
     let mut command = Command::new("git");
     command
@@ -72,6 +81,9 @@ pub(super) async fn run(
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
     let deadline = if mode == Mode::Write {
         Duration::from_secs(120)
     } else {

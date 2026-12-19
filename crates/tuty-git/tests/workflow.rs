@@ -359,3 +359,246 @@ async fn unusual_names_and_empty_files_can_be_reviewed_and_staged() {
         4
     );
 }
+
+#[tokio::test]
+async fn switch_and_pull_protect_ignored_local_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    setup(root);
+    fs::write(root.join(".gitignore"), "settings.local\n").unwrap();
+    git(root, &["add", ".gitignore"]);
+    commit(root, "ignore local settings").await;
+    git(root, &["switch", "-c", "topic"]);
+    let settings = root.join("settings.local");
+    fs::write(&settings, "topic default").unwrap();
+    git(root, &["add", "-f", "settings.local"]);
+    commit(root, "track defaults").await;
+    git(root, &["switch", "main"]);
+    git(root, &["branch", "--set-upstream-to", "topic"]);
+    fs::write(&settings, "my local settings").unwrap();
+    let repo = Repository::open(root).await.unwrap();
+    for op in [Operation::Switch("topic".into()), Operation::Pull] {
+        let result = repo.apply(&op).await;
+        assert_eq!(
+            fs::read_to_string(&settings).unwrap(),
+            "my local settings",
+            "{op:?} {result:?}"
+        );
+        assert!(result.is_err());
+        assert_eq!(git(root, &["branch", "--show-current"]), "main");
+    }
+    fs::remove_file(&settings).unwrap();
+    repo.apply(&Operation::Pull).await.unwrap();
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "topic default");
+}
+
+#[tokio::test]
+async fn replacing_a_file_with_a_directory_never_stages_or_unstages_its_children() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    setup(root);
+    let path = root.join("item");
+    fs::write(&path, "original").unwrap();
+    git(root, &["add", "item"]);
+    commit(root, "base file").await;
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    for child in ["one", "two"] {
+        fs::write(path.join(child), child).unwrap();
+    }
+    let repo = Repository::open(root).await.unwrap();
+    assert!(
+        repo.apply(&Operation::Stage(
+            file(&repo, Area::Worktree, "item/one").clone()
+        ))
+        .await
+        .is_err()
+    );
+    assert_eq!(git(root, &["ls-files"]), "item");
+    stage(&repo, "item").await;
+    assert_eq!(git(root, &["ls-files"]), "");
+    let repo = Repository::open(root).await.unwrap();
+    stage(&repo, "item/one").await;
+    stage(&repo, "item/two").await;
+    let repo = Repository::open(root).await.unwrap();
+    let deleted = file(&repo, Area::Index, "item");
+    assert!(
+        repo.apply(&Operation::Unstage(deleted.clone()))
+            .await
+            .is_err()
+    );
+    assert_eq!(git(root, &["ls-files"]), "item/one\nitem/two");
+    for name in ["item/one", "item/two", "item"] {
+        repo.apply(&Operation::Unstage(file(&repo, Area::Index, name).clone()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(git(root, &["ls-files"]), "item");
+    assert_eq!(fs::read_to_string(path.join("one")).unwrap(), "one");
+}
+
+#[tokio::test]
+async fn original_rename_locations_follow_both_diffs_even_when_similarity_is_lost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    setup(root);
+    let text = (1..=30)
+        .map(|i| format!("original line {i}\n"))
+        .collect::<String>();
+    fs::write(root.join("old.txt"), &text).unwrap();
+    git(root, &["add", "old.txt"]);
+    commit(root, "original").await;
+    git(root, &["mv", "old.txt", "new.txt"]);
+    let staged = text.replace("original line 12", "replacement");
+    let new = root.join("new.txt");
+    fs::write(&new, &staged).unwrap();
+    git(root, &["add", "new.txt"]);
+    fs::write(&new, "long local insertion\n".repeat(100) + &staged).unwrap();
+    let repo = Repository::open(root).await.unwrap();
+    let renamed = file(&repo, Area::Index, "new.txt");
+    assert_eq!(renamed.kind, 'R');
+    for side in [DiffSide::Original, DiffSide::Modified] {
+        assert_eq!(
+            repo.location(renamed, side, 12).await.unwrap().position,
+            Some((112, 1))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_concurrent_writer_cannot_join_a_reviewed_commit() {
+    use std::os::unix::fs::PermissionsExt;
+    // Run in a child test process so only this test sees a Git shim on PATH.
+    const TEST: &str = "a_concurrent_writer_cannot_join_a_reviewed_commit";
+    if let Some(path) = std::env::var_os("TUTY_TEST_COMMIT_REPOSITORY") {
+        commit(Path::new(&path), "reviewed").await;
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    setup(&root);
+    for name in ["shown", "concurrent"] {
+        fs::write(root.join(name), name).unwrap();
+    }
+    git(&root, &["add", "shown"]);
+    let shim = tmp.path().join("git");
+    fs::write(
+        &shim,
+        r#"#!/bin/sh
+PATH="$TUTY_TEST_ORIGINAL_PATH"
+for argument in "$@"; do
+    if [ "$argument" = commit ]; then
+        (unset GIT_INDEX_FILE; git add concurrent) 2>.git/other-writer
+        echo $? >.git/other-status
+        break
+    fi
+done
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let original = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(tmp.path().to_owned()).chain(std::env::split_paths(&original)),
+    )
+    .unwrap();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST])
+        .env("TUTY_TEST_COMMIT_REPOSITORY", &root)
+        .env("TUTY_TEST_ORIGINAL_PATH", original)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    let other = fs::read_to_string(root.join(".git/other-status")).unwrap();
+    assert_eq!(
+        git(&root, &["ls-tree", "-r", "--name-only", "HEAD"]),
+        "shown"
+    );
+    assert_eq!(
+        git(&root, &["diff", "--cached", "--name-only"]),
+        if other.trim() == "0" {
+            "concurrent"
+        } else {
+            ""
+        }
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("concurrent")).unwrap(),
+        "concurrent"
+    );
+    assert!(!root.join(".git/index.lock").exists());
+}
+
+#[tokio::test]
+async fn commit_respects_an_existing_lock_and_rolls_back_a_rejected_hook() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    setup(root);
+    fs::write(root.join("shown"), "content").unwrap();
+    fs::write(root.join("hook-edit"), "hook").unwrap();
+    git(root, &["add", "shown"]);
+    let repo = Repository::open(root).await.unwrap();
+    let lock = root.join(".git/index.lock");
+    let action = Operation::Commit("checked".into());
+    fs::write(&lock, "another process").unwrap();
+    assert!(repo.apply(&action).await.is_err());
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "another process");
+    fs::remove_file(&lock).unwrap();
+    let hooks = root.join(".git/test-hooks");
+    fs::create_dir(&hooks).unwrap();
+    git(root, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    let hook = hooks.join("pre-commit");
+    fs::write(
+        &hook,
+        "#!/bin/sh\ngit add hook-edit || exit 2\necho 'test refusal' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let error = repo.apply(&action).await.unwrap_err();
+    assert!(error.to_string().contains("test refusal"), "{error:#}");
+    assert!(!lock.exists());
+    assert_eq!(git(root, &["ls-files"]), "shown");
+    fs::write(&hook, "#!/bin/sh\ngit add hook-edit\n").unwrap();
+    repo.apply(&action).await.unwrap();
+    assert_eq!(
+        git(root, &["ls-tree", "-r", "--name-only", "HEAD"]),
+        "hook-edit\nshown"
+    );
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+    assert!(!lock.exists());
+}
+
+#[tokio::test]
+async fn commit_uses_the_linked_worktrees_own_split_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("main");
+    let linked = tmp.path().join("review worktree");
+    fs::create_dir(&main).unwrap();
+    setup(&main);
+    fs::write(main.join("notes"), "base").unwrap();
+    git(&main, &["add", "notes"]);
+    commit(&main, "base").await;
+    git(
+        &main,
+        &["worktree", "add", "-b", "review", linked.to_str().unwrap()],
+    );
+    fs::write(main.join("notes"), "in main").unwrap();
+    git(&main, &["add", "notes"]);
+    git(&linked, &["update-index", "--split-index"]);
+    fs::write(linked.join("notes"), "in review").unwrap();
+    let repo = Repository::open(&linked).await.unwrap();
+    stage(&repo, "notes").await;
+    commit(&linked, "review only").await;
+    assert_eq!(git(&linked, &["status", "--porcelain"]), "");
+    assert_eq!(git(&linked, &["show", "HEAD:notes"]), "in review");
+    assert_eq!(git(&main, &["show", "HEAD:notes"]), "base");
+    assert_eq!(git(&main, &["show", ":notes"]), "in main");
+}

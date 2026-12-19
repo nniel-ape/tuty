@@ -62,6 +62,7 @@ pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
                     kind: '?',
                     area: Area::Worktree,
                     index: None,
+                    base: None,
                 });
                 continue;
             }
@@ -83,6 +84,7 @@ pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
                 kind: 'U',
                 area: Area::Conflict,
                 index: None,
+                base: None,
             });
             continue;
         }
@@ -101,8 +103,13 @@ pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
                         None
                     },
                     kind: char::from(code),
-                    area,
                     index: Some((oid(row[7])?, std::str::from_utf8(row[4])?.into())),
+                    base: if area == Area::Index && !matches!(code, b'A' | b'C') {
+                        Some((oid(row[6])?, std::str::from_utf8(row[3])?.into()))
+                    } else {
+                        None
+                    },
+                    area,
                 });
             }
         }
@@ -191,6 +198,7 @@ pub(super) fn committed(id: &str, bytes: &[u8]) -> Result<Vec<Change>> {
             kind,
             area: Area::Commit(id.into()),
             index: None,
+            base: None,
         });
     }
     Ok(changes)
@@ -204,6 +212,13 @@ pub(super) fn worktree_line(diff: &[u8], line: usize) -> Result<usize> {
         Ok((start.parse::<usize>()? + usize::from(count == 0), count))
     }
 
+    ensure!(
+        diff.split(|&b| b == b'\n')
+            .filter(|s| s.starts_with(b"diff --git "))
+            .nth(1)
+            .is_none(),
+        "The comparison now includes multiple files. Refresh Git and try again."
+    );
     let mut mapped = line;
     for header in diff
         .split(|&b| b == b'\n')

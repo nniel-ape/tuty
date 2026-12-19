@@ -1,10 +1,12 @@
 //! Immutable, repository-relative snapshots. Run all methods on the Git worker.
 //! The caller refreshes after each attempted mutation, including failures.
+mod index;
 mod parse;
 mod process;
 use anyhow::{Context, Result, bail, ensure};
 use gpui_kit::component::diff::{DiffFile, DiffSide};
-use process::{Mode, read, run};
+use index::CommitIndex;
+use process::{Mode, read, run, run_with_index};
 use std::{
     ffi::{OsStr, OsString},
     io::Read,
@@ -48,6 +50,8 @@ pub struct Change {
     // Snapshot the index blob and mode, so a commit cannot silently include
     // intervening edits staged from a terminal or another Tuty window.
     index: Option<(String, String)>,
+    // Exact HEAD entry for restoring this path without traversing a directory.
+    base: Option<(String, String)>,
 }
 
 impl Change {
@@ -101,8 +105,8 @@ pub struct Repository {
     pub branches: Vec<Branch>,
 }
 
-async fn status(root: &Path) -> Result<(Head, Vec<Change>)> {
-    let output = read(
+async fn status(root: &Path, index: Option<&Path>) -> Result<(Head, Vec<Change>)> {
+    let output = run_with_index(
         root,
         [
             "status",
@@ -113,6 +117,8 @@ async fn status(root: &Path) -> Result<(Head, Vec<Change>)> {
             "--renames",
             "--ahead-behind",
         ],
+        Mode::Read,
+        index,
     )
     .await?;
     parse::status(&output)
@@ -128,7 +134,7 @@ impl Repository {
         ));
         ensure!(root.is_absolute(), "Git did not return a worktree");
         let ((head, changes), refs) = tokio::try_join!(
-            status(&root),
+            status(&root, None),
             read(
                 &root,
                 [
@@ -326,35 +332,46 @@ impl Repository {
             path.is_file(),
             "The file is no longer present in the working tree"
         );
-        let line = if file.area == Area::Worktree && side == DiffSide::Modified {
-            line
-        } else {
-            let mut args = Vec::from(
-                [
-                    "diff",
-                    "--no-color",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--find-renames",
-                    "--unified=0",
-                    "--inter-hunk-context=0",
-                ]
-                .map(OsString::from),
-            );
-            if file.area == Area::Index && side == DiffSide::Original {
-                args.push(self.head.oid.as_ref().context("No previous commit")?.into());
-                file.paths(&mut args);
-            } else {
-                args.push("--".into());
-                args.push(file.path.clone().into());
-            }
-            parse::worktree_line(&read(&self.root, args).await?, line)?
-        };
+        // Follow the same two comparisons the viewer shows. A direct
+        // HEAD-to-worktree diff can lose a staged rename after further edits.
+        let mut line = line;
+        if file.area == Area::Index && side == DiffSide::Original {
+            line = self.map_line(file, true, line).await?;
+        }
+        if file.area == Area::Index || side == DiffSide::Original {
+            line = self.map_line(file, false, line).await?;
+        }
         Ok(FileLocation {
             path,
             directory: None,
             position: Some((line.max(1), 1)),
         })
+    }
+
+    async fn map_line(&self, file: &Change, staged: bool, line: usize) -> Result<usize> {
+        let mut args = Vec::from(
+            [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--find-renames",
+                "--unified=0",
+                "--inter-hunk-context=0",
+            ]
+            .map(OsString::from),
+        );
+        if staged {
+            args.push("--cached".into());
+            args.push(self.head.oid.as_ref().context("No previous commit")?.into());
+            file.paths(&mut args);
+        } else if file.area == Area::Worktree {
+            file.paths(&mut args);
+        } else {
+            args.push("--".into());
+            args.push(file.path.clone().into());
+        }
+        parse::worktree_line(&read(&self.root, args).await?, line)
     }
 
     /// Explicit push destination for this branch. Publishing an untracked
@@ -382,7 +399,17 @@ impl Repository {
     /// Apply one explicit user command to the state shown in this snapshot.
     /// No force, destructive checkout, automatic stash, merge or rebase.
     pub async fn apply(&self, action: &Operation) -> Result<()> {
-        let (head, changes) = status(&self.root).await?;
+        let locked = if matches!(action, Operation::Commit(_)) {
+            ensure!(
+                self.changes.iter().any(|c| c.area == Area::Index),
+                "Stage changes before committing"
+            );
+            Some(CommitIndex::acquire(&self.root).await?)
+        } else {
+            None
+        };
+        let index = locked.as_ref().map(CommitIndex::path);
+        let (head, changes) = status(&self.root, index).await?;
         ensure!(
             head.name == self.head.name && head.oid == self.head.oid,
             "The active branch changed. Review the refreshed state and try again."
@@ -396,14 +423,7 @@ impl Repository {
                         && changes.contains(file),
                     "The selected change is no longer available"
                 );
-                if stage {
-                    args.push("add".into());
-                } else {
-                    // Path mode touches only the selected index entries, even
-                    // before the first commit and for both sides of a rename.
-                    args.extend(["reset", "--quiet"].map(OsString::from));
-                }
-                file.paths(&mut args);
+                args = file.stage_args(stage);
             }
             Operation::Commit(message) => {
                 let message = message.trim();
@@ -413,10 +433,6 @@ impl Repository {
                     "Resolve the conflicts before committing"
                 );
                 let staged = |c: &&Change| c.area == Area::Index;
-                ensure!(
-                    self.changes.iter().any(|c| c.area == Area::Index),
-                    "Stage changes before committing"
-                );
                 ensure!(
                     self.changes
                         .iter()
@@ -444,7 +460,10 @@ impl Repository {
                         self.branches.iter().any(|b| !b.remote && &b.name == name),
                         "Select a local branch"
                     );
-                    args.extend(["switch", "--no-guess", "--", name].map(OsString::from));
+                    args.extend(
+                        ["switch", "--no-overwrite-ignore", "--no-guess", "--", name]
+                            .map(OsString::from),
+                    );
                 }
             }
             Operation::Fetch => args.push("fetch".into()),
@@ -453,8 +472,39 @@ impl Repository {
                     head.upstream.is_some() && self.head.upstream == head.upstream,
                     "Select a branch with a configured upstream"
                 );
+                // pull does not forward --no-overwrite-ignore. Fetch the
+                // configured upstream, then let merge protect ignored files.
+                let (remote, reference) = self
+                    .branches
+                    .iter()
+                    .find(|b| !b.remote && Some(&b.name) == head.name.as_ref())
+                    .and_then(|b| b.destination.as_ref())
+                    .context("Missing upstream destination")?;
+                if remote != "." {
+                    run(
+                        &self.root,
+                        ["fetch", "--no-recurse-submodules", "--", remote, reference],
+                        Mode::Write,
+                    )
+                    .await?;
+                    let (current, _) = status(&self.root, None).await?;
+                    ensure!(
+                        current.name == head.name
+                            && current.oid == head.oid
+                            && current.upstream == head.upstream,
+                        "The branch changed during fetch. Review the refreshed state."
+                    );
+                }
                 args.extend(
-                    ["pull", "--ff-only", "--no-rebase", "--no-autostash"].map(OsString::from),
+                    [
+                        "merge",
+                        "--ff-only",
+                        "--no-autostash",
+                        "--no-overwrite-ignore",
+                        "--no-edit",
+                        "@{upstream}",
+                    ]
+                    .map(OsString::from),
                 );
             }
             Operation::Push => {
@@ -479,7 +529,10 @@ impl Repository {
                 args.push(format!("refs/heads/{local}:refs/heads/{name}").into());
             }
         }
-        run(&self.root, args, Mode::Write).await?;
+        run_with_index(&self.root, args, Mode::Write, index).await?;
+        if let Some(locked) = locked {
+            locked.publish()?;
+        }
         Ok(())
     }
 }
