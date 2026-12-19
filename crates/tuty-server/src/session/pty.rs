@@ -307,11 +307,13 @@ impl Process {
             match self.read(&mut bytes)? {
                 Some(0) => break,
                 Some(n) => {
-                    shared
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .terminal
-                        .advance(&bytes[..n]);
+                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let State {
+                        terminal,
+                        directory,
+                        ..
+                    } = &mut *state;
+                    terminal.advance_in(&bytes[..n], directory);
                 }
                 None => {
                     if Instant::now() >= deadline {

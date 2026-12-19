@@ -5,6 +5,7 @@ use tuty_protocol::Screen;
 enum Unit {
     Cell,
     Word,
+    Url,
     Line,
 }
 
@@ -47,12 +48,13 @@ fn bounds(screen: &Screen, index: usize, unit: Unit) -> (usize, usize) {
     let joined = |left: usize| !(left + 1).is_multiple_of(columns) || cells[left].wrapline;
     match unit {
         Unit::Cell => {}
-        Unit::Word => {
+        Unit::Word | Unit::Url => {
             let category = |i: usize| {
                 let i = if cells[i].spacer && i > 0 { i - 1 } else { i };
                 match cells[i].text.chars().next() {
                     None => None,
                     Some(c) if c.is_whitespace() => Some(' '),
+                    Some('=') if unit == Unit::Url => None,
                     Some(c) if "()[]{}<>\"'\u{60},;|=".contains(c) => Some(c),
                     _ => None,
                 }
@@ -115,7 +117,20 @@ pub(super) fn link(
             }
         }
     }
-    let (first, mut last) = quoted.unwrap_or_else(|| bounds(screen, index, Unit::Word));
+    let (first, mut last) = quoted.unwrap_or_else(|| {
+        // Query strings use '=' even though a shell assignment separates words.
+        let url = bounds(screen, index, Unit::Url);
+        if url.1 - url.0 < 8192 && matches!(screen.cells[url.0].text.as_str(), "h" | "f") {
+            let token = text(screen, url);
+            if token.starts_with("https://")
+                || token.starts_with("http://")
+                || token.starts_with("file://")
+            {
+                return url;
+            }
+        }
+        bounds(screen, index, Unit::Word)
+    });
     if quoted.is_none() {
         while last > first && matches!(screen.cells[last].text.as_str(), "." | ":" | "!" | "?") {
             last -= 1;
@@ -133,7 +148,16 @@ pub(super) fn link(
     {
         return None;
     }
-    Some((first..last + 1, tuty_editor::Link::parse(&token)?))
+    let mut target = tuty_editor::Link::parse(&token)?;
+    if let tuty_editor::Link::File(file) = &mut target {
+        file.directory = screen
+            .directories
+            .iter()
+            .rev()
+            .find(|row| row.start <= first)
+            .map(|row| row.directory.clone());
+    }
+    Some((first..last + 1, target))
 }
 
 pub(super) fn screen_text(screen: &Screen) -> Option<(usize, usize)> {
@@ -237,6 +261,25 @@ mod tests {
             Some((_, tuty_editor::Link::Web(_)))
         ));
         assert!(link(&screen, 0).is_none());
+    }
+
+    #[test]
+    fn unquoted_web_links_keep_query_parameters_across_soft_wraps() {
+        let url = "https://example.org/search?q=rust&lang=en";
+        let mut term = Terminal::new(Size {
+            columns: 20,
+            rows: 5,
+            ..Size::default()
+        });
+        term.advance(format!("URL: {url}.").as_bytes());
+        let screen = term.screen(0, Status::Running);
+        for index in [8, 24, 35, 44] {
+            let Some((range, tuty_editor::Link::Web(found))) = link(&screen, index) else {
+                panic!()
+            };
+            assert_eq!(found, url);
+            assert_eq!(range, 5..5 + url.len());
+        }
     }
 
     #[test]

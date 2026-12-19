@@ -4,13 +4,16 @@ use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     grid::Dimensions,
     index::{Column, Line},
-    term::{Config, Term, TermMode, cell::Flags},
+    term::{
+        Config, Term, TermMode,
+        cell::{Flags, Hyperlink as GridLink},
+    },
     vte::ansi::{self, Color, NamedColor, Processor},
 };
 use std::sync::{Arc, Mutex};
 use tuty_protocol::{
-    Cell, ColorSources, Cursor, CursorShape, Hyperlink, Input, Modes, PaletteColor, Rgb, Screen,
-    Size, Status, TerminalPalette,
+    Cell, ColorSources, Cursor, CursorShape, Hyperlink, Input, Modes, OutputDirectory,
+    PaletteColor, Rgb, Screen, Size, Status, TerminalPalette,
 };
 
 #[derive(Clone, Default)]
@@ -32,6 +35,10 @@ impl Dimensions for Geometry {
         usize::from(self.0.columns)
     }
 }
+
+// An ESC byte terminates an OSC sequence and cannot occur in an OSC 8 ID.
+// Private attributes follow the grid through scrollback, reflow and cell edits.
+const DIRECTORY_ID: &str = "\x1btuty-directory";
 
 /// The session owner serializes calls. Only viewport cells are projected on demand.
 pub struct Terminal {
@@ -70,9 +77,34 @@ impl Terminal {
     pub fn changed(&mut self) {
         self.revision += 1;
     }
+    /// Tag ordinary text with its output directory using the grid's shared
+    /// hyperlink attribute. Real OSC 8 links always take precedence and the
+    /// private tag is never exposed to the client as a URI.
+    pub fn advance_in(&mut self, bytes: &[u8], directory: &std::path::Path) -> Vec<u8> {
+        let Some(path) = directory.to_str() else {
+            return self.advance(bytes);
+        };
+        // A terminator can end a real OSC 8 link before more text in the same read.
+        for part in bytes.split_inclusive(|&byte| matches!(byte, b'\x07' | b'\\')) {
+            let template = &mut self.term.grid_mut().cursor.template;
+            if template
+                .hyperlink()
+                .is_none_or(|link| link.id() == DIRECTORY_ID && link.uri() != path)
+            {
+                template.set_hyperlink(Some(GridLink::new(Some(DIRECTORY_ID), path.to_owned())));
+            }
+            self.parser.advance(&mut self.term, part);
+        }
+        self.finish_output()
+    }
+
     /// Parse output and return replies which must be written even without a GUI.
     pub fn advance(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.parser.advance(&mut self.term, bytes);
+        self.finish_output()
+    }
+
+    fn finish_output(&mut self) -> Vec<u8> {
         self.changed();
         let mut replies = Vec::new();
         let events = std::mem::take(&mut *self.events.0.lock().unwrap_or_else(|e| e.into_inner()));
@@ -115,6 +147,7 @@ impl Terminal {
         let columns = usize::from(self.size.columns);
         let mut cells = Vec::with_capacity(columns * usize::from(self.size.rows));
         let mut links: Vec<Hyperlink> = Vec::new();
+        let mut directories: Vec<OutputDirectory> = Vec::new();
         // Keep explicit URLs out of the per-cell representation and bound
         // their contribution to the snapshot even for adversarial output.
         let mut link_bytes = 0;
@@ -152,7 +185,19 @@ impl Terminal {
                 }
                 if let Some(link) = c.hyperlink().filter(|_| !c.flags.contains(Flags::HIDDEN)) {
                     let index = cells.len();
-                    if let Some(last) = links
+                    if link.id() == DIRECTORY_ID {
+                        if directories
+                            .last()
+                            .is_none_or(|last| last.directory.as_os_str() != link.uri())
+                            && link_bytes + link.uri().len() + 64 <= 128 * 1024
+                        {
+                            link_bytes += link.uri().len() + 64;
+                            directories.push(OutputDirectory {
+                                start: index,
+                                directory: link.uri().into(),
+                            });
+                        }
+                    } else if let Some(last) = links
                         .last_mut()
                         .filter(|l| l.end == index && l.uri == link.uri())
                     {
@@ -188,6 +233,7 @@ impl Terminal {
             size: self.size.clone(),
             cells,
             links,
+            directories,
             color_sources,
             cursor_color: self.term.colors()[NamedColor::Cursor as usize]
                 .map(|color| Rgb(color.r, color.g, color.b)),
@@ -419,6 +465,34 @@ mod tests {
             (link.start, link.end, link.uri.as_str()),
             (1, 7, "file:///tmp/file.rs")
         );
+    }
+
+    #[test]
+    fn output_directories_follow_the_grid_and_do_not_replace_explicit_links() {
+        let mut t = Terminal::new(Size {
+            columns: 12,
+            rows: 2,
+            ..Size::default()
+        });
+        t.advance_in(b"note.rs\r\n", "/first".as_ref());
+        t.advance_in(b"\x1b]8;;https://example.org\x07web", "/second".as_ref());
+        t.advance_in(b"\x1b]8;;\x07 new.rs\r\n", "/second".as_ref());
+        let screen = t.screen(1, Status::Running);
+        assert_eq!(screen.links.len(), 1);
+        assert_eq!(screen.links[0].uri, "https://example.org");
+        assert_eq!(screen.directories.len(), 2);
+        assert_eq!(screen.directories[0].directory.to_str(), Some("/first"));
+        assert_eq!(screen.directories[1].directory.to_str(), Some("/second"));
+        t.resize(Size {
+            columns: 9,
+            rows: 5,
+            ..Size::default()
+        });
+        let screen = t.screen(usize::MAX, Status::Running);
+        assert_eq!(screen.links.len(), 1);
+        assert_eq!(screen.directories.len(), 2);
+        assert_eq!(screen.directories[0].directory.to_str(), Some("/first"));
+        assert_eq!(screen.directories[1].directory.to_str(), Some("/second"));
     }
 
     #[test]

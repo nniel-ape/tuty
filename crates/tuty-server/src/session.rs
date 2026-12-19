@@ -112,11 +112,26 @@ impl Session {
                             match process.read(&mut output)? {
                                 Some(0) => break,
                                 Some(n) => {
-                                    let replies = shared
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .terminal
-                                        .advance(&output[..n]);
+                                    // Snapshot the shell cwd at output time. A later directory
+                                    // checkpoint cannot tell where an older visible line came from.
+                                    let directory = if target.surface.is_some() && exit.is_none() {
+                                        process.current_directory()
+                                    } else {
+                                        None
+                                    };
+                                    let replies = {
+                                        let mut state =
+                                            shared.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Some(directory) = directory {
+                                            state.directory = directory;
+                                        }
+                                        let State {
+                                            terminal,
+                                            directory,
+                                            ..
+                                        } = &mut *state;
+                                        terminal.advance_in(&output[..n], directory)
+                                    };
                                     anyhow::ensure!(
                                         pending.len() + replies.len() <= 4 * 1024 * 1024,
                                         "terminal reply backlog exceeded"

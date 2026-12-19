@@ -220,6 +220,13 @@ pub struct Hyperlink {
     pub uri: String,
 }
 
+/// The shell directory at output time for a run of viewport cells.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct OutputDirectory {
+    pub start: usize,
+    pub directory: PathBuf,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Screen {
     pub revision: u64,
@@ -227,6 +234,8 @@ pub struct Screen {
     pub cells: Vec<Cell>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Hyperlink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<OutputDirectory>,
     pub color_sources: String,
     pub cursor: Cursor,
     #[serde(default, skip_serializing_if = "Option::is_none")]

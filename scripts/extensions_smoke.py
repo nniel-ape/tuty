@@ -200,6 +200,21 @@ def main():
         command("key cmd-s")
         until(lambda: (project / "README.md").read_text().endswith("retained draft"))
         print("External close retained the unsaved document and reopened it under a new surface ID.")
+
+        for directory in ("a", "b"):
+            (project / directory).mkdir()
+            (project / directory / "note.rs").write_text(f"// note from {directory}\n")
+        command("key cmd-shift-j")
+        until(lambda: shown("terminal") and not shown("switching-terminal"))
+        window.type(r"cd a && printf '\033[2J\033[Hnote.rs:1:1\n' > /dev/tty && touch written")
+        until(lambda: (project / "a/written").exists())
+        window.type("cd ../b")
+        until(lambda: any(s["id"] == terminal["surface"] and s["directory"].endswith("/b")
+                          for s in tree()["surfaces"]))
+        command(f"click {x} {y} mods=cmd")
+        until(lambda: any("note from" in e["value"] for e in inputs()))
+        assert any("note from a" in e["value"] for e in inputs()), inputs()
+        print("Command-click kept the original output directory after a later cd.")
     except Exception:
         if window and window.process.poll() is None:
             screenshot("failure")

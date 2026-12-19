@@ -426,7 +426,9 @@ impl WorkspaceView {
                                             view.layout.as_ref().and_then(|l| l.surface(id))
                                     {
                                         let mut location = location.clone();
-                                        location.directory = Some(info.directory.clone());
+                                        location
+                                            .directory
+                                            .get_or_insert_with(|| info.directory.clone());
                                         view.open_extension::<tuty_editor::Editor>(
                                             workspace.id,
                                             Some(tuty_extension::Intent::Open(location)),
