@@ -1,2 +1,370 @@
-//! Native Git viewer and repository operations for Tuty.
+//! Native Git viewer. The view owns browsing state, while one worker owns
+//! the lifetime of Git subprocesses for this surface.
 pub mod repository;
+mod view;
+mod worker;
+
+use anyhow::Result;
+use gpui_kit::{
+    assets::IconName,
+    component::diff::{DiffMode, DiffSide, DiffState},
+    *,
+};
+use repository::{Area, Change, Repository};
+use std::{path::PathBuf, sync::Arc};
+use tuty_extension::{Command, Event, Extension, Intent};
+use worker::Worker;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Refresh,
+    Patch,
+    Location,
+}
+
+enum Row {
+    Heading(Area, usize),
+    Change(usize),
+}
+
+fn rows(changes: &[Change]) -> Vec<Row> {
+    let mut rows = Vec::with_capacity(changes.len() + 3);
+    let mut offset = 0;
+    for group in changes.chunk_by(|a, b| a.area == b.area) {
+        rows.push(Row::Heading(group[0].area.clone(), group.len()));
+        rows.extend((offset..offset + group.len()).map(Row::Change));
+        offset += group.len();
+    }
+    rows
+}
+
+/// One native view per workspace. Reparenting this entity keeps the current
+/// selection, diff mode and scroll positions.
+pub struct Git {
+    project: PathBuf,
+    focus: FocusHandle,
+    worker: Option<Worker>,
+    pending: Option<(Request, Task<()>)>,
+    repo: Option<Arc<Repository>>,
+    rows: Vec<Row>,
+    selected: Option<usize>,
+    files: UniformListScrollHandle,
+    diff: Option<Entity<DiffState>>,
+    mode: DiffMode,
+    full: bool,
+    wrap: bool,
+    width: f32,
+    sidebar: Option<bool>,
+    error: Option<String>,
+}
+
+impl Focusable for Git {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+impl EventEmitter<Event> for Git {}
+
+impl Extension for Git {
+    const KEY: &'static str = "git";
+    const TITLE: &'static str = "Git";
+    const ICON: IconName = IconName::GitBranch;
+    const COMMANDS: &'static [Command] = &[
+        Command {
+            id: "refresh",
+            title: "Refresh repository",
+            shortcut: "cmd-r",
+        },
+        Command {
+            id: "files",
+            title: "Toggle changed files",
+            shortcut: "cmd-b",
+        },
+        Command {
+            id: "mode",
+            title: "Toggle split diff",
+            shortcut: "cmd-shift-d",
+        },
+        Command {
+            id: "next",
+            title: "Next change",
+            shortcut: "f7",
+        },
+        Command {
+            id: "previous",
+            title: "Previous change",
+            shortcut: "shift-f7",
+        },
+        Command {
+            id: "open",
+            title: "Open working file in Editor",
+            shortcut: "cmd-enter",
+        },
+    ];
+
+    fn new(project: PathBuf, _: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self {
+            project,
+            focus: cx.focus_handle(),
+            worker: None,
+            pending: None,
+            repo: None,
+            rows: vec![],
+            selected: None,
+            files: UniformListScrollHandle::new(),
+            diff: None,
+            mode: DiffMode::Unified,
+            full: false,
+            wrap: false,
+            width: 900.,
+            sidebar: None,
+            error: None,
+        };
+        view.refresh(cx);
+        view
+    }
+
+    fn visible(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if shown {
+            self.refresh(cx);
+        } else {
+            // A late line lookup must not move focus after the user leaves.
+            self.pending = None;
+        }
+    }
+
+    fn available(&self, command: &str, _: &App) -> bool {
+        match command {
+            "refresh" | "files" => true,
+            "next" | "previous" | "mode" => self.diff.is_some(),
+            "open" => self
+                .current()
+                .is_some_and(|c| !matches!(c.area, Area::Commit(_)) && c.kind != 'D'),
+            _ => false,
+        }
+    }
+
+    fn handle(&mut self, intent: Intent, _: &mut Window, cx: &mut Context<Self>) {
+        let Intent::Command(id) = intent else { return };
+        if !self.available(id, cx) {
+            return;
+        }
+        match id {
+            "refresh" => self.refresh(cx),
+            "files" => self.sidebar = Some(!self.show_files()),
+            "open" => self.open(None, cx),
+            "mode" => {
+                self.mode = if self.mode == DiffMode::Unified {
+                    DiffMode::Split
+                } else {
+                    DiffMode::Unified
+                };
+                if let Some(state) = &self.diff {
+                    state.update(cx, |state, cx| state.set_mode(self.mode, cx));
+                }
+            }
+            "next" | "previous" => {
+                if let Some(state) = &self.diff {
+                    state.update(cx, |state, cx| {
+                        if id == "next" {
+                            state.next_change(cx)
+                        } else {
+                            state.previous_change(cx)
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+}
+
+impl Git {
+    fn show_files(&self) -> bool {
+        self.sidebar
+            .unwrap_or(self.width >= 590. || self.selected.is_none())
+    }
+
+    fn changes(&self) -> &[Change] {
+        self.repo.as_ref().map_or(&[], |repo| &repo.changes)
+    }
+
+    fn current(&self) -> Option<&Change> {
+        self.changes().get(self.selected?)
+    }
+
+    fn loading(&self, kind: Request) -> bool {
+        self.pending.as_ref().is_some_and(|(k, _)| *k == kind)
+    }
+
+    fn request<T: Send + 'static>(
+        &mut self,
+        kind: Request,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+        publish: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
+        self.pending = None;
+        cx.notify();
+        if self.worker.is_none() {
+            match Worker::start() {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => {
+                    self.error = Some(format!("Start Git worker · {error:#}"));
+                    return;
+                }
+            }
+        }
+        let Some(worker) = self.worker.clone() else {
+            return;
+        };
+        self.pending = Some((
+            kind,
+            cx.spawn(async move |view, cx| {
+                let result = worker.run(work).await;
+                let _ = view.update(cx, |view, cx| {
+                    view.pending = None;
+                    match result {
+                        Ok(value) => publish(view, value, cx),
+                        Err(error) => {
+                            if kind == Request::Patch {
+                                view.diff = None;
+                            }
+                            if kind == Request::Refresh {
+                                view.repo = None;
+                                view.rows.clear();
+                                view.selected = None;
+                                view.diff = None;
+                            }
+                            view.error = Some(format!("{error:#}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }),
+        ));
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let project = self.project.clone();
+        self.request(
+            Request::Refresh,
+            async move {
+                let repo = Repository::open(&project).await?;
+                let rows = rows(&repo.changes);
+                Ok((Arc::new(repo), rows))
+            },
+            |view, (repo, rows), cx| {
+                let selected = view
+                    .current()
+                    .and_then(|current| {
+                        repo.changes
+                            .iter()
+                            .position(|c| c.area == current.area && c.path == current.path)
+                            .or_else(|| repo.changes.iter().position(|c| c.path == current.path))
+                    })
+                    .unwrap_or_else(|| {
+                        view.selected
+                            .unwrap_or(0)
+                            .min(repo.changes.len().saturating_sub(1))
+                    });
+                if view
+                    .current()
+                    .zip(repo.changes.get(selected))
+                    .is_some_and(|(a, b)| a.path == b.path && a.area == b.area)
+                {
+                    view.selected = Some(selected);
+                } else {
+                    view.diff = None;
+                }
+                view.repo = Some(repo);
+                view.rows = rows;
+                view.select(selected, cx);
+            },
+            cx,
+        );
+    }
+
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.selected != Some(index) {
+            self.diff = None;
+        }
+        self.selected = self.changes().get(index).map(|_| index);
+        if let Some(row) = self
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Change(i) if *i == index))
+        {
+            self.files.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+        self.load_patch(cx);
+    }
+
+    fn load_patch(&mut self, cx: &mut Context<Self>) {
+        let (Some(repo), Some(change)) = (self.repo.clone(), self.current().cloned()) else {
+            self.diff = None;
+            return;
+        };
+        // Refresh in place. Comparing source positions and text on the worker
+        // avoids a jump to the top (or losing a selection) on every reveal.
+        let full = self.full;
+        let previous = self
+            .diff
+            .as_ref()
+            .filter(|state| {
+                state.read(cx).context_lines().is_none() == full && change.area != Area::Conflict
+            })
+            .map(|state| state.read(cx).files().to_vec());
+        self.request(
+            Request::Patch,
+            async move {
+                let files = repo.patch(&change, full).await?;
+                let same = previous.is_some_and(|old| {
+                    old.len() == files.len()
+                        && old.iter().zip(&files).all(|(a, b)| {
+                            a.status() == b.status()
+                                && a.path() == b.path()
+                                && a.extended_headers() == b.extended_headers()
+                                && a.source_lines().eq(b.source_lines())
+                        })
+                });
+                Ok((files, same))
+            },
+            |view, (files, same), cx| {
+                if files.is_empty() {
+                    view.diff = None;
+                } else if !same {
+                    view.diff = Some(cx.new(|cx| {
+                        DiffState::new(files, cx)
+                            .with_mode(view.mode)
+                            .with_context_lines(if view.full { None } else { Some(6) })
+                    }));
+                }
+            },
+            cx,
+        );
+    }
+
+    fn open(&mut self, at: Option<(DiffSide, usize)>, cx: &mut Context<Self>) {
+        let (Some(repo), Some(change)) = (self.repo.clone(), self.current().cloned()) else {
+            return;
+        };
+        if !self.available("open", cx) {
+            return;
+        }
+        if let Some((side, line)) = at
+            && change.area != Area::Conflict
+        {
+            self.request(
+                Request::Location,
+                async move { repo.location(&change, side, line).await },
+                |_, location, cx| cx.emit(Event::Open(location)),
+                cx,
+            );
+        } else {
+            cx.emit(Event::Open(repo.root.join(&change.path).into()));
+        }
+    }
+}

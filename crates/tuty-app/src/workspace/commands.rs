@@ -64,6 +64,7 @@ commands! {
     Settings => Settings, "Settings", "cmd-,", "⌘,";
     OpenProject => FolderPlus, "Open project folder", "cmd-o", "⌘O";
     OpenEditor => FileCode, "Open editor", "cmd-alt-e", "⌥⌘E";
+    OpenGit => GitBranch, "Open Git", "cmd-alt-g", "⌥⌘G";
     FindFile => FileSearch, "Find file", "cmd-p", "⌘P";
     SearchProject => Search, "Search project", "cmd-shift-f", "⇧⌘F";
     RenameWorkspace => Pencil, "Rename workspace";
@@ -114,6 +115,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
             Menu::new("File").items([
                 Item::action("Open Project…", OpenProject),
                 Item::action("Open Editor", OpenEditor),
+                Item::action("Open Git", OpenGit),
                 Item::action("Find File…", FindFile),
                 Item::action("Search Project…", SearchProject),
                 Item::separator(),
@@ -414,6 +416,7 @@ impl WorkspaceView {
         let id = workspace.id;
         let tab = self.tab_at(target);
         let action = match command {
+            OpenGit => return self.open_extension::<tuty_git::Git>(id, None, window, cx),
             OpenEditor | FindFile | SearchProject => {
                 let intent = match command {
                     FindFile => Some(tuty_extension::Intent::Command("files")),

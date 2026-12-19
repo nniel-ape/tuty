@@ -36,6 +36,7 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 tuty-client = { path = "crates/tuty-client" }
 tuty-editor = { path = "crates/tuty-editor" }
 tuty-extension = { path = "crates/tuty-extension" }
+tuty-git = { path = "crates/tuty-git" }
 tuty-protocol = { path = "crates/tuty-protocol" }
 tuty-terminal = { path = "crates/tuty-terminal" }
 

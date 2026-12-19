@@ -30,7 +30,10 @@ impl Registration {
     }
 }
 
-const EXTENSIONS: &[Registration] = &[Registration::of::<Editor>()];
+const EXTENSIONS: &[Registration] = &[
+    Registration::of::<Editor>(),
+    Registration::of::<tuty_git::Git>(),
+];
 
 /// Erase only at the host boundary. Extension implementations work with typed GPUI contexts.
 trait Hosted {

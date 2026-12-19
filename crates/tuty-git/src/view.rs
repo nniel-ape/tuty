@@ -1,0 +1,514 @@
+//! GPUI presentation of a repository snapshot. Only visible list rows build
+//! elements. Commands and navigation go back through the owning Git entity.
+use super::{Area, Git, Request, Row};
+use gpui_kit::{
+    assets::IconName,
+    base::Selectable,
+    component::{
+        ActiveTheme, Disableable, Icon, Sizable,
+        button::{Button, ButtonVariants},
+        diff::{Diff, DiffHoverHighlight, DiffMode},
+    },
+    prelude::FluentBuilder,
+    *,
+};
+use std::ops::Range;
+use tuty_extension::{Extension, Intent};
+
+fn group(area: &Area) -> &'static str {
+    match area {
+        Area::Conflict => "Conflicts",
+        Area::Worktree => "Unstaged",
+        Area::Index => "Staged",
+        Area::Commit(_) => "Changed files",
+    }
+}
+
+fn bar(cx: &App) -> Div {
+    div()
+        .h(px(32.))
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_1p5()
+        .border_b_1()
+        .border_color(cx.theme().border)
+}
+
+fn note(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .flex_1()
+        .size_full()
+        .flex()
+        .justify_center()
+        .items_center()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+impl Git {
+    fn button(
+        &self,
+        id: &'static str,
+        icon: IconName,
+        label: &'static str,
+        cx: &Context<Self>,
+    ) -> Button {
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .icon(icon)
+            .tooltip(label)
+            .accessibility_label(label)
+            .disabled(!self.available(id, cx))
+            .on_click(
+                cx.listener(move |view, _, window, cx| {
+                    view.handle(Intent::Command(id), window, cx)
+                }),
+            )
+    }
+
+    fn header(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        bar(cx)
+            .bg(theme.sidebar)
+            .child(
+                self.button("files", IconName::PanelLeft, "Changed files  ⌘B", cx)
+                    .selected(self.show_files()),
+            )
+            .child(
+                Icon::new(IconName::GitBranch)
+                    .small()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .id("git-branch")
+                    .test_support()
+                    .role(Role::Status)
+                    .text_sm()
+                    .truncate()
+                    .child(self.repo.as_ref().map_or_else(
+                        || "Git".into(),
+                        |repo| {
+                            repo.head.name.clone().unwrap_or_else(|| {
+                                format!(
+                                    "Detached at {}",
+                                    repo.head.oid.as_ref().map_or("", |id| &id[..8])
+                                )
+                            })
+                        },
+                    )),
+            )
+            .when_some(self.repo.as_ref(), |d, repo| {
+                let head = &repo.head;
+                d.when(head.ahead != 0 || head.behind != 0, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .flex_shrink_0()
+                            .child(format!("↑{}  ↓{}", head.ahead, head.behind)),
+                    )
+                })
+            })
+            .child(div().flex_1())
+            .when(self.pending.is_some(), |d| {
+                d.child(
+                    div()
+                        .id("git-loading")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label("Reading Git data")
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Refreshing…"),
+                )
+            })
+            .child(self.button("refresh", IconName::RefreshCw, "Refresh repository  ⌘R", cx))
+    }
+
+    fn file_row(&self, row: usize, cx: &Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let base = div()
+            .w_full()
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .text_sm();
+        match self.rows.get(row)? {
+            Row::Heading(area, count) => Some(
+                base.text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(group(area))
+                    .child(count.to_string())
+                    .into_any_element(),
+            ),
+            Row::Change(index) => {
+                let index = *index;
+                let file = self.changes().get(index)?;
+                let active = Some(index) == self.selected;
+                let color = match file.kind {
+                    'A' | '?' => theme.success,
+                    'D' | 'U' => theme.danger,
+                    'M' => theme.warning,
+                    _ => theme.info,
+                };
+                let name = file.path.file_name()?.to_string_lossy().to_string();
+                let parent = file.path.parent().filter(|p| !p.as_os_str().is_empty());
+                let label = format!("{} · {}", group(&file.area), file.path.display());
+                Some(
+                    base.id(("git-file", index))
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .aria_selected(active)
+                        .cursor_pointer()
+                        .when(active, |d| d.bg(theme.sidebar_accent))
+                        .hover(|d| d.bg(theme.list_hover))
+                        .child(
+                            div()
+                                .text_xs()
+                                .w(px(13.))
+                                .flex_shrink_0()
+                                .text_color(color)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(file.kind.to_string()),
+                        )
+                        .child(div().truncate().child(name))
+                        .when_some(parent, |d, path| {
+                            d.child(
+                                div()
+                                    .truncate()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(path.display().to_string()),
+                            )
+                        })
+                        .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                            view.focus.focus(window, cx);
+                            if !view.loading(Request::Refresh) {
+                                view.select(index, cx);
+                                if view.width < 590. {
+                                    view.sidebar = Some(false);
+                                }
+                                if event.click_count() == 2 {
+                                    view.open(None, cx);
+                                }
+                            }
+                        }))
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
+    fn file_list(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        div()
+            .flex()
+            .flex_col()
+            .h_full()
+            .min_h_0()
+            .when(self.width >= 590., |d| {
+                d.w(px((self.width * 0.25).clamp(195., 295.)))
+                    .flex_shrink_0()
+            })
+            .when(self.width < 590., |d| d.flex_1())
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(
+                bar(cx)
+                    .pl_2()
+                    .text_sm()
+                    .child(
+                        Icon::new(IconName::FileDiff)
+                            .small()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child("Changes"),
+            )
+            .child(
+                uniform_list(
+                    "git-files",
+                    self.rows.len(),
+                    cx.processor(|view, range: Range<usize>, _, cx| {
+                        range.filter_map(|row| view.file_row(row, cx)).collect()
+                    }),
+                )
+                .track_scroll(&self.files)
+                .flex_1()
+                .min_h_0(),
+            )
+    }
+}
+
+impl Git {
+    fn patch_bar(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let title = self
+            .current()
+            .map(|file| {
+                let path = file.path.display();
+                if let Some(old) = &file.original {
+                    format!("{} → {path}", old.display())
+                } else {
+                    path.to_string()
+                }
+            })
+            .unwrap_or_default();
+        let split = self.mode == DiffMode::Split;
+        let wide = self.width > 735. || (!self.show_files() && self.width > 490.);
+        bar(cx)
+            .child(
+                div()
+                    .id("git-path")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(title.clone())
+                    .text_sm()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(title),
+            )
+            .when_some(self.diff.as_ref(), |d, state| {
+                let files = state.read(cx).files();
+                let adds = files.iter().map(|file| file.additions()).sum::<usize>();
+                let deletes = files.iter().map(|file| file.deletions()).sum::<usize>();
+                d.when(wide && adds != 0, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.success)
+                            .child(format!("+{adds}")),
+                    )
+                })
+                .when(wide && deletes != 0, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child(format!("−{deletes}")),
+                    )
+                })
+            })
+            .when(wide, |d| {
+                d.child(self.button("previous", IconName::ChevronUp, "Previous change  ⇧F7", cx))
+                    .child(self.button("next", IconName::ChevronDown, "Next change  F7", cx))
+            })
+            .child(
+                Button::new("git-full")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::UnfoldVertical)
+                    .tooltip("Show full file")
+                    .accessibility_label("Show full file")
+                    .selected(self.full)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.full = !view.full;
+                        view.load_patch(cx);
+                    })),
+            )
+            .child(
+                Button::new("git-wrap")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::TextWrap)
+                    .tooltip("Wrap long lines")
+                    .accessibility_label("Wrap long lines")
+                    .selected(self.wrap)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.wrap = !view.wrap;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                self.button("mode", IconName::Columns2, "Split diff  ⇧⌘D", cx)
+                    .selected(split),
+            )
+            .child(self.button("open", IconName::ExternalLink, "Open in editor  ⌘↩", cx))
+    }
+
+    fn patch(&self, cx: &Context<Self>) -> Div {
+        let mut pane = div()
+            .min_w_0()
+            .min_h_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden();
+        if self.selected.is_none() {
+            return pane.child(note("Select a file to review", cx));
+        }
+        pane = pane.child(self.patch_bar(cx));
+        let Some(diff) = &self.diff else {
+            return pane.child(note(
+                if self.loading(Request::Patch) {
+                    "Loading changes…"
+                } else if self.error.is_some() {
+                    "Could not load the diff"
+                } else {
+                    "No changes in this file"
+                },
+                cx,
+            ));
+        };
+        let mut element = Diff::new(diff)
+            .size_full()
+            .header_visible(false)
+            .soft_wrap(self.wrap)
+            .hover_highlight(DiffHoverHighlight::LineNumber);
+        if self.available("open", cx) {
+            let git = cx.weak_entity();
+            element = element.on_line_click(move |position, event, _, cx| {
+                if event.modifiers().platform || event.click_count() == 2 {
+                    let _ = git.update(cx, |view, cx| {
+                        view.open(Some((position.side(), position.line())), cx)
+                    });
+                }
+            });
+        }
+        pane = pane.child(
+            div()
+                .id("git-diff")
+                .test_support()
+                .role(Role::Group)
+                .aria_label("Diff")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .child(element),
+        );
+        pane
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window)
+            || event.keystroke.modifiers != Modifiers::default()
+            || self.loading(Request::Refresh)
+        {
+            return;
+        }
+        let current = self.selected.unwrap_or_default();
+        match event.keystroke.key.as_str() {
+            "up" if current > 0 => self.select(current - 1, cx),
+            "down" if current + 1 < self.changes().len() => self.select(current + 1, cx),
+            "enter" if self.show_files() && self.width < 590. => {
+                self.sidebar = Some(false);
+                cx.notify();
+            }
+            "enter" => self.open(None, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn content(&self, cx: &Context<Self>) -> Div {
+        let body = div().min_h_0().min_w_0().flex().flex_1().overflow_hidden();
+        if self.repo.is_none() {
+            return body.child(note(
+                if self.loading(Request::Refresh) {
+                    "Reading repository…"
+                } else {
+                    "Open a project inside a Git working tree"
+                },
+                cx,
+            ));
+        }
+        if self.changes().is_empty() {
+            return body.child(note("Working tree clean", cx));
+        }
+        let files = self.show_files();
+        body.when(files, |d| d.child(self.file_list(cx)))
+            .when(!files || self.width >= 590., |d| d.child(self.patch(cx)))
+    }
+}
+
+impl Render for Git {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let git = cx.weak_entity();
+        let width = self.width;
+        let theme = cx.theme();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .on_children_prepainted(move |children, window, cx| {
+                let Some(bounds) = children.first() else {
+                    return;
+                };
+                let actual = f32::from(bounds.size.width).round();
+                if actual > 0. && actual != width {
+                    let git = git.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = git.update(cx, |view, cx| {
+                            view.width = actual;
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .id("git")
+            .test_support()
+            .role(Role::Group)
+            .aria_label("Git")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .child(self.header(cx))
+            .when_some(self.error.as_ref(), |d, error| {
+                d.child(
+                    div()
+                        .id("git-error")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(error.clone())
+                        .max_h(px(94.))
+                        .flex_shrink_0()
+                        .overflow_y_scroll()
+                        .px_2()
+                        .py_1()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(error.clone()),
+                )
+            })
+            .child(self.content(cx))
+            .when_some(self.repo.as_ref(), |d, repo| {
+                d.child(
+                    div()
+                        .h(px(23.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .child(repo.root.display().to_string()),
+                        )
+                        .when(self.width > 570. && self.available("open", cx), |d| {
+                            d.child("⌘-click a line to open in Editor")
+                        }),
+                )
+            })
+    }
+}

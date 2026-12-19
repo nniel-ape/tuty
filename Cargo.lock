@@ -7799,6 +7799,7 @@ dependencies = [
  "tuty-client",
  "tuty-editor",
  "tuty-extension",
+ "tuty-git",
  "tuty-protocol",
  "tuty-terminal",
 ]

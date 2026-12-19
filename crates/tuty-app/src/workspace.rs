@@ -1238,6 +1238,15 @@ impl WorkspaceView {
                     cx,
                 )
             }))
+            .children((!transferring && viewport - leading > px(258.)).then(|| {
+                self.tool(
+                    "open-git",
+                    IconName::GitBranch,
+                    "Open Git",
+                    Builtin::OpenGit,
+                    cx,
+                )
+            }))
             .children(
                 (opts.split && !transferring && (split || !overlay)).then(|| {
                     let (id, label, action) = if let Some(t) = tab.filter(|_| split) {
