@@ -2,6 +2,8 @@
 mod connection;
 mod settings;
 mod terminal;
+#[cfg(target_os = "macos")]
+mod termination;
 mod workspace;
 use anyhow::Result;
 use clap::Parser;
@@ -35,9 +37,18 @@ fn quit(cx: &mut App) {
     let servers = tuty_editor::shutdown_language_servers(cx);
     cx.spawn(async move |cx| {
         tokio::join!(writes, servers);
+        #[cfg(target_os = "macos")]
+        if termination::finish() {
+            return;
+        }
         cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+fn cancel_quit() {
+    #[cfg(target_os = "macos")]
+    termination::cancel();
 }
 
 fn main() -> Result<()> {
@@ -53,8 +64,21 @@ fn main() -> Result<()> {
         std::env::current_dir()?
     };
     let appearance = settings::Startup::load();
+    #[cfg(target_os = "macos")]
+    let mut system_quit = termination::install()?;
     application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
+        if background_test() {
+            // Keep modal prompts in the hidden driver window as well.
+            cx.set_prompt_builder(fallback_prompt_renderer);
+        }
+        #[cfg(target_os = "macos")]
+        cx.spawn(async move |cx| {
+            while system_quit.recv().await.is_some() {
+                cx.update(|cx| cx.dispatch_action(&Quit));
+            }
+        })
+        .detach();
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-w", CloseWindow, None),

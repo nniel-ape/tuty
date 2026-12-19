@@ -544,6 +544,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.confirming {
+            if target.is_none() {
+                crate::cancel_quit();
+            }
             return;
         }
         let ids: Vec<_> = self
@@ -583,6 +586,9 @@ impl WorkspaceView {
                 if allow {
                     v.finish_close(target, w, cx);
                 } else {
+                    if target.is_none() {
+                        crate::cancel_quit();
+                    }
                     v.restore_focus(w, cx);
                 }
             });
