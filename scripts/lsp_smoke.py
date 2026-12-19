@@ -157,6 +157,17 @@ def many_files(root, workspace, command, label, text):
     print("gopls resolved a definition from the 65th unsaved file after restart.", flush=True)
 
 
+def system_quit(window):
+    # Target only the GUI process launched by this fixture.
+    subprocess.run(["osascript", "-l", "JavaScript", "-e", """
+        function run(argv) {
+            ObjC.import('AppKit')
+            const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(argv[0]))
+            if (!app.terminate) throw Error('NSRunningApplication.terminate failed')
+        }
+    """, str(window.process.pid)], check=True, timeout=8)
+
+
 def check_quit(root, mode, window, text, label):
     command = window.command
     until(lambda: label("language-server") == "gopls")
@@ -176,16 +187,39 @@ def check_quit(root, mode, window, text, label):
         until(lambda: current.read_text().count("textDocument/didOpen") >= 2)
         assert current.read_text().count("textDocument/didOpen") == 2
 
-    command("key cmd-q", allow_disconnect=True)
+    if mode == "system":
+        command("key cmd-down")
+        command("type delay=2 // keep draft")
+        until(lambda: "keep draft" in text())
+        system_quit(window)
+
+        def editor_focused():
+            items = command("find role:multilinetextinput within=project-editor")["elements"]
+            return any(e["focused"] for e in items)
+
+        # GPUI's fallback prompt has no accessibility labels. In the fixed
+        # 1000 x 700 hidden window Cancel is the second, centered button.
+        until(lambda: not editor_focused())
+        command("click 500 377")
+        until(editor_focused)
+        assert "keep draft" in text()
+        assert "shutdown" not in current.read_text()
+        command("key cmd-s")
+        until(lambda: "textDocument/didSave" in current.read_text())
+        print("Canceled system quit preserved the buffer and its server.", flush=True)
+    if mode.startswith("system"):
+        system_quit(window)
+    else:
+        command("key cmd-q", allow_disconnect=True)
     until(lambda: "shutdown" in current.read_text())
-    if mode != "hung":
+    if not mode.endswith("hung"):
         try:
             window.process.wait(timeout=0.35)
             raise AssertionError("Tuty exited without waiting for the language server")
         except subprocess.TimeoutExpired:
             (root / "release").touch()
     assert window.process.wait(timeout=7) == 0
-    if mode == "hung":
+    if mode.endswith("hung"):
         assert "exit" not in current.read_text()
         try:
             os.kill(int(current.stem), 0)
@@ -346,6 +380,9 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--lifecycle"]:
         for mode in ("restart", "quit", "hung"):
             run("go", delayed=mode)
+        if sys.platform == "darwin":
+            for mode in ("system", "system-hung"):
+                run("go", delayed=mode)
     else:
         run("go")
         run("rust")
