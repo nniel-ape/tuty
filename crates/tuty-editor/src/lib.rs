@@ -602,8 +602,13 @@ impl Editor {
                 if let Some(binding) = &mut buffer.lsp {
                     binding.finish_save(&buffer.input, &buffer.committed, result.is_ok(), cx);
                 }
+                let mut refresh_tree = false;
                 match result {
                     Ok(source) => {
+                        refresh_tree = source
+                            .path
+                            .file_name()
+                            .is_some_and(|name| name == ".gitignore");
                         buffer.source = source;
                         buffer.saved = snapshot;
                         buffer.dirty = buffer.modified();
@@ -619,6 +624,9 @@ impl Editor {
                     }
                 }
                 let saved = !buffer.dirty && view.error.is_none();
+                if refresh_tree {
+                    view.refresh_tree(cx);
+                }
                 view.changed(cx);
                 saved
             })

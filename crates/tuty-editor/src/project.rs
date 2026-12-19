@@ -16,50 +16,144 @@ use std::{
     collections::HashSet,
     fs,
     ops::Range,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
+use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 use tuty_extension::FileLocation;
 
 struct Entry {
     path: PathBuf,
     depth: usize,
     directory: bool,
+    ignored: bool,
 }
 
-fn list(
-    path: &Path,
-    expanded: &HashSet<PathBuf>,
-    depth: usize,
-    rows: &mut Vec<Entry>,
-) -> Result<()> {
-    let mut entries = Vec::new();
-    for child in fs::read_dir(path).with_context(|| format!("Read {}", path.display()))? {
-        let child = child?;
-        if child.file_name() == ".git" || child.file_name() == ".DS_Store" {
-            continue;
+struct Tree {
+    rows: Vec<Entry>,
+    git_batches: Vec<(PathBuf, Vec<usize>)>,
+}
+
+impl Tree {
+    fn load(root: &Path, expanded: &HashSet<PathBuf>) -> (Vec<Entry>, Result<()>) {
+        let mut tree = Self {
+            rows: Vec::new(),
+            git_batches: vec![(root.to_owned(), Vec::new())],
+        };
+        let result = tree.list(root, expanded, 0, 0);
+        if !tree.rows.is_empty()
+            && let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+        {
+            runtime.block_on(async {
+                let _ = timeout(Duration::from_secs(2), tree.mark_ignored()).await;
+            });
         }
-        let directory = child.file_type()?.is_dir();
-        entries.push(Entry {
-            path: child.path(),
-            directory,
-            depth,
-        });
+        (tree.rows, result)
     }
-    entries.sort_by_cached_key(|e| (!e.directory, name(&e.path).to_lowercase()));
-    for entry in entries {
-        let descend = entry.directory && expanded.contains(&entry.path);
-        let path = entry.path.clone();
-        rows.push(entry);
-        if descend {
-            list(&path, expanded, depth + 1, rows)?;
+
+    fn list(
+        &mut self,
+        path: &Path,
+        expanded: &HashSet<PathBuf>,
+        depth: usize,
+        mut batch: usize,
+    ) -> Result<()> {
+        let mut entries = Vec::new();
+        for child in fs::read_dir(path).with_context(|| format!("Read {}", path.display()))? {
+            let child = child?;
+            if child.file_name() == ".git" {
+                // A checked-out submodule, linked worktree or nested repository
+                // has its own index and ignore rules.
+                if path != self.git_batches[batch].0 && !child.file_type()?.is_symlink() {
+                    batch = self.git_batches.len();
+                    self.git_batches.push((path.to_owned(), Vec::new()));
+                }
+                continue;
+            }
+            if child.file_name() == ".DS_Store" {
+                continue;
+            }
+            entries.push(Entry {
+                path: child.path(),
+                directory: child.file_type()?.is_dir(),
+                depth,
+                ignored: false,
+            });
+        }
+        entries.sort_by_cached_key(|e| (!e.directory, name(&e.path).to_lowercase()));
+        for entry in entries {
+            let descend = entry.directory && expanded.contains(&entry.path);
+            let path = entry.path.clone();
+            self.git_batches[batch].1.push(self.rows.len());
+            self.rows.push(entry);
+            if descend {
+                self.list(&path, expanded, depth + 1, batch)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn mark_ignored(&mut self) {
+        for (root, indices) in &self.git_batches {
+            if indices.is_empty() {
+                continue;
+            }
+            let mut input = Vec::new();
+            for &index in indices {
+                let relative = self.rows[index]
+                    .path
+                    .strip_prefix(root)
+                    .expect("tree rows are beneath their Git batch root");
+                // Prevent a leading colon from being interpreted as pathspec magic.
+                input.extend_from_slice(b"./");
+                input.extend_from_slice(relative.as_os_str().as_bytes());
+                input.push(0);
+            }
+            let Some(output) = check_ignore(root, &input).await else {
+                continue;
+            };
+            let ignored: HashSet<_> = output.split(|&byte| byte == 0).collect();
+            for (&index, path) in indices.iter().zip(input.split(|&byte| byte == 0)) {
+                self.rows[index].ignored = ignored.contains(path);
+            }
         }
     }
-    Ok(())
+}
+
+async fn check_ignore(root: &Path, input: &[u8]) -> Option<Vec<u8>> {
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_LITERAL_PATHSPECS")
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let (written, output) = tokio::join!(
+        async move { stdin.write_all(input).await },
+        child.wait_with_output()
+    );
+    written.ok()?;
+    let output = output.ok()?;
+    output.status.success().then_some(output.stdout)
 }
 
 #[derive(Default)]
@@ -216,11 +310,9 @@ impl Editor {
     pub(super) fn refresh_tree(&mut self, cx: &mut Context<Self>) {
         let root = self.root.clone();
         let expanded = self.project.expanded.clone();
-        let job = cx.background_executor().spawn(async move {
-            let mut rows = vec![];
-            let result = list(&root, &expanded, 0, &mut rows);
-            (rows, result)
-        });
+        let job = cx
+            .background_executor()
+            .spawn(async move { Tree::load(&root, &expanded) });
         self.project.tree_task = Some(cx.spawn(async move |view, cx| {
             let (rows, result) = job.await;
             let _ = view.update(cx, |view, cx| {
@@ -323,7 +415,14 @@ impl Editor {
                                         } else {
                                             theme.muted_foreground
                                         }))
-                                        .child(div().truncate().child(label))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .when(entry.ignored, |d| {
+                                                    d.text_color(theme.muted_foreground)
+                                                })
+                                                .child(label),
+                                        )
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             if is_dir {
                                                 if !view.project.expanded.remove(&path) {
@@ -550,7 +649,74 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicBool, Ordering, fs, search};
+    use super::{AtomicBool, HashSet, Ordering, Path, Tree, fs, search};
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+    }
+
+    #[test]
+    fn tree_keeps_ignored_rows_and_uses_each_worktree_index() {
+        let project = tempfile::tempdir().unwrap();
+        let repo = project.path().join("repo");
+        let root = repo.join("project");
+        let nested = root.join("nested");
+        let generated = root.join("generated");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(&generated).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&nested, &["init", "-q"]);
+        fs::write(repo.join(".gitignore"), "*.log\n!keep.log\ngenerated/\n").unwrap();
+        fs::write(nested.join(".gitignore"), "*.tmp\n").unwrap();
+        for path in [
+            "ignored.log",
+            "keep.log",
+            "tracked.log",
+            "generated/child",
+            "nested/data.tmp",
+            "nested/nested.log",
+            ":with\nnewline.log",
+        ] {
+            fs::write(root.join(path), "").unwrap();
+        }
+        git(&root, &["add", "-f", "--", "tracked.log"]);
+        let (rows, result) = Tree::load(&root, &HashSet::from([nested]));
+        result.unwrap();
+        let ignored = |path| {
+            rows.iter()
+                .find(|row| row.path == root.join(path))
+                .unwrap()
+                .ignored
+        };
+        assert!(ignored("ignored.log"));
+        assert!(ignored("generated"));
+        assert!(!rows.iter().any(|row| row.path == generated.join("child")));
+        assert!(ignored("nested/data.tmp"));
+        assert!(ignored(":with\nnewline.log"));
+        assert!(!ignored("nested/nested.log"));
+        assert!(!ignored("keep.log"));
+        assert!(!ignored("tracked.log"));
+        fs::write(repo.join(".gitignore"), "").unwrap();
+        let (rows, result) = Tree::load(&root, &HashSet::new());
+        result.unwrap();
+        assert!(rows.iter().all(|row| !row.ignored));
+    }
+
+    #[test]
+    fn tree_lists_files_normally_outside_git() {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("visible.txt"), "").unwrap();
+        let (rows, result) = Tree::load(project.path(), &HashSet::new());
+        result.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].ignored);
+    }
+
     #[test]
     fn search_respects_ignores_ranks_names_and_locates_unicode_columns() {
         let project = tempfile::tempdir().unwrap();
