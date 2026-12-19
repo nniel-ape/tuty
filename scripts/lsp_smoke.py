@@ -1,15 +1,56 @@
 #!/usr/bin/env python3
 """Exercise real gopls and rust-analyzer via the native editor on local fixtures."""
-from pathlib import Path
+import json
 import os
+from pathlib import Path
+import shlex
 import subprocess
+import sys
 import tempfile
+from unittest.mock import patch
 
 from smoke import BIN, Window, Wire, until
 
 
+def observe(executable, root):
+    """Forward requests intact, recording only LSP method names and process exit."""
+    stream = sys.stdin.buffer
+    with subprocess.Popen([executable], stdin=subprocess.PIPE) as child:
+        with (Path(root) / f"{child.pid}.lsp").open("w", buffering=1) as log:
+            try:
+                while header := stream.readline():
+                    lines = [header]
+                    while lines[-1].strip():
+                        lines.append(stream.readline())
+                    length = next(int(line.split(b":", 1)[1]) for line in lines if line.lower().startswith(b"content-length:"))
+                    body = stream.read(length)
+                    child.stdin.write(b"".join(lines) + body)
+                    child.stdin.flush()
+                    method = json.loads(body).get("method")
+                    if method:
+                        print(method, file=log)
+            finally:
+                child.stdin.close()
+                try:
+                    print("status", child.wait(timeout=4), file=log)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    raise
+
+
+def assert_stopped(trace):
+    until(lambda: "status " in trace.read_text(), timeout=12)
+    lines = trace.read_text().splitlines()
+    assert lines[-3:] == ["shutdown", "exit", "status 0"], lines[-8:]
+    try:
+        os.kill(int(trace.stem), 0)
+    except ProcessLookupError:
+        return
+    raise AssertionError(f"language server {trace.stem} is still running")
+
+
 def project(root, lang):
-    path = root / lang
+    path = root / f"probe({lang})"
     path.mkdir()
     if lang == "rust":
         (path / "Cargo.toml").write_text('[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n')
@@ -26,7 +67,49 @@ def project(root, lang):
     return path, main, "gopls", "4:6"
 
 
-def run(lang, *, missing=False):
+def many_files(root, workspace, command, label, text):
+    # A slow initialize leaves the bounded queue unread. The 65th editor has a
+    # declaration known only to its unsaved overlay.
+    for n in range(65):
+        body = f"package main\nconst F{n:03} = {n}\n"
+        if n == 0:
+            body += "const Need = Edited\n"
+        (workspace / f"f{n:03}.go").write_text(body)
+
+    def visit(n):
+        command("key cmd-p")
+        until(lambda: command("find role:textinput within=project-editor")["elements"])
+        command(f"type delay=1 f{n:03}.go")
+        until(lambda: f"f{n:03}.go" in label("editor-match-0"))
+        command("key enter")
+        until(lambda: f"const F{n:03}" in text())
+
+    for n in range(65):
+        visit(n)
+    command("key cmd-down")
+    command("type delay=1 const Edited = 1")
+    until(lambda: "const Edited" in text())
+    first, = root.glob("*.lsp")
+    until(lambda: first.read_text().count("textDocument/didOpen") == 65)
+    command("key cmd-alt-shift-l")
+    second = until(lambda: next((p for p in root.glob("*.lsp") if p != first), None))
+    assert_stopped(first)
+    until(lambda: second.read_text().count("textDocument/didOpen") == 65, timeout=30)
+    visit(0)
+    until(lambda: label("language-server") == "gopls")
+    command("key cmd-up down down cmd-right left left f12")
+    until(lambda: "const Edited" in text())
+    assert "Edited" not in (workspace / "f064.go").read_text()
+    command("key cmd-s")
+    until(lambda: "Edited" in (workspace / "f064.go").read_text())
+    for n in range(65):
+        command("key cmd-w")
+        until(lambda: second.read_text().count("textDocument/didClose") > n)
+    assert_stopped(second)
+    print("gopls resolved a definition from the 65th unsaved file after restart.", flush=True)
+
+
+def run(lang, *, missing=False, many=False):
     root = Path(tempfile.mkdtemp(prefix="tuty-language-", dir="/tmp"))
     print(f"{lang} artifacts: {root}", flush=True)
     workspace, source, server_name, definition = project(root, lang)
@@ -37,9 +120,14 @@ def run(lang, *, missing=False):
         until(socket.exists)
         wire = Wire(socket)
         wire.request("layout", {"action": "create_workspace", "root": str(workspace)})
-        if missing:
-            os.environ["TUTY_GOPLS"] = str(root / "absent")
-        window = Window(root, None)
+        key = "TUTY_GOPLS" if lang == "go" else "TUTY_RUST_ANALYZER"
+        launcher = root / "observe"
+        if not missing:
+            args = [sys.executable, "-B", str(Path(__file__).resolve()), "--observe", os.getenv(key, server_name), str(root)]
+            launcher.write_text("#!/bin/sh\nexec " + shlex.join(args) + "\n")
+            launcher.chmod(0o700)
+        with patch.dict(os.environ, {key: str(launcher)}):
+            window = Window(root, None)
         command = window.command
 
         def shown(element):
@@ -57,6 +145,8 @@ def run(lang, *, missing=False):
             return items[0]["value"] if items else ""
 
         until(lambda: shown("terminal"))
+        if many:
+            return many_files(root, workspace, command, label, text)
         command("key cmd-p")
         until(lambda: command("find role:textinput within=project-editor")["elements"])
         command("type delay=1 " + source.name)
@@ -99,28 +189,52 @@ def run(lang, *, missing=False):
         command("key " + " ".join(["right"] * (len(prefix) + 1)))
         until(lambda: label("editor-position") == f"3:{len(prefix) + 2}")
         command("key cmd-k")
-        command("wait 650")
+        until(lambda: shown("hover-popover-content"))
         screenshot("hover")
         command("key escape f12")
         until(lambda: "Returns the test value" in text())
         screenshot("definition")
         assert label("editor-position") == definition, label("editor-position")
-        print(f"{server_name} diagnosed an error, cleared it and navigated across files after an emoji.")
+        first, = root.glob("*.lsp")
+        until(lambda: first.read_text().count("textDocument/didOpen") == 2)
+        assert first.read_text().count("textDocument/didSave") == 1
+        command("key cmd-alt-shift-l")
+        second = until(lambda: next((p for p in root.glob("*.lsp") if p != first), None))
+        assert_stopped(first)
+        until(lambda: second.read_text().count("textDocument/didOpen") == 2, timeout=30)
+        command("key cmd-w")
+        until(lambda: "🦀" in text() and "textDocument/didClose" in second.read_text())
+        assert "shutdown" not in second.read_text()
+        os.kill(int(second.stem), 0)
+        command("key cmd-w")
+        assert_stopped(second)
+        assert second.read_text().count("textDocument/didClose") == 2
+        print(f"{server_name} verified diagnostics, hover, definition, restart and clean exit on last close.")
     except Exception:
         if window and window.process.poll() is None:
             screenshot("failure")
             print(label("language-server"), label("editor-position"), repr(text()), flush=True)
         raise
     finally:
-        if window:
-            window.close(force=True)
-        if wire:
-            wire.close()
-        server.terminate()
-        server.wait(timeout=8)
+        try:
+            if window:
+                window.close(force=sys.exc_info()[0] is not None)
+        finally:
+            if window and window.process.poll() is None:
+                window.close(force=True)
+            if wire:
+                wire.close()
+            server.terminate()
+            server.wait(timeout=8)
 
 
 if __name__ == "__main__":
-    run("go")
-    run("rust")
-    run("go", missing=True)
+    if sys.argv[1:2] == ["--observe"]:
+        observe(*sys.argv[2:])
+        sys.exit(0)
+    if sys.argv[1:] == ["--many"]:
+        run("go", many=True)
+    else:
+        run("go")
+        run("rust")
+        run("go", missing=True)
