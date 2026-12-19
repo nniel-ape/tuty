@@ -308,7 +308,7 @@ impl Store {
     }
 }
 
-fn drain_writes(cx: &App) -> impl Future<Output = ()> + use<> {
+pub(super) fn drain_writes(cx: &App) -> impl Future<Output = ()> + use<> {
     let active = cx.try_global::<Settings>().and_then(|settings| {
         let store = settings.0.read(cx);
         Some((store.writer.as_ref()?.results.clone(), store.revision))
@@ -318,15 +318,6 @@ fn drain_writes(cx: &App) -> impl Future<Output = ()> + use<> {
             let _ = results.wait_for(|result| result.revision >= revision).await;
         }
     }
-}
-
-pub(super) fn quit(cx: &mut App) {
-    let pending = drain_writes(cx);
-    cx.spawn(async move |cx| {
-        pending.await;
-        cx.update(|cx| cx.quit());
-    })
-    .detach();
 }
 
 fn apply_theme(window: &mut Window, cx: &mut App) {

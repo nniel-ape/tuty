@@ -28,6 +28,18 @@ fn background_test() -> bool {
         && std::env::var_os("GPUI_KIT_DRIVER").is_some()
 }
 
+// GPUI's final quit hook allows only 200 ms. Start the asynchronous drain
+// when the window closes, before asking the platform to terminate.
+fn quit(cx: &mut App) {
+    let writes = settings::drain_writes(cx);
+    let servers = tuty_editor::shutdown_language_servers(cx);
+    cx.spawn(async move |cx| {
+        tokio::join!(writes, servers);
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
 fn main() -> Result<()> {
     let options = Options::parse();
     let path = options
@@ -52,11 +64,11 @@ fn main() -> Result<()> {
         ]);
         workspace::bind(cx);
         if options.session.is_some() {
-            cx.on_action(|_: &Quit, cx| settings::quit(cx));
+            cx.on_action(|_: &Quit, cx| quit(cx));
         }
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
-                settings::quit(cx);
+                quit(cx);
             }
         })
         .detach();

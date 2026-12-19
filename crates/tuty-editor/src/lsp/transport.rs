@@ -8,7 +8,7 @@ use std::{collections::HashMap, env, path::PathBuf, process::Stdio, time::Durati
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     time::{Instant, timeout},
 };
 use url::Url;
@@ -40,7 +40,10 @@ pub(super) enum Update {
 
 pub(super) type Sender = mpsc::Sender<Request>;
 
-pub(super) fn start(project: Project) -> (Sender, mpsc::Receiver<Update>) {
+pub(super) fn start(
+    project: Project,
+    mut quit: watch::Receiver<bool>,
+) -> (Sender, mpsc::Receiver<Update>) {
     let (sender, inbox) = mpsc::channel(64);
     let (updates, receiver) = mpsc::channel(16);
     let errors = updates.clone();
@@ -51,7 +54,7 @@ pub(super) fn start(project: Project) -> (Sender, mpsc::Receiver<Update>) {
                 .enable_all()
                 .build()
                 .map_err(anyhow::Error::from)
-                .and_then(|runtime| runtime.block_on(run(project, inbox, &updates)));
+                .and_then(|runtime| runtime.block_on(run(project, inbox, &updates, &mut quit)));
             if let Err(error) = result {
                 let _ = updates.blocking_send(Update::Failed(format!("{error:#}")));
             }
@@ -66,6 +69,7 @@ async fn run(
     project: Project,
     inbox: mpsc::Receiver<Request>,
     updates: &mpsc::Sender<Update>,
+    quit: &mut watch::Receiver<bool>,
 ) -> Result<()> {
     // Finder launches do not normally inherit the interactive shell's PATH.
     let mut paths: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
@@ -116,18 +120,28 @@ async fn run(
         incremental: false,
         save_text: false,
     };
-    let result = session.serve(inbox).await;
-    if result.is_ok() {
-        // gopls waits for ongoing analysis before replying to shutdown. Use
-        // the normal request deadline so it can also receive the final exit.
-        let _ = timeout(TIMEOUT, session.shutdown()).await;
-    }
+    // A window can close during initialization, a blocked write, or shutdown.
+    // Bound the entire remaining exchange on quit, independently for each worker.
+    let result = tokio::select! {
+        result = async {
+            let result = session.serve(inbox).await;
+            if result.is_ok() {
+                // gopls waits for ongoing analysis before replying to shutdown.
+                let _ = timeout(TIMEOUT, session.shutdown()).await;
+            }
+            result
+        } => Some(result),
+        _ = async {
+            let _ = quit.wait_for(|quitting| *quitting).await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        } => None,
+    };
     drop(session);
-    if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+    if result.is_none() || timeout(Duration::from_secs(2), child.wait()).await.is_err() {
         let _ = child.kill().await;
     }
     reader.abort();
-    result
+    result.unwrap_or(Ok(()))
 }
 
 async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
@@ -236,6 +250,7 @@ impl Session<'_> {
     }
 
     async fn shutdown(&mut self) -> Result<()> {
+        self.queries.clear();
         self.sequence += 1;
         self.write(json!({"jsonrpc":"2.0", "id":self.sequence, "method":"shutdown"}))
             .await?;

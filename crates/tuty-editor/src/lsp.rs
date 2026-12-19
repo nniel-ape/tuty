@@ -19,7 +19,7 @@ use std::{
     rc::{Rc, Weak},
     time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use transport::{Request, Sender, Snapshot, Update};
 use url::Url;
 
@@ -117,6 +117,23 @@ enum Status {
     Failed(String),
 }
 
+/// Each worker owns a receiver until its child is reaped. This includes
+/// retired workers that are still shutting down after a server restart.
+#[derive(Default)]
+struct Workers(watch::Sender<bool>);
+impl Global for Workers {}
+
+/// Called after the last window closes and before the process exits.
+pub fn shutdown_language_servers(cx: &App) -> impl Future<Output = ()> + use<> {
+    let shutdown = cx.try_global::<Workers>().map(|workers| workers.0.clone());
+    async move {
+        if let Some(shutdown) = shutdown {
+            shutdown.send_replace(true);
+            shutdown.closed().await;
+        }
+    }
+}
+
 struct Service {
     project: Project,
     status: Rc<RefCell<Status>>,
@@ -127,7 +144,8 @@ struct Service {
 
 impl Service {
     fn start(project: Project, cx: &mut Context<Editor>) -> Rc<Self> {
-        let (sender, mut receiver) = transport::start(project.clone());
+        let quit = cx.default_global::<Workers>().0.subscribe();
+        let (sender, mut receiver) = transport::start(project.clone(), quit);
         let status = Rc::new(RefCell::new(Status::Starting));
         let current = status.clone();
         let updates = cx.spawn(async move |editor, cx| {
@@ -321,10 +339,13 @@ impl Binding {
             }),
         });
         let editor = cx.weak_entity();
-        let origin = input.entity_id();
+        let origin = Rc::downgrade(&provider);
         input.update(cx, |state, cx| {
             state.clear_hover_state(cx);
+            // The component also owns a pending keyboard definition task.
+            // Replace the entire LSP state to cancel it before installing new providers.
             let lsp = state.lsp_mut();
+            *lsp = Default::default();
             lsp.hover_provider = Some(provider.clone());
             lsp.definition_provider = Some(provider.clone());
             lsp.show_document = Some(Rc::new(move |params, window, cx| {
@@ -335,11 +356,14 @@ impl Binding {
                     return true;
                 };
                 let editor = editor.clone();
+                let origin = origin.clone();
                 let target = params.selection.map(|s| s.start);
                 // Called inside an editor-state update, including same-file navigation.
                 window.defer(cx, move |window, cx| {
                     let _ = editor.update(cx, |v, cx| {
-                        if v.document().is_some_and(|doc| doc.id() == origin) {
+                        if let Some(current) = v.current().and_then(|b| b.lsp.as_ref())
+                            && origin.ptr_eq(&Rc::downgrade(&current.provider))
+                        {
                             v.open_document(path.into(), target, window, cx);
                         }
                     });

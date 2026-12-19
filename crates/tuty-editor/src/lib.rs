@@ -3,6 +3,7 @@ mod files;
 mod link;
 mod lsp;
 pub use link::Link;
+pub use lsp::shutdown_language_servers;
 mod preview;
 mod project;
 use preview::Preview;
