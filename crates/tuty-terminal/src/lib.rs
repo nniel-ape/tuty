@@ -84,8 +84,12 @@ impl Terminal {
         let Some(path) = directory.to_str() else {
             return self.advance(bytes);
         };
-        // A terminator can end a real OSC 8 link before more text in the same read.
-        for part in bytes.split_inclusive(|&byte| matches!(byte, b'\x07' | b'\\')) {
+        // Recheck the template after possible OSC terminators, cursor restores
+        // (ESC 8, CSI u), screen switches (CSI ... h/l) and a full reset (ESC c).
+        // Splitting on final bytes also works for escapes spanning two PTY reads.
+        for part in bytes.split_inclusive(|&byte| {
+            matches!(byte, b'\x07' | b'\\' | b'8' | b'u' | b'h' | b'l' | b'c')
+        }) {
             let template = &mut self.term.grid_mut().cursor.template;
             if template
                 .hyperlink()
@@ -465,6 +469,25 @@ mod tests {
             (link.start, link.end, link.uri.as_str()),
             (1, 7, "file:///tmp/file.rs")
         );
+    }
+
+    #[test]
+    fn restoring_the_cursor_does_not_restore_an_old_output_directory() {
+        for (save, restore) in [
+            ("\x1b7", "\x1b8"),
+            ("\x1b[s", "\x1b[u"),
+            ("\x1b[?1049h", "\x1b[?1049l"),
+            ("", "\x1bc"),
+        ] {
+            let mut t = Terminal::new(Size::default());
+            t.advance_in(format!("{save}STAGE").as_bytes(), "/a".as_ref());
+            t.advance_in(format!("{restore}note.rs").as_bytes(), "/b".as_ref());
+            let screen = t.screen(0, Status::Running);
+            assert_eq!(screen.cells[0].text, "n");
+            let tag = screen.directories.first().expect("directory after restore");
+            assert_eq!(tag.start, 0);
+            assert_eq!(tag.directory.to_str(), Some("/b"), "{restore:?}");
+        }
     }
 
     #[test]

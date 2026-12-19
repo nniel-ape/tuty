@@ -119,14 +119,20 @@ pub(super) fn link(
     }
     let (first, mut last) = quoted.unwrap_or_else(|| {
         // Query strings use '=' even though a shell assignment separates words.
-        let url = bounds(screen, index, Unit::Url);
-        if url.1 - url.0 < 8192 && matches!(screen.cells[url.0].text.as_str(), "h" | "f") {
-            let token = text(screen, url);
-            if token.starts_with("https://")
-                || token.starts_with("http://")
-                || token.starts_with("file://")
-            {
-                return url;
+        let (left, right) = bounds(screen, index, Unit::Url);
+        if right - left < 8192 {
+            for start in left..=index {
+                if (start == left || screen.cells[start - 1].text == "=")
+                    && matches!(screen.cells[start].text.as_str(), "h" | "f")
+                {
+                    let prefix = text(screen, (start, right.min(start + 7)));
+                    if ["https://", "http://", "file://"]
+                        .iter()
+                        .any(|s| prefix.starts_with(s))
+                    {
+                        return (start, right);
+                    }
+                }
             }
         }
         bounds(screen, index, Unit::Word)
@@ -268,18 +274,21 @@ mod tests {
         let url = "https://example.org/search?q=rust&lang=en";
         let mut term = Terminal::new(Size {
             columns: 20,
-            rows: 5,
+            rows: 7,
             ..Size::default()
         });
-        term.advance(format!("URL: {url}.").as_bytes());
+        term.advance(format!("URL: {url}.\r\nurl={url}").as_bytes());
         let screen = term.screen(0, Status::Running);
-        for index in [8, 24, 35, 44] {
-            let Some((range, tuty_editor::Link::Web(found))) = link(&screen, index) else {
-                panic!()
-            };
-            assert_eq!(found, url);
-            assert_eq!(range, 5..5 + url.len());
+        for start in [5, 64] {
+            for index in start..start + url.len() {
+                let Some((range, tuty_editor::Link::Web(found))) = link(&screen, index) else {
+                    panic!("no URL at cell {index}")
+                };
+                assert_eq!(found, url);
+                assert_eq!(range, start..start + url.len());
+            }
         }
+        assert!(link(&screen, 63).is_none());
     }
 
     #[test]
