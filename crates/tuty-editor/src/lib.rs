@@ -2,7 +2,9 @@
 mod files;
 mod link;
 pub use link::Link;
+mod preview;
 mod project;
+use preview::Preview;
 
 use anyhow::Context as _;
 use files::{Source, language};
@@ -28,6 +30,13 @@ fn name(path: &Path) -> String {
 }
 
 fn file_icon(path: &Path) -> IconName {
+    if preview::supported(path) {
+        return if preview::is_pdf(path) {
+            IconName::FileText
+        } else {
+            IconName::Image
+        };
+    }
     match language(path) {
         "markdown" => IconName::FileText,
         "plaintext" => IconName::File,
@@ -39,10 +48,42 @@ struct Buffer {
     source: Source,
     input: Entity<EditorState>,
     saved: Rope,
+    markdown: Option<SharedString>,
     dirty: bool,
     saving: bool,
     _changes: Subscription,
     _cursor: Subscription,
+}
+
+enum Document {
+    Text(Box<Buffer>),
+    Media(PathBuf, Entity<Preview>),
+}
+impl Document {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Text(b) => &b.source.path,
+            Self::Media(path, _) => path,
+        }
+    }
+    fn id(&self) -> EntityId {
+        match self {
+            Self::Text(b) => b.input.entity_id(),
+            Self::Media(_, view) => view.entity_id(),
+        }
+    }
+    fn buffer(&self) -> Option<&Buffer> {
+        match self {
+            Self::Text(b) => Some(b),
+            Self::Media(..) => None,
+        }
+    }
+    fn buffer_mut(&mut self) -> Option<&mut Buffer> {
+        match self {
+            Self::Text(b) => Some(b),
+            Self::Media(..) => None,
+        }
+    }
 }
 
 pub struct Editor {
@@ -50,7 +91,7 @@ pub struct Editor {
     focus: FocusHandle,
     project: Project,
     compact: bool,
-    buffers: Vec<Buffer>,
+    documents: Vec<Document>,
     active: Option<usize>,
     tabs: ScrollHandle,
     loading: Option<Task<()>>,
@@ -62,7 +103,11 @@ impl EventEmitter<Event> for Editor {}
 impl Focusable for Editor {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.picker_focus(cx)
-            .or_else(|| self.current().map(|b| b.input.focus_handle(cx)))
+            .or_else(|| match self.document()? {
+                Document::Text(b) if b.markdown.is_none() => Some(b.input.focus_handle(cx)),
+                Document::Media(_, view) => Some(view.focus_handle(cx)),
+                _ => None,
+            })
             .unwrap_or_else(|| self.focus.clone())
     }
 }
@@ -72,6 +117,11 @@ impl Extension for Editor {
     const TITLE: &'static str = "Editor";
     const ICON: IconName = IconName::FileCode;
     const COMMANDS: &'static [Command] = &[
+        Command {
+            id: "preview",
+            title: "Toggle Markdown preview",
+            shortcut: "cmd-shift-m",
+        },
         Command {
             id: "save",
             title: "Save file",
@@ -95,7 +145,7 @@ impl Extension for Editor {
             focus: cx.focus_handle(),
             project: Project::default(),
             compact: false,
-            buffers: vec![],
+            documents: vec![],
             active: None,
             tabs: ScrollHandle::new(),
             loading: None,
@@ -106,7 +156,12 @@ impl Extension for Editor {
     }
 
     fn title(&self, _: &App) -> String {
-        if self.buffers.iter().any(|b| b.dirty) {
+        if self
+            .documents
+            .iter()
+            .filter_map(Document::buffer)
+            .any(|b| b.dirty)
+        {
             format!("● {}", Self::TITLE)
         } else {
             Self::TITLE.into()
@@ -122,7 +177,10 @@ impl Extension for Editor {
     fn available(&self, command: &str, _: &App) -> bool {
         match command {
             "save" => self.current().is_some_and(|b| b.dirty && !b.saving),
-            "close" => self.current().is_some(),
+            "close" => self.document().is_some(),
+            "preview" => self
+                .current_path()
+                .is_some_and(|p| language(p) == "markdown"),
             "tree" | "files" | "search" => true,
             _ => false,
         }
@@ -142,9 +200,10 @@ impl Extension for Editor {
                     self.save(buffer.input.entity_id(), cx).detach();
                 }
             }
+            Intent::Command("preview") => self.toggle_markdown(window, cx),
             Intent::Command("close") => {
-                if let Some(buffer) = self.current() {
-                    self.close_file(buffer.input.entity_id(), window, cx);
+                if let Some(document) = self.document() {
+                    self.close_file(document.id(), window, cx);
                 }
             }
             _ => {}
@@ -152,7 +211,10 @@ impl Extension for Editor {
     }
 
     fn needs_confirmation(&self, _: &App) -> bool {
-        self.buffers.iter().any(|b| b.dirty || b.saving)
+        self.documents
+            .iter()
+            .filter_map(Document::buffer)
+            .any(|b| b.dirty || b.saving)
     }
 
     fn prepare_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
@@ -167,12 +229,17 @@ impl Editor {
             .unwrap_or(!self.compact || self.active.is_none())
     }
 
-    fn current(&self) -> Option<&Buffer> {
-        self.buffers.get(self.active?)
+    fn document(&self) -> Option<&Document> {
+        self.documents.get(self.active?)
     }
-
+    fn current(&self) -> Option<&Buffer> {
+        self.document()?.buffer()
+    }
+    fn current_mut(&mut self) -> Option<&mut Buffer> {
+        self.documents.get_mut(self.active?)?.buffer_mut()
+    }
     fn current_path(&self) -> Option<&Path> {
-        self.current().map(|b| b.source.path.as_path())
+        self.document().map(Document::path)
     }
 
     fn changed(&self, cx: &mut Context<Self>) {
@@ -189,7 +256,7 @@ impl Editor {
             directory,
             position,
         } = location;
-        if let Some(index) = self.buffers.iter().position(|b| b.source.path == path) {
+        if let Some(index) = self.documents.iter().position(|doc| doc.path() == path) {
             self.select(index, position, window, cx);
             return;
         }
@@ -197,7 +264,14 @@ impl Editor {
         let job = cx.background_executor().spawn(async move {
             link::resolve(&path, directory.as_deref(), &root)
                 .map_err(anyhow::Error::from)
-                .and_then(Source::read)
+                .and_then(|path| {
+                    if preview::supported(&path) {
+                        anyhow::ensure!(path.is_file(), "Expected a regular file");
+                        Ok((path, None))
+                    } else {
+                        Source::read(path.clone()).map(|source| (path, Some(source)))
+                    }
+                })
                 .with_context(|| format!("Open {}", path.display()))
         });
         self.loading = Some(cx.spawn_in(window, async move |view, cx| {
@@ -205,12 +279,20 @@ impl Editor {
             let _ = view.update_in(cx, |view, window, cx| {
                 view.loading = None;
                 match loaded {
-                    Ok(source) => {
+                    Ok((path, source)) => {
                         let index = view
-                            .buffers
+                            .documents
                             .iter()
-                            .position(|b| b.source.path == source.path)
-                            .unwrap_or_else(|| view.add(source, window, cx));
+                            .position(|d| d.path() == path)
+                            .unwrap_or_else(|| {
+                                if let Some(source) = source {
+                                    view.add(source, window, cx)
+                                } else {
+                                    let preview = cx.new(|cx| Preview::new(path.clone(), cx));
+                                    view.documents.push(Document::Media(path, preview));
+                                    view.documents.len() - 1
+                                }
+                            });
                         view.select(index, position, window, cx);
                     }
                     Err(e) => view.error = Some(format!("{e:#}")),
@@ -232,7 +314,11 @@ impl Editor {
         });
         let changes = cx.subscribe(&input, |view, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
-                && let Some(buffer) = view.buffers.iter_mut().find(|b| b.input == input)
+                && let Some(buffer) = view
+                    .documents
+                    .iter_mut()
+                    .filter_map(Document::buffer_mut)
+                    .find(|b| b.input == input)
             {
                 let dirty = input.read(cx).text() != &buffer.saved;
                 if dirty != buffer.dirty {
@@ -242,7 +328,8 @@ impl Editor {
             }
         });
         let cursor = cx.observe(&input, |_, _, cx| cx.notify());
-        self.buffers.push(Buffer {
+        self.documents.push(Document::Text(Box::new(Buffer {
+            markdown: None,
             source,
             saved: input.read(cx).text().clone(),
             input,
@@ -250,8 +337,8 @@ impl Editor {
             saving: false,
             _changes: changes,
             _cursor: cursor,
-        });
-        self.buffers.len() - 1
+        })));
+        self.documents.len() - 1
     }
 
     fn select(
@@ -261,13 +348,16 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(buffer) = self.buffers.get(index) else {
+        if index >= self.documents.len() {
             return;
         };
         let owns_focus =
             self.focus.contains_focused(window, cx) || self.focus_handle(cx).is_focused(window);
         self.active = Some(index);
-        if let Some((line, column)) = position {
+        if let Some((line, column)) = position
+            && let Some(buffer) = self.current_mut()
+        {
+            buffer.markdown = None;
             buffer.input.update(cx, |state, cx| {
                 let row = line
                     .saturating_sub(1)
@@ -281,7 +371,7 @@ impl Editor {
             });
         }
         if owns_focus {
-            cx.focus_view(&buffer.input, window);
+            self.focus_handle(cx).focus(window, cx);
         }
         self.tabs.scroll_to_item(index);
         self.changed(cx);
@@ -289,8 +379,9 @@ impl Editor {
 
     fn save(&mut self, id: EntityId, cx: &mut Context<Self>) -> Task<bool> {
         let Some(buffer) = self
-            .buffers
+            .documents
             .iter_mut()
+            .filter_map(Document::buffer_mut)
             .find(|b| b.input.entity_id() == id && !b.saving)
         else {
             return Task::ready(false);
@@ -307,7 +398,11 @@ impl Editor {
         cx.spawn(async move |view, cx| {
             let result = task.await;
             view.update(cx, |view, cx| {
-                let Some(buffer) = view.buffers.iter_mut().find(|b| b.input.entity_id() == id)
+                let Some(buffer) = view
+                    .documents
+                    .iter_mut()
+                    .filter_map(Document::buffer_mut)
+                    .find(|b| b.input.entity_id() == id)
                 else {
                     return false;
                 };
@@ -341,8 +436,9 @@ impl Editor {
     ) -> Task<bool> {
         let mut pending = Vec::new();
         for b in self
-            .buffers
+            .documents
             .iter()
+            .filter_map(Document::buffer)
             .filter(|b| only.is_none_or(|id| b.input.entity_id() == id))
         {
             if b.saving {
@@ -387,8 +483,9 @@ impl Editor {
                     }
                 }
                 view.update(cx, |v, _| {
-                    !v.buffers
+                    !v.documents
                         .iter()
+                        .filter_map(Document::buffer)
                         .any(|b| b.dirty && only.is_none_or(|id| b.input.entity_id() == id))
                 })
                 .unwrap_or(false)
@@ -405,12 +502,12 @@ impl Editor {
                 return;
             }
             let _ = view.update_in(cx, |view, w, cx| {
-                let Some(i) = view.buffers.iter().position(|b| b.input.entity_id() == id) else {
+                let Some(i) = view.documents.iter().position(|d| d.id() == id) else {
                     return;
                 };
                 let active = view.active.unwrap_or_default();
-                view.buffers.remove(i);
-                view.active = view.buffers.len().checked_sub(1).map(|last| {
+                view.documents.remove(i);
+                view.active = view.documents.len().checked_sub(1).map(|last| {
                     if i < active {
                         active - 1
                     } else {
@@ -424,12 +521,12 @@ impl Editor {
         .detach();
     }
 
-    fn tab(&self, index: usize, b: &Buffer, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn tab(&self, index: usize, b: &Document, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let active = self.active == Some(index);
-        let id = b.input.entity_id();
-        let label = name(&b.source.path);
-        let path = b.source.path.display().to_string();
+        let id = b.id();
+        let label = name(b.path());
+        let path = b.path().display().to_string();
         div()
             .id(("file-tab", id))
             .test_support()
@@ -461,9 +558,9 @@ impl Editor {
                 v.loading = None;
                 v.select(index, None, w, cx);
             }))
-            .child(Icon::new(file_icon(&b.source.path)).small())
+            .child(Icon::new(file_icon(b.path())).small())
             .child(div().max_w(px(180.)).truncate().text_sm().child(label))
-            .when(b.dirty, |d| {
+            .when(b.buffer().is_some_and(|b| b.dirty), |d| {
                 d.child(div().rounded_full().size(px(6.)).bg(theme.primary))
             })
             .child(
@@ -509,12 +606,28 @@ impl Render for Editor {
                     .overflow_x_scroll()
                     .track_scroll(&self.tabs)
                     .children(
-                        self.buffers
+                        self.documents
                             .iter()
                             .enumerate()
                             .map(|(i, b)| self.tab(i, b, cx)),
                     ),
             )
+            .when(self.available("preview", cx), |d| {
+                let shown = current.is_some_and(|b| b.markdown.is_some());
+                d.child(
+                    Button::new("markdown-toggle")
+                        .ghost()
+                        .small()
+                        .icon(if shown {
+                            IconName::FileCode
+                        } else {
+                            IconName::Eye
+                        })
+                        .tooltip("Toggle Markdown preview  ⇧⌘M")
+                        .accessibility_label("Toggle Markdown preview")
+                        .on_click(cx.listener(|v, _, w, cx| v.toggle_markdown(w, cx))),
+                )
+            })
             .child(
                 Button::new("quick-open")
                     .ghost()
@@ -523,7 +636,9 @@ impl Render for Editor {
                     .tooltip("Find file  ⌘P")
                     .on_click(cx.listener(|v, _, w, cx| v.show_picker(false, w, cx))),
             );
-        let body = if let Some(buffer) = current {
+        let body = if let Some(Document::Media(_, view)) = self.document() {
+            div().size_full().child(view.clone())
+        } else if let Some(buffer) = current {
             let path = buffer
                 .source
                 .path
@@ -537,15 +652,18 @@ impl Render for Editor {
                 .size_full()
                 .flex()
                 .flex_col()
-                .child(
-                    div().flex_1().min_h_0().overflow_hidden().py_1().child(
+                .child(div().flex_1().min_h_0().overflow_hidden().py_1().child(
+                    if let Some(source) = &buffer.markdown {
+                        self.markdown(buffer, source.clone(), cx)
+                    } else {
                         CodeEditor::new(&buffer.input)
                             .appearance(false)
                             .bordered(false)
                             .size_full()
-                            .aria_label(name(&buffer.source.path)),
-                    ),
-                )
+                            .aria_label(name(&buffer.source.path))
+                            .into_any_element()
+                    },
+                ))
                 .child(
                     div()
                         .h(px(24.))

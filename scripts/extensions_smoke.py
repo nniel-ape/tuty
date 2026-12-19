@@ -7,6 +7,29 @@ from pathlib import Path
 from smoke import BIN, Window, Wire, until
 
 
+def pdf_fixture():
+    """Two solid-color pages with different orientations, no external PDF tool."""
+    objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 5 0 R] >>",
+    ]
+    for angle, color in [(0, "0.12 0.30 0.85"), (90, "0.75 0.10 0.20")]:
+        objects.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Rotate {angle} "
+                       f"/Contents {len(objects) + 2} 0 R /Resources << >> >>")
+        drawing = f"{color} rg 30 40 240 320 re f\n"
+        objects.append(f"<< /Length {len(drawing)} >>\nstream\n{drawing}endstream")
+    result = "%PDF-1.4\n"
+    offsets = []
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(result))
+        result += f"{index} 0 obj\n{obj}\nendobj\n"
+    xref = len(result)
+    result += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n"
+    result += "".join(f"{n:010} 00000 n \n" for n in offsets)
+    result += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    return result.encode("ascii")
+
+
 def main():
     root = Path(tempfile.mkdtemp(prefix="tuty-extensions-", dir="/tmp"))
     print(f"Extension artifacts: {root}", flush=True)
@@ -15,6 +38,7 @@ def main():
     source = project / "example.rs"
     source.write_text('fn main() {\n    println!("Hello, world!");\n}\n')
     (project / "README.md").write_text("# Project\n\nAn **example** with a [source file](example.rs).\n")
+    (project / "pages.pdf").write_bytes(pdf_fixture())
     socket = root / "control.sock"
     server = subprocess.Popen([BIN / "tuty-server", "--socket", socket])
     window = wire = None
@@ -102,6 +126,33 @@ def main():
         until(lambda: source.read_text().splitlines()[1].startswith("    /*jump*/println!"))
         assert len([s for s in tree()["surfaces"] if s.get("extension")]) == 1
         print("Command-click navigated to the requested line and column in the existing editor.")
+
+        def pick(query, *, text=False):
+            command("key cmd-shift-f" if text else "key cmd-p")
+            until(lambda: command("find role:textinput within=project-editor")["elements"])
+            command("type delay=2 " + query)
+            until(lambda: shown("editor-match-0"))
+            command("key enter")
+
+        pick("An **example**", text=True)
+        until(lambda: any(e["focused"] and "An **example**" in e["value"] for e in inputs()))
+        command("key cmd-shift-m")
+        until(lambda: command('find label:"Markdown preview"')["elements"])
+        screenshot("markdown")
+        command("click id:markdown-toggle")
+        until(lambda: inputs())
+        pick("pages.pdf")
+        until(lambda: any(e["label"] == "Page 1 of 2" for e in shown("pdf-page")))
+        command("click id:pdf-next")
+        until(lambda: any(e["label"] == "Page 2 of 2" for e in shown("pdf-page")))
+        screenshot("pdf")
+        (project / "picture.png").write_bytes((root / "editor.png").read_bytes())
+        pick("picture.png")
+        until(lambda: any(e["label"] == "picture.png" for e in shown("media-preview")))
+        command("click id:zoom-in")
+        command("wait 500")  # Let GPUI decode the PNG on its background executor.
+        screenshot("image")
+        print("Project search, Markdown toggle, PDF page navigation and image zoom passed.")
     except Exception:
         if window and window.process.poll() is None:
             screenshot("failure")

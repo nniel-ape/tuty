@@ -22,5 +22,13 @@ tempfile.workspace = true
 tuty-extension.workspace = true
 url.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+image.workspace = true
+objc2-core-foundation = { workspace = true, features = ["std", "CFURL", "CFCGTypes"] }
+objc2-core-graphics = { workspace = true, features = [
+    "std", "CGAffineTransform", "CGBitmapContext", "CGColorSpace", "CGContext",
+    "CGImage", "CGPDFDocument", "CGPDFPage",
+] }
+
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
