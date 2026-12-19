@@ -12,21 +12,26 @@ from unittest.mock import patch
 from smoke import BIN, Window, Wire, until
 
 
+def requests():
+    stream = sys.stdin.buffer
+    while header := stream.readline():
+        lines = [header]
+        while lines[-1].strip():
+            lines.append(stream.readline())
+        length = next(int(line.split(b":", 1)[1]) for line in lines if line.lower().startswith(b"content-length:"))
+        body = stream.read(length)
+        yield b"".join(lines) + body, json.loads(body)
+
+
 def observe(executable, root):
     """Forward requests intact, recording only LSP method names and process exit."""
-    stream = sys.stdin.buffer
     with subprocess.Popen([executable], stdin=subprocess.PIPE) as child:
         with (Path(root) / f"{child.pid}.lsp").open("w", buffering=1) as log:
             try:
-                while header := stream.readline():
-                    lines = [header]
-                    while lines[-1].strip():
-                        lines.append(stream.readline())
-                    length = next(int(line.split(b":", 1)[1]) for line in lines if line.lower().startswith(b"content-length:"))
-                    body = stream.read(length)
-                    child.stdin.write(b"".join(lines) + body)
+                for frame, request in requests():
+                    child.stdin.write(frame)
                     child.stdin.flush()
-                    method = json.loads(body).get("method")
+                    method = request.get("method")
                     if method:
                         print(method, file=log)
             finally:
@@ -38,15 +43,58 @@ def observe(executable, root):
                     raise
 
 
-def assert_stopped(trace):
-    until(lambda: "status " in trace.read_text(), timeout=12)
+def delayed_server(mode, directory):
+    """Reply to the first definition only during shutdown; gate the final exit."""
+    root = Path(directory)
+    retired = mode == "restart" and not any(root.glob("*.lsp"))
+    pending = None
+
+    def reply(request, value):
+        body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": value}).encode()
+        sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        sys.stdout.buffer.flush()
+
+    def location(name):
+        start = {"line": 0, "character": 0}
+        return {"uri": Path(name).resolve().as_uri(), "range": {"start": start, "end": start}}
+
+    with (root / f"{os.getpid()}.lsp").open("w", buffering=1) as log:
+        for _, request in requests():
+            method = request["method"]
+            print(method, file=log)
+            if method == "initialize":
+                reply(request, {"capabilities": {"textDocumentSync": 1, "definitionProvider": True}})
+            elif method == "textDocument/definition":
+                if retired:
+                    pending = request
+                else:
+                    reply(request, location("values.go"))
+            elif method == "shutdown":
+                if pending:
+                    reply(pending, location("obsolete.go"))
+                if not retired:
+                    until((root / "release").exists, timeout=10)
+                reply(request, None)
+            elif method == "exit":
+                return
+
+
+def assert_stopped(trace, *, observed=True):
+    expected = ["shutdown", "exit"]
+    if observed:
+        expected.append("status 0")
+    until(lambda: expected[-1] in trace.read_text().splitlines(), timeout=12)
     lines = trace.read_text().splitlines()
-    assert lines[-3:] == ["shutdown", "exit", "status 0"], lines[-8:]
-    try:
-        os.kill(int(trace.stem), 0)
-    except ProcessLookupError:
-        return
-    raise AssertionError(f"language server {trace.stem} is still running")
+    assert lines[-len(expected):] == expected, lines[-8:]
+
+    def gone():
+        try:
+            os.kill(int(trace.stem), 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    until(gone, timeout=2)
 
 
 def project(root, lang):
@@ -109,10 +157,52 @@ def many_files(root, workspace, command, label, text):
     print("gopls resolved a definition from the 65th unsaved file after restart.", flush=True)
 
 
-def run(lang, *, missing=False, many=False):
+def check_quit(root, mode, window, text, label):
+    command = window.command
+    until(lambda: label("language-server") == "gopls")
+    current, = root.glob("*.lsp")
+    if mode == "restart":
+        command("key f12")
+        until(lambda: "textDocument/definition" in current.read_text())
+        command("key cmd-alt-shift-l")
+        assert_stopped(current, observed=False)
+        retired = current
+        current = until(lambda: next((p for p in root.glob("*.lsp") if p != retired), None))
+        until(lambda: "textDocument/didOpen" in current.read_text())
+        command("frame 6")
+        assert "🦀" in text(), f"retired server changed document to {text()!r}"
+        command("key f12")
+        until(lambda: "Returns the test value" in text())
+        until(lambda: current.read_text().count("textDocument/didOpen") >= 2)
+        assert current.read_text().count("textDocument/didOpen") == 2
+
+    command("key cmd-q", allow_disconnect=True)
+    until(lambda: "shutdown" in current.read_text())
+    if mode != "hung":
+        try:
+            window.process.wait(timeout=0.35)
+            raise AssertionError("Tuty exited without waiting for the language server")
+        except subprocess.TimeoutExpired:
+            (root / "release").touch()
+    assert window.process.wait(timeout=7) == 0
+    if mode == "hung":
+        assert "exit" not in current.read_text()
+        try:
+            os.kill(int(current.stem), 0)
+        except ProcessLookupError:
+            print("Quit reaped a stalled server within the deadline.")
+            return
+        raise AssertionError("Tuty left a stalled language server running")
+    assert_stopped(current, observed=False)
+    print(f"Verified {mode} with a delayed LSP reply.")
+
+
+def run(lang, *, missing=False, many=False, delayed=None):
     root = Path(tempfile.mkdtemp(prefix="tuty-language-", dir="/tmp"))
     print(f"{lang} artifacts: {root}", flush=True)
     workspace, source, server_name, definition = project(root, lang)
+    if delayed:
+        (workspace / "obsolete.go").write_text("package main\n// obsolete definition\n")
     socket = root / "control.sock"
     server = subprocess.Popen([BIN / "tuty-server", "--socket", socket])
     window = wire = None
@@ -123,7 +213,8 @@ def run(lang, *, missing=False, many=False):
         key = "TUTY_GOPLS" if lang == "go" else "TUTY_RUST_ANALYZER"
         launcher = root / "observe"
         if not missing:
-            args = [sys.executable, "-B", str(Path(__file__).resolve()), "--observe", os.getenv(key, server_name), str(root)]
+            args = [sys.executable, "-B", str(Path(__file__).resolve())]
+            args += ["--delayed", delayed, str(root)] if delayed else ["--observe", os.getenv(key, server_name), str(root)]
             launcher.write_text("#!/bin/sh\nexec " + shlex.join(args) + "\n")
             launcher.chmod(0o700)
         with patch.dict(os.environ, {key: str(launcher)}):
@@ -144,16 +235,21 @@ def run(lang, *, missing=False, many=False):
             items = command("find role:multilinetextinput within=project-editor")["elements"]
             return items[0]["value"] if items else ""
 
+        def open_source():
+            command("key cmd-p")
+            until(lambda: command("find role:textinput within=project-editor")["elements"])
+            command("type delay=1 " + source.name)
+            until(lambda: shown("editor-match-0"))
+            command("key enter")
+            until(lambda: "🦀" in text())
+            until(lambda: label("language-server"))
+
         until(lambda: shown("terminal"))
         if many:
             return many_files(root, workspace, command, label, text)
-        command("key cmd-p")
-        until(lambda: command("find role:textinput within=project-editor")["elements"])
-        command("type delay=1 " + source.name)
-        until(lambda: shown("editor-match-0"))
-        command("key enter")
-        until(lambda: "🦀" in text())
-        until(lambda: label("language-server"))
+        open_source()
+        if delayed:
+            return check_quit(root, delayed, window, text, label)
         if missing:
             until(lambda: "offline" in label("language-server"))
             command("key cmd-down")
@@ -209,13 +305,23 @@ def run(lang, *, missing=False, many=False):
         command("key cmd-w")
         assert_stopped(second)
         assert second.read_text().count("textDocument/didClose") == 2
-        print(f"{server_name} verified diagnostics, hover, definition, restart and clean exit on last close.")
+        open_source()
+        until(lambda: label("language-server") == server_name, timeout=30)
+        third = until(lambda: next((p for p in root.glob("*.lsp") if p not in (first, second)), None))
+        until(lambda: "textDocument/didOpen" in third.read_text())
+        command("key cmd-q", allow_disconnect=True)
+        assert window.process.wait(timeout=7) == 0
+        assert_stopped(third)
+        assert "textDocument/didClose" in third.read_text()
+        print(f"{server_name} verified diagnostics, hover, definition, restart, last close and quit.")
     except Exception:
         if window and window.process.poll() is None:
             screenshot("failure")
             print(label("language-server"), label("editor-position"), repr(text()), flush=True)
         raise
     finally:
+        if delayed:
+            (root / "release").touch(exist_ok=True)
         try:
             if window:
                 window.close(force=sys.exc_info()[0] is not None)
@@ -229,11 +335,17 @@ def run(lang, *, missing=False, many=False):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--delayed"]:
+        delayed_server(*sys.argv[2:])
+        sys.exit(0)
     if sys.argv[1:2] == ["--observe"]:
         observe(*sys.argv[2:])
         sys.exit(0)
     if sys.argv[1:] == ["--many"]:
         run("go", many=True)
+    elif sys.argv[1:] == ["--lifecycle"]:
+        for mode in ("restart", "quit", "hung"):
+            run("go", delayed=mode)
     else:
         run("go")
         run("rust")
