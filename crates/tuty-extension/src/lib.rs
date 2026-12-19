@@ -7,6 +7,8 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub struct FileLocation {
     pub path: PathBuf,
+    /// Optional working directory for a relative reference, before trying the project root.
+    pub directory: Option<PathBuf>,
     pub position: Option<(usize, usize)>,
 }
 
@@ -14,6 +16,7 @@ impl From<PathBuf> for FileLocation {
     fn from(path: PathBuf) -> Self {
         Self {
             path,
+            directory: None,
             position: None,
         }
     }

@@ -79,6 +79,63 @@ fn bounds(screen: &Screen, index: usize, unit: Unit) -> (usize, usize) {
     (first, last)
 }
 
+/// Link hit testing uses the emulator's cells, so soft wraps and double-width
+/// glyphs have the same coordinates here as they do during selection.
+pub(super) fn link(
+    screen: &Screen,
+    index: usize,
+) -> Option<(std::ops::Range<usize>, tuty_editor::Link)> {
+    if let Some(target) = screen
+        .links
+        .iter()
+        .find(|l| (l.start..l.end).contains(&index))
+    {
+        return Some((
+            target.start..target.end,
+            tuty_editor::Link::parse(&target.uri)?,
+        ));
+    }
+    let (start, end) = bounds(screen, index, Unit::Line);
+    let mut quote = None;
+    let mut quoted = None;
+    for (offset, cell) in screen.cells[start..=end].iter().enumerate() {
+        let i = start + offset;
+        let c = cell.text.as_str();
+        if matches!(c, "\"" | "'" | "\u{60}") {
+            match quote {
+                Some((delimiter, left)) if delimiter == c => {
+                    if left < index && index < i {
+                        quoted = Some((left + 1, i - 1));
+                        break;
+                    }
+                    quote = None;
+                }
+                None => quote = Some((c, i)),
+                _ => {}
+            }
+        }
+    }
+    let (first, mut last) = quoted.unwrap_or_else(|| bounds(screen, index, Unit::Word));
+    if quoted.is_none() {
+        while last > first && matches!(screen.cells[last].text.as_str(), "." | ":" | "!" | "?") {
+            last -= 1;
+        }
+    }
+    if last - first > 8192 || index > last {
+        return None;
+    }
+    let token = text(screen, (first, last));
+    if !token.contains(['.', '/', ':'])
+        && !matches!(
+            token.as_str(),
+            "Makefile" | "Dockerfile" | "README" | "LICENSE" | "AGENTS"
+        )
+    {
+        return None;
+    }
+    Some((first..last + 1, tuty_editor::Link::parse(&token)?))
+}
+
 pub(super) fn screen_text(screen: &Screen) -> Option<(usize, usize)> {
     screen
         .cells
@@ -153,6 +210,34 @@ mod tests {
     use super::*;
     use tuty_protocol::{Size, Status};
     use tuty_terminal::Terminal;
+
+    #[test]
+    fn click_maps_wrapped_wide_paths_quoted_spaces_and_explicit_links() {
+        let mut term = Terminal::new(Size {
+            columns: 12,
+            rows: 6,
+            ..Size::default()
+        });
+        term.advance(
+            "  src/界.rs:42:9:\r\n\"a test.md\"\r\n\x1b]8;;https://example.com\x07docs\x1b]8;;\x07"
+                .as_bytes(),
+        );
+        let screen = term.screen(0, Status::Running);
+        let file = |index| {
+            let Some((_, tuty_editor::Link::File(file))) = link(&screen, index) else {
+                panic!()
+            };
+            file
+        };
+        assert_eq!(file(7).path.to_str(), Some("src/界.rs"));
+        assert_eq!(file(14).position, Some((42, 9)));
+        assert_eq!(file(27).path.to_str(), Some("a test.md"));
+        assert!(matches!(
+            link(&screen, 36),
+            Some((_, tuty_editor::Link::Web(_)))
+        ));
+        assert!(link(&screen, 0).is_none());
+    }
 
     #[test]
     fn word_and_line_follow_soft_wraps_and_wide_cells_in_both_directions() {

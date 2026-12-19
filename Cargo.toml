@@ -24,6 +24,7 @@ terminput = "0.5.16"
 tempfile = "3.27.0"
 toml = "1.2.3"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal", "process"] }
+url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 tuty-client = { path = "crates/tuty-client" }
 tuty-editor = { path = "crates/tuty-editor" }

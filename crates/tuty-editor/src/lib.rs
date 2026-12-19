@@ -1,5 +1,7 @@
 //! Native editor. Each open document owns its GPUI editing state for its whole lifetime.
 mod files;
+mod link;
+pub use link::Link;
 mod project;
 
 use anyhow::Context as _;
@@ -182,13 +184,18 @@ impl Editor {
         self.error = None;
         self.project.picker = None;
         self.loading = None;
-        let FileLocation { path, position } = location;
+        let FileLocation {
+            path,
+            directory,
+            position,
+        } = location;
         if let Some(index) = self.buffers.iter().position(|b| b.source.path == path) {
             self.select(index, position, window, cx);
             return;
         }
+        let root = self.root.clone();
         let job = cx.background_executor().spawn(async move {
-            path.canonicalize()
+            link::resolve(&path, directory.as_deref(), &root)
                 .map_err(anyhow::Error::from)
                 .and_then(Source::read)
                 .with_context(|| format!("Open {}", path.display()))

@@ -27,6 +27,7 @@ use tuty_protocol::{
 
 pub(super) enum PaneEvent {
     Activated,
+    Open(tuty_extension::FileLocation),
     StateChanged,
 }
 impl EventEmitter<PaneEvent> for TerminalView {}
@@ -581,7 +582,28 @@ impl TerminalView {
             self.mouse(event.position, 2, true, modifiers, cx);
         }
     }
+    fn link_at(&self, point: Point<Pixels>) -> Option<(Range<usize>, tuty_editor::Link)> {
+        let screen = self.screen.as_ref()?;
+        if !self.bounds.contains(&point) {
+            return None;
+        }
+        let (col, row) = self.position(point);
+        let hit = selection::link(screen, row * usize::from(screen.size.columns) + col)?;
+        (self.embedded || matches!(hit.1, tuty_editor::Link::Web(_))).then_some(hit)
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.modifiers.platform
+            && let Some((_, target)) = self.link_at(event.position)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            match target {
+                tuty_editor::Link::Web(url) => cx.open_url(&url),
+                tuty_editor::Link::File(location) => cx.emit(PaneEvent::Open(location)),
+            }
+            return;
+        }
         self.activate(window, cx);
         self.clear_selection();
         self.left_pressed = self.mouse(event.position, 0, false, event.modifiers, cx);
@@ -598,6 +620,9 @@ impl TerminalView {
         cx.notify();
     }
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.modifiers.platform {
+            cx.notify();
+        }
         if let (Some(anchor), Some(screen)) = (&self.selection_anchor, &self.selection_screen)
             && event.pressed_button == Some(MouseButton::Left)
         {
@@ -728,6 +753,12 @@ impl TerminalView {
             && self.focus.is_focused(window)
             && screen.as_ref().is_some_and(|s| s.cursor.visible);
         let Some(screen) = screen else { return };
+        let hovered = window
+            .modifiers()
+            .platform
+            .then(|| self.link_at(window.mouse_position()))
+            .flatten()
+            .map(|(range, _)| range);
         let colors = settings::colors(cx).clone();
         if self.shapes.len() > 4096 {
             self.shapes.clear();
@@ -828,7 +859,7 @@ impl TerminalView {
                 } else {
                     self.cell_width
                 };
-                if cell.underline {
+                if cell.underline || hovered.as_ref().is_some_and(|range| range.contains(&index)) {
                     window.paint_quad(fill(
                         Bounds::new(point(x, y + self.cell_height - px(2.)), size(width, px(1.))),
                         color(foreground),
@@ -1102,7 +1133,16 @@ impl Render for TerminalView {
                     .on_mouse_up_out(MouseButton::Right, cx.listener(Self::right_up))
                     .key_context("Terminal")
                     .track_focus(&self.focus)
-                    .cursor(CursorStyle::IBeam)
+                    .cursor(
+                        if window.modifiers().platform
+                            && self.link_at(window.mouse_position()).is_some()
+                        {
+                            CursorStyle::PointingHand
+                        } else {
+                            CursorStyle::IBeam
+                        },
+                    )
+                    .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
                     .on_key_down(cx.listener(Self::key_down))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
                     .on_mouse_move(cx.listener(Self::mouse_move))

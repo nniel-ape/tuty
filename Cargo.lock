@@ -7831,6 +7831,7 @@ dependencies = [
  "ignore",
  "tempfile",
  "tuty-extension",
+ "url",
 ]
 
 [[package]]

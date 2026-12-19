@@ -212,11 +212,21 @@ pub struct TerminalPalette {
     pub ansi: [Rgb; 16],
 }
 
+/// An OSC 8 target for a contiguous half-open range of visible cells.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Hyperlink {
+    pub start: usize,
+    pub end: usize,
+    pub uri: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Screen {
     pub revision: u64,
     pub size: Size,
     pub cells: Vec<Cell>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Hyperlink>,
     pub color_sources: String,
     pub cursor: Cursor,
     #[serde(default, skip_serializing_if = "Option::is_none")]

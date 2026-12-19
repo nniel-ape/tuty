@@ -89,6 +89,19 @@ def main():
         until(lambda: (project / "returned").exists())
         assert next(s for s in tree()["surfaces"] if s["id"] == terminal["surface"])["session"] == terminal["session"]["id"]
         print("Original terminal received input after hiding the overlay.")
+
+        window.type(r"printf '\033[2J\033[Hexample.rs:2:5\n' > /dev/tty && touch link-ready")
+        until(lambda: (project / "link-ready").exists())
+        bounds = shown("terminal")[0]["bounds"]
+        x, y = round(bounds["x"] + 38), round(bounds["y"] + 16)
+        command("wait 150")  # Let the attached window consume the final PTY snapshot.
+        command(f"click {x} {y} mods=cmd")
+        until(lambda: workspace()["overlay_visible"] and any(e["focused"] for e in inputs()))
+        command("type delay=2 /*jump*/")
+        command("key cmd-s")
+        until(lambda: source.read_text().splitlines()[1].startswith("    /*jump*/println!"))
+        assert len([s for s in tree()["surfaces"] if s.get("extension")]) == 1
+        print("Command-click navigated to the requested line and column in the existing editor.")
     except Exception:
         if window and window.process.poll() is None:
             screenshot("failure")

@@ -161,6 +161,7 @@ fn search(root: PathBuf, query: String, text: bool, cancelled: &AtomicBool) -> (
                     hits.push(Hit {
                         location: FileLocation {
                             path: path.clone(),
+                            directory: None,
                             position: Some((index + 1, column)),
                         },
                         label: line

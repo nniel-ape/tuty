@@ -9,8 +9,8 @@ use alacritty_terminal::{
 };
 use std::sync::{Arc, Mutex};
 use tuty_protocol::{
-    Cell, ColorSources, Cursor, CursorShape, Input, Modes, PaletteColor, Rgb, Screen, Size, Status,
-    TerminalPalette,
+    Cell, ColorSources, Cursor, CursorShape, Hyperlink, Input, Modes, PaletteColor, Rgb, Screen,
+    Size, Status, TerminalPalette,
 };
 
 #[derive(Clone, Default)]
@@ -114,6 +114,10 @@ impl Terminal {
         let offset = if alternate { 0 } else { offset.min(history) };
         let columns = usize::from(self.size.columns);
         let mut cells = Vec::with_capacity(columns * usize::from(self.size.rows));
+        let mut links: Vec<Hyperlink> = Vec::new();
+        // Keep explicit URLs out of the per-cell representation and bound
+        // their contribution to the snapshot even for adversarial output.
+        let mut link_bytes = 0;
         let mut color_sources = String::with_capacity(cells.capacity() * 2);
         for row in 0..usize::from(self.size.rows) {
             for col in 0..columns {
@@ -146,6 +150,22 @@ impl Terminal {
                         text.push(*ch);
                     }
                 }
+                if let Some(link) = c.hyperlink().filter(|_| !c.flags.contains(Flags::HIDDEN)) {
+                    let index = cells.len();
+                    if let Some(last) = links
+                        .last_mut()
+                        .filter(|l| l.end == index && l.uri == link.uri())
+                    {
+                        last.end += 1;
+                    } else if link_bytes + link.uri().len() + 64 <= 128 * 1024 {
+                        link_bytes += link.uri().len() + 64;
+                        links.push(Hyperlink {
+                            start: index,
+                            end: index + 1,
+                            uri: link.uri().into(),
+                        });
+                    }
+                }
                 cells.push(Cell {
                     text,
                     foreground,
@@ -167,6 +187,7 @@ impl Terminal {
             revision: self.revision,
             size: self.size.clone(),
             cells,
+            links,
             color_sources,
             cursor_color: self.term.colors()[NamedColor::Cursor as usize]
                 .map(|color| Rgb(color.r, color.g, color.b)),
@@ -385,6 +406,19 @@ mod tests {
         assert_eq!(screen.cells[1].foreground, Rgb(0x12, 0x34, 0x56));
         assert_eq!(roles[1].background, None);
         assert_eq!(screen.cells[1].background, Rgb(0xab, 0xcd, 0xef));
+    }
+
+    #[test]
+    fn osc_links_share_one_target_across_cells_and_stop_at_the_terminator() {
+        let mut terminal = Terminal::new(Size::default());
+        terminal.advance(b"X\x1b]8;;file:///tmp/file.rs\x1b\\source\x1b]8;;\x1b\\!");
+        let screen = terminal.screen(0, Status::Running);
+        assert_eq!(screen.links.len(), 1);
+        let link = &screen.links[0];
+        assert_eq!(
+            (link.start, link.end, link.uri.as_str()),
+            (1, 7, "file:///tmp/file.rs")
+        );
     }
 
     #[test]

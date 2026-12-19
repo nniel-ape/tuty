@@ -391,19 +391,41 @@ impl WorkspaceView {
                 {
                     let pane =
                         cx.new(|cx| TerminalView::pane(self.socket.clone(), session, window, cx));
-                    let events = cx.subscribe(&pane, move |view, pane, event, cx| match event {
-                        PaneEvent::Activated
-                            if view
-                                .panes
-                                .get(&id)
-                                .is_some_and(|p| p.visible && p.view == pane)
-                                && view.navigation.is_none() =>
-                        {
-                            view.action(LayoutAction::Focus { surface: id }, cx);
-                        }
-                        PaneEvent::Activated => {}
-                        PaneEvent::StateChanged => cx.notify(),
-                    });
+                    let events =
+                        cx.subscribe_in(&pane, window, move |view, pane, event, window, cx| {
+                            match event {
+                                PaneEvent::Activated
+                                    if view
+                                        .panes
+                                        .get(&id)
+                                        .is_some_and(|p| p.visible && &p.view == pane)
+                                        && view.navigation.is_none() =>
+                                {
+                                    view.action(LayoutAction::Focus { surface: id }, cx);
+                                }
+                                PaneEvent::Open(location) => {
+                                    if let Some(workspace) = view.active()
+                                        && view
+                                            .panes
+                                            .get(&id)
+                                            .is_some_and(|p| p.visible && &p.view == pane)
+                                        && let Some(info) =
+                                            view.layout.as_ref().and_then(|l| l.surface(id))
+                                    {
+                                        let mut location = location.clone();
+                                        location.directory = Some(info.directory.clone());
+                                        view.open_extension::<tuty_editor::Editor>(
+                                            workspace.id,
+                                            Some(tuty_extension::Intent::Open(location)),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                PaneEvent::Activated => {}
+                                PaneEvent::StateChanged => cx.notify(),
+                            }
+                        });
                     self.panes.insert(
                         id,
                         Pane {
