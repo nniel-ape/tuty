@@ -6,12 +6,11 @@ artifacts=$(mktemp)
 trap 'rm -f "$artifacts"' EXIT
 cargo build --workspace --locked --message-format=json-render-diagnostics > "$artifacts"
 target_dir=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-bundle="$target_dir/Tuty Local.app"
+bundle="$target_dir/Tuty.app"
 python3 - "$artifacts" "$bundle" "$PWD/scripts/Tuty-Info.plist" <<'PYCODE'
 import json
 import os
 from pathlib import Path
-import plistlib
 import shutil
 import sys
 import tempfile
@@ -34,9 +33,7 @@ with tempfile.TemporaryDirectory(dir=bundle.parent, prefix=".tuty-bundle-") as d
     macos.mkdir(parents=True)
     for name, paths in executables.items():
         shutil.copy2(paths.pop(), macos / name)
-    info = plistlib.loads(plist.read_bytes())
-    info["CFBundleIdentifier"] += ".local"
-    (staging / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
+    shutil.copy2(plist, staging / "Contents" / "Info.plist")
     backup = Path(directory) / "previous.app"
     if bundle.exists():
         os.rename(bundle, backup)

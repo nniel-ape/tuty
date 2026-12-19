@@ -13,10 +13,7 @@ if [ "$#" -gt 1 ]; then
     exit 2
 fi
 
-cargo fmt --all -- --check
-cargo check --workspace --all-targets --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+make verify
 cargo build --workspace --locked --features tuty-app/ui-driver
 python3 -B scripts/smoke.py "$@"
 python3 -B scripts/terminal_load.py

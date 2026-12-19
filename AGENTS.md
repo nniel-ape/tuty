@@ -110,19 +110,14 @@ src/
 - [Command palette](docs/architecture.md#command-palette) — register actions once. Reuse the same handler for menus, shortcuts and palette results. Keep search free of side effects.
 - [Design](docs/design.md) — reuse tokens and components. Preserve keyboard navigation and terminal input when introducing shortcuts.
 
-## Verification
+## Build and verification
+
+Run `make` from the repository root to list the development targets. Use `make build` for debug binaries, `make app` to package `target/Tuty.app` with the default Cargo configuration, and `make fmt` to apply formatting.
 
 Put private unit tests in the owning module under `#[cfg(test)]`. Group integration tests by public workflow in the owning crate's `tests/` directory. Use isolated temporary sockets, directories and repositories. Clean up child processes even after failure. Prefer explicit readiness signals and bounded waits over sleeps.
 
 For a bug fix, reproduce the failure and add a regression test. For a behavior change, exercise the success path and the relevant failure or lifecycle transition. For example, moving a terminal must preserve its session ID and process, and closing an old target must never send input to its replacement.
 
-Once Cargo manifests exist, run the affected package tests first, then the workspace checks from the root:
-
-```sh
-cargo fmt --all -- --check
-cargo check --workspace --all-targets
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-```
+Run the affected package tests first, then run `make verify` from the repository root. It runs `make fmt-check`, `make check`, `make test` and `make lint`.
 
 For GUI, PTY or performance changes, exercise the corresponding roadmap scenario and report what was actually observed. For documentation-only changes, check links and consistency with the design. Update relevant docs when ownership, behavior or commands change. Report skipped checks and their reasons. Never claim a prototype, build or test succeeded without evidence.

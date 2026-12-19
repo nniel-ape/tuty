@@ -9,17 +9,17 @@ Tuty supports persistent shells, workspaces, tabs, resizable splits, a workspace
 With full Xcode and its Metal Toolchain installed:
 
 ```sh
-scripts/build-app.sh
-open "target/Tuty Local.app"
+make app
+open target/Tuty.app
 ```
 
-Open **Tuty Local.app** from Finder. On first launch, Tuty opens a shell in your home directory. Use **⌘T** to add a terminal tab, **⌘O** to open a project, **⌘D** to split the active tab, **⌃⌘S** to toggle the sidebar and **⇧⌘P** to find commands and tabs across projects.
+Open **Tuty.app** from Finder. On first launch, Tuty opens a shell in your home directory. Use **⌘T** to add a terminal tab, **⌘O** to open a project, **⌘D** to split the active tab, **⌃⌘S** to toggle the sidebar and **⇧⌘P** to find commands and tabs across projects.
 
 Use **⌥⌘E** to open the [editor](docs/extensions.md#editor), **⌘P** to find a file or **⇧⌘F** to search project text. Command-click a path such as `src/main.rs:18:4` in a workspace terminal to open that location. Open [Git](docs/extensions.md#git) with **⌥⌘G** to review staged and unstaged changes. Command-click a diff line to jump back into Editor. **⇧⌘J** hides or reveals the overlay.
 
 Closing a tab stops its sessions. Tuty asks first if work may be running. Closing the window keeps the application, its CLI, and terminal sessions running. Quit Tuty to stop the workspace API and leave terminal sessions running. See [closing and restoring terminals](docs/workspace.md#closing-terminals).
 
-The current bundle is built as `Tuty Local.app` and uses `~/Library/Application Support/Tuty/local/control.sock`. Earlier builds and their terminal processes continue to use their existing runtime. Keep the matching older application and CLI to access those sessions. This release opens a separate workspace layout and leaves the older layout in place.
+The app and CLI use `~/Library/Application Support/Tuty/local/control.sock` by default.
 
 ```sh
 target/debug/tuty tree --json
@@ -29,6 +29,12 @@ target/debug/tuty session terminate <id>
 ```
 
 See [automation](docs/automation.md) for headless workflows and [verification](docs/terminal-prototype.md) for the native and load checks.
+
+## Development
+
+Run `make` from the repository root to list the targets. `make build` builds debug binaries in `target/debug/` with the default Cargo configuration. `make app` also packages the binaries into the macOS app.
+
+Run `make fmt` to apply formatting or `make verify` to check formatting, compile all workspace targets, run tests and run Clippy with warnings denied. The individual checks are available as `make fmt-check`, `make check`, `make test` and `make lint`.
 
 ## Reading guide
 
