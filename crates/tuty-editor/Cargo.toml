@@ -18,7 +18,11 @@ gpui-kit = { workspace = true, features = [
     "tree-sitter-swift", "tree-sitter-diff",
 ] }
 ignore.workspace = true
+lsp-types.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
+toml.workspace = true
 tuty-extension.workspace = true
 url.workspace = true
 

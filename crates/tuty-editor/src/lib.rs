@@ -1,6 +1,7 @@
 //! Native editor. Each open document owns its GPUI editing state for its whole lifetime.
 mod files;
 mod link;
+mod lsp;
 pub use link::Link;
 mod preview;
 mod project;
@@ -48,6 +49,7 @@ fn file_icon(path: &Path) -> IconName {
 struct Buffer {
     source: Source,
     input: Entity<EditorState>,
+    lsp: Option<lsp::Binding>,
     saved: Rope,
     markdown: Option<Entity<TextViewState>>,
     dirty: bool,
@@ -87,6 +89,11 @@ impl Document {
     }
 }
 
+enum Target {
+    Point(usize, usize),
+    Utf16(Position),
+}
+
 pub struct Editor {
     root: PathBuf,
     focus: FocusHandle,
@@ -120,6 +127,36 @@ impl Extension for Editor {
     const TITLE: &'static str = "Editor";
     const ICON: IconName = IconName::FileCode;
     const COMMANDS: &'static [Command] = &[
+        Command {
+            id: "definition",
+            title: "Go to definition",
+            shortcut: "f12",
+        },
+        Command {
+            id: "hover",
+            title: "Show symbol information",
+            shortcut: "cmd-k",
+        },
+        Command {
+            id: "issues",
+            title: "Toggle diagnostics",
+            shortcut: "cmd-shift-m",
+        },
+        Command {
+            id: "next-issue",
+            title: "Next diagnostic",
+            shortcut: "f8",
+        },
+        Command {
+            id: "previous-issue",
+            title: "Previous diagnostic",
+            shortcut: "shift-f8",
+        },
+        Command {
+            id: "restart-server",
+            title: "Restart language server",
+            shortcut: "cmd-alt-shift-l",
+        },
         Command {
             id: "preview",
             title: "Toggle Markdown preview",
@@ -185,6 +222,15 @@ impl Extension for Editor {
                 .current_path()
                 .is_some_and(|p| language(p) == "markdown"),
             "tree" | "files" | "search" => true,
+            "definition" | "hover" => self
+                .current()
+                .and_then(|b| b.lsp.as_ref())
+                .is_some_and(lsp::Binding::ready),
+            "issues" | "next-issue" | "previous-issue" => self
+                .current()
+                .and_then(|b| b.lsp.as_ref())
+                .is_some_and(lsp::Binding::has_diagnostics),
+            "restart-server" => self.current().is_some_and(|b| b.lsp.is_some()),
             _ => false,
         }
     }
@@ -209,7 +255,7 @@ impl Extension for Editor {
                     self.close_file(document.id(), window, cx);
                 }
             }
-            _ => {}
+            Intent::Command(name) => self.language_action(name, window, cx),
         }
     }
 
@@ -251,6 +297,16 @@ impl Editor {
     }
 
     fn open(&mut self, location: FileLocation, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_document(location, None, window, cx);
+    }
+
+    fn open_document(
+        &mut self,
+        location: FileLocation,
+        definition: Option<Position>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.error = None;
         self.project.picker = None;
         self.loading = None;
@@ -259,6 +315,9 @@ impl Editor {
             directory,
             position,
         } = location;
+        let position = definition
+            .map(Target::Utf16)
+            .or_else(|| position.map(|(line, column)| Target::Point(line, column)));
         if let Some(index) = self.documents.iter().position(|doc| doc.path() == path) {
             self.select(index, position, window, cx);
             return;
@@ -272,7 +331,7 @@ impl Editor {
                         anyhow::ensure!(path.is_file(), "Expected a regular file");
                         Ok((path, None))
                     } else {
-                        Source::read(path.clone()).map(|source| (path, Some(source)))
+                        Source::read(path.clone(), &root).map(|source| (path, Some(source)))
                     }
                 })
                 .with_context(|| format!("Open {}", path.display()))
@@ -315,6 +374,7 @@ impl Editor {
                 .soft_wrap(false)
                 .default_value(source.text())
         });
+        let lsp = self.attach_server(&source, &input, cx);
         let changes = cx.subscribe(&input, |view, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
                 && let Some(buffer) = view
@@ -323,6 +383,9 @@ impl Editor {
                     .filter_map(Document::buffer_mut)
                     .find(|b| b.input == input)
             {
+                if let Some(binding) = &mut buffer.lsp {
+                    binding.change(&input, cx);
+                }
                 let dirty = input.read(cx).text() != &buffer.saved;
                 if dirty != buffer.dirty {
                     buffer.dirty = dirty;
@@ -334,6 +397,7 @@ impl Editor {
         self.documents.push(Document::Text(Box::new(Buffer {
             markdown: None,
             source,
+            lsp,
             saved: input.read(cx).text().clone(),
             input,
             dirty: false,
@@ -347,7 +411,7 @@ impl Editor {
     fn select(
         &mut self,
         index: usize,
-        position: Option<(usize, usize)>,
+        position: Option<Target>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -357,18 +421,20 @@ impl Editor {
         let owns_focus =
             self.focus.contains_focused(window, cx) || self.focus_handle(cx).is_focused(window);
         self.active = Some(index);
-        if let Some((line, column)) = position
+        if let Some(target) = position
             && let Some(buffer) = self.current_mut()
         {
             buffer.markdown = None;
             buffer.input.update(cx, |state, cx| {
-                let row = line
-                    .saturating_sub(1)
-                    .min(state.text().lines_len().saturating_sub(1));
-                let at = Position::new(
-                    row as u32,
-                    column.saturating_sub(1).min(u32::MAX as usize) as u32,
-                );
+                let at = match target {
+                    Target::Point(line, column) => Position::new(
+                        line.saturating_sub(1)
+                            .min(state.text().lines_len().saturating_sub(1))
+                            as u32,
+                        column.saturating_sub(1).min(u32::MAX as usize) as u32,
+                    ),
+                    Target::Utf16(position) => lsp::scalar(state.text(), position),
+                };
                 let offset = state.text().position_to_offset(&at);
                 state.set_selected_range(offset..offset, cx);
             });
@@ -415,6 +481,11 @@ impl Editor {
                         buffer.source = source;
                         buffer.saved = snapshot;
                         buffer.dirty = buffer.input.read(cx).text() != &buffer.saved;
+                        if let Some(binding) = &mut buffer.lsp
+                            && !buffer.dirty
+                        {
+                            binding.save(&buffer.saved);
+                        }
                     }
                     Err(error) => {
                         view.error = Some(format!(
@@ -651,6 +722,7 @@ impl Render for Editor {
                 .to_string();
             let state = buffer.input.read(cx);
             let position = state.cursor_position();
+            let cursor = format!("{}:{}", position.line + 1, position.character + 1);
             div()
                 .size_full()
                 .flex()
@@ -667,6 +739,12 @@ impl Render for Editor {
                             .into_any_element()
                     },
                 ))
+                .children(
+                    buffer
+                        .lsp
+                        .as_ref()
+                        .and_then(|binding| self.issue_list(binding, cx)),
+                )
                 .child(
                     div()
                         .h(px(24.))
@@ -682,7 +760,20 @@ impl Render for Editor {
                         .text_color(theme.muted_foreground)
                         .child(div().flex_1().truncate().child(path))
                         .when(buffer.saving, |d| d.child("Saving…"))
-                        .child(format!("{}:{}", position.line + 1, position.character + 1))
+                        .children(
+                            buffer
+                                .lsp
+                                .as_ref()
+                                .map(|binding| self.server_status(binding, cx)),
+                        )
+                        .child(
+                            div()
+                                .id("editor-position")
+                                .test_support()
+                                .role(Role::Label)
+                                .aria_label(cursor.clone())
+                                .child(cursor),
+                        )
                         .child(state.language_name()),
                 )
         } else {

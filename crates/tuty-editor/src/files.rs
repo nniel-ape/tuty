@@ -12,14 +12,16 @@ const MAX_TEXT: u64 = 32 * 1024 * 1024;
 #[derive(Clone)]
 pub(super) struct Source {
     pub path: PathBuf,
+    pub project: Option<super::lsp::Project>,
     /// Exact bytes last observed on disk, including the BOM and line endings.
     original: Arc<str>,
 }
 
 impl Source {
-    pub fn read(path: PathBuf) -> Result<Self> {
+    pub fn read(path: PathBuf, workspace: &Path) -> Result<Self> {
         let original = read_text(&path)?;
         Ok(Self {
+            project: super::lsp::Project::discover(&path, workspace),
             path,
             original: original.into(),
         })
@@ -62,6 +64,7 @@ impl Source {
         pending.persist(&self.path).context("Replace document")?;
         Ok(Self {
             path: self.path.clone(),
+            project: self.project.clone(),
             original: text.into(),
         })
     }
@@ -127,7 +130,7 @@ mod tests {
         let path = dir.path().join("test.sh");
         fs::write(&path, "\u{feff}hello\r\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o751)).unwrap();
-        let source = Source::read(path.clone()).unwrap();
+        let source = Source::read(path.clone(), dir.path()).unwrap();
         assert_eq!(source.text(), "hello\n");
         let saved = source.save("界🦀\n".into()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}界🦀\r\n");

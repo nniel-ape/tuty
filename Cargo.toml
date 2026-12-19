@@ -16,6 +16,7 @@ fs2 = "0.4.3"
 gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 ignore = "0.4.35"
 image = { version = "0.25.10", default-features = false }
+lsp-types = "0.97.0"
 nix = { version = "0.32.0", features = ["signal", "process", "fs", "poll", "user"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false }
 objc2-core-graphics = { version = "0.3.2", default-features = false }
