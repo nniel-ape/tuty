@@ -25,7 +25,7 @@ Review a crowded sidebar, long tab names, a narrow split, a dirty editor and a r
 
 ## Window and settings
 
-The 32 px title bar combines native macOS window controls, workspace and tab names, the sidebar toggle, split controls and the workspace overlay. Hover an icon for 500 ms to see its action and shortcut. Moving to another icon restarts the delay. Opening a menu clears the hint.
+The 32 px title bar combines native macOS window controls, workspace and tab names, the sidebar toggle, split controls and the workspace overlay. Double-clicking a draggable area performs the title bar action selected in macOS Desktop & Dock settings. Hover an icon for 500 ms to see its action and shortcut. Moving to another icon restarts the delay. Opening a menu clears the hint.
 
 | Area | Interaction |
 | --- | --- |
