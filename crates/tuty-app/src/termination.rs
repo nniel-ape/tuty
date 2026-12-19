@@ -7,6 +7,7 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{NSApplication, NSApplicationTerminateReply as Reply};
+use objc2_foundation::NSAppleEventManager;
 use std::cell::{Cell, OnceCell};
 use tokio::sync::mpsc;
 
@@ -61,8 +62,18 @@ extern "C-unwind" fn should_terminate(_: *mut AnyObject, _: Sel, _: *mut NSAppli
         return Reply::TerminateNow;
     }
     // Never re-enter GPUI during an AppKit callback.
-    if PHASE.get() == Phase::AwaitingReply
-        || REQUEST.with(|slot| slot.get().is_some_and(|tx| tx.try_send(()).is_ok()))
+    if PHASE.get() == Phase::AwaitingReply {
+        return Reply::TerminateLater;
+    }
+    let queued = REQUEST.with(|slot| slot.get().is_some_and(|tx| tx.try_send(()).is_ok()));
+    // A system Apple event can wait for an explicit reply. GPUI's direct
+    // terminate: runs on the main dispatch queue. Entering AppKit's modal
+    // wait there would block that same queue from servicing Quit. Let the
+    // queued action finish and reissue termination after draining instead.
+    if queued
+        && NSAppleEventManager::sharedAppleEventManager()
+            .currentAppleEvent()
+            .is_some()
     {
         PHASE.set(Phase::AwaitingReply);
         Reply::TerminateLater

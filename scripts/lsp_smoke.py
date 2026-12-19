@@ -209,6 +209,9 @@ def check_quit(root, mode, window, text, label):
         print("Canceled system quit preserved the buffer and its server.", flush=True)
     if mode.startswith("system"):
         system_quit(window)
+    elif mode == "driver":
+        # GPUI initiates this request on the same dispatch queue as its tasks.
+        command("quit", allow_disconnect=True)
     else:
         command("key cmd-q", allow_disconnect=True)
     until(lambda: "shutdown" in current.read_text())
@@ -381,7 +384,7 @@ if __name__ == "__main__":
         for mode in ("restart", "quit", "hung"):
             run("go", delayed=mode)
         if sys.platform == "darwin":
-            for mode in ("system", "system-hung"):
+            for mode in ("driver", "system", "system-hung"):
                 run("go", delayed=mode)
     else:
         run("go")

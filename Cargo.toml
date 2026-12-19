@@ -21,6 +21,7 @@ nix = { version = "0.32.0", features = ["signal", "process", "fs", "poll", "user
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-core-foundation = { version = "0.3.2", default-features = false }
+objc2-foundation = { version = "0.3.2", default-features = false }
 objc2-core-graphics = { version = "0.3.2", default-features = false }
 portable-pty = "0.9.0"
 serde = { version = "1.0.230", features = ["derive"] }
