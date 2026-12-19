@@ -12,7 +12,7 @@ const MAX_TEXT: u64 = 32 * 1024 * 1024;
 
 /// Only mixed files need an index. One byte per newline in a persistent rope
 /// lets an in-flight save share its snapshot with the next edit.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) enum Endings {
     Lf,
     Crlf,
@@ -38,28 +38,6 @@ impl Endings {
         Self::Mixed(Rope::from(tags.as_str()))
     }
 
-    /// The range of newline tokens replaced by an edit is exactly the range
-    /// of rows it crosses. Keep shared tokens and inherit the nearest style
-    /// for new ones, even when two adjacent lines have identical text.
-    pub fn edit(&mut self, start: usize, old_end: usize, new_end: usize) {
-        let Self::Mixed(tags) = self else { return };
-        if new_end < old_end {
-            tags.remove(new_end..old_end);
-        } else if new_end > old_end {
-            let neighbor = if old_end == start && start < tags.len() {
-                start
-            } else {
-                old_end.saturating_sub(1)
-            };
-            let style = if tags.get_byte(neighbor) == Some(b'C') {
-                "C"
-            } else {
-                "L"
-            };
-            tags.insert(old_end, &style.repeat(new_end - old_end));
-        }
-    }
-
     fn encode(&self, text: String) -> Result<String> {
         let tags = match self {
             Self::Lf => return Ok(text),
@@ -81,6 +59,75 @@ impl Endings {
         }
         ensure!(styles.next().is_none(), "Unmatched line ending");
         Ok(result)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Replay {
+    Undo,
+    Redo,
+}
+
+/// Mirror just the newline tokens removed by editor transactions. The input
+/// replays their edits in reverse for undo and forward for redo. The text and
+/// the transaction boundaries stay entirely with the editor.
+#[derive(Default)]
+pub(super) struct LineHistory {
+    pub replay: Option<Replay>,
+    deleted: String,
+    undone: String,
+}
+
+impl LineHistory {
+    pub fn edit(&mut self, endings: &mut Endings, start: usize, old_end: usize, new_end: usize) {
+        let Endings::Mixed(tags) = endings else {
+            return;
+        };
+        if self.replay.is_none() {
+            self.undone.clear();
+        }
+        // Shared rows keep their own tokens even if the text is identical.
+        if new_end < old_end {
+            let removed = if self.replay == Some(Replay::Undo) {
+                &mut self.undone
+            } else {
+                &mut self.deleted
+            };
+            // Limit each history to one full document's worth of markers.
+            if removed.len() + old_end - new_end > MAX_TEXT as usize {
+                removed.clear();
+            }
+            if old_end - new_end <= MAX_TEXT as usize {
+                removed.extend(tags.slice(new_end..old_end).chunks());
+            }
+            tags.remove(new_end..old_end);
+        } else if new_end > old_end {
+            let count = new_end - old_end;
+            let restore = match self.replay {
+                Some(Replay::Undo) => Some(&mut self.deleted),
+                Some(Replay::Redo) => Some(&mut self.undone),
+                None => None,
+            };
+            if let Some(history) = restore {
+                if let Some(at) = history.len().checked_sub(count) {
+                    tags.insert(old_end, &history[at..]);
+                    history.truncate(at);
+                    return;
+                }
+                history.clear();
+            }
+            let neighbor = if old_end == start && start < tags.len() {
+                start
+            } else {
+                old_end.saturating_sub(1)
+            };
+            let style = if tags.get_byte(neighbor) == Some(b'C') {
+                "C"
+            } else {
+                "L"
+            };
+            tags.insert(old_end, &style.repeat(count));
+        }
     }
 }
 
@@ -211,12 +258,13 @@ mod tests {
             .save("a\nb\nchanged\n".into(), styles.clone())
             .unwrap();
         assert_eq!(saved.original.as_ref(), "a\r\nb\nchanged\n");
-        styles.edit(0, 0, 1);
+        let mut history = LineHistory::default();
+        history.edit(&mut styles, 0, 0, 1);
         let saved = saved
             .save("new\na\nb\nchanged\n".into(), styles.clone())
             .unwrap();
         assert_eq!(saved.original.as_ref(), "new\r\na\r\nb\nchanged\n");
-        styles.edit(0, 2, 0);
+        history.edit(&mut styles, 0, 2, 0);
         let saved = saved.save("b\nchanged\n".into(), styles).unwrap();
         assert_eq!(saved.original.as_ref(), "b\nchanged\n");
     }
@@ -226,12 +274,50 @@ mod tests {
         let first = Endings::read("same\r\nsame\nlast\n");
         for (row, expected) in [(0, "same\nlast\n"), (1, "same\r\nlast\n")] {
             let mut styles = first.clone();
-            styles.edit(row, row + 1, row);
+            LineHistory::default().edit(&mut styles, row, row + 1, row);
             assert_eq!(styles.encode("same\nlast\n".into()).unwrap(), expected);
         }
         assert_eq!(
             first.encode("same\nsame\nlast\n".into()).unwrap(),
             "same\r\nsame\nlast\n"
+        );
+    }
+
+    #[test]
+    fn undo_redo_and_branching_restore_the_exact_removed_breaks() {
+        let mut styles = Endings::read("same\r\nsame\nlast\r\n");
+        let mut history = LineHistory::default();
+        history.edit(&mut styles, 0, 1, 0);
+        history.edit(&mut styles, 0, 2, 0);
+        history.replay = Some(Replay::Undo);
+        history.edit(&mut styles, 0, 0, 2);
+        history.edit(&mut styles, 0, 0, 1);
+        assert_eq!(
+            styles.encode("same\nsame\nlast\n!".into()).unwrap(),
+            "same\r\nsame\nlast\r\n!"
+        );
+        history.replay = Some(Replay::Redo);
+        history.edit(&mut styles, 0, 1, 0);
+        assert_eq!(
+            styles.encode("same\nlast\n!".into()).unwrap(),
+            "same\nlast\r\n!"
+        );
+        history.replay = Some(Replay::Undo);
+        history.edit(&mut styles, 0, 0, 1);
+        history.replay = None;
+        history.edit(&mut styles, 1, 2, 1);
+        assert_eq!(
+            styles.encode("same\nlast\n!".into()).unwrap(),
+            "same\r\nlast\r\n!"
+        );
+        history.edit(&mut styles, 1, 1, 2);
+        history.replay = Some(Replay::Undo);
+        history.edit(&mut styles, 1, 2, 1);
+        history.replay = Some(Replay::Redo);
+        history.edit(&mut styles, 1, 1, 2);
+        assert_eq!(
+            styles.encode("same\nnew\nlast\n!".into()).unwrap(),
+            "same\r\nnew\r\nlast\r\n!"
         );
     }
 

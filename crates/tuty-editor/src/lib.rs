@@ -9,13 +9,15 @@ mod project;
 use preview::Preview;
 
 use anyhow::Context as _;
-use files::{Source, language};
+use files::{LineHistory, Replay, Source, language};
 use gpui_kit::{
     assets::IconName,
     component::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariants},
-        input::{Editor as CodeEditor, EditorState, InputEditsEvent, Position, Rope, RopeExt},
+        input::{
+            Editor as CodeEditor, EditorState, InputEditsEvent, Position, Redo, Rope, RopeExt, Undo,
+        },
         text::TextViewState,
     },
     prelude::FluentBuilder,
@@ -53,11 +55,18 @@ struct Buffer {
     lsp: Option<lsp::Binding>,
     saved: Rope,
     endings: files::Endings,
+    line_history: LineHistory,
     markdown: Option<Entity<TextViewState>>,
     dirty: bool,
     saving: bool,
     _changes: Subscription,
     _cursor: Subscription,
+}
+
+impl Buffer {
+    fn modified(&self, cx: &App) -> bool {
+        self.input.read(cx).text() != &self.saved || self.endings != self.source.endings
+    }
 }
 
 enum Document {
@@ -216,9 +225,9 @@ impl Extension for Editor {
         }
     }
 
-    fn available(&self, command: &str, _: &App) -> bool {
+    fn available(&self, command: &str, cx: &App) -> bool {
         match command {
-            "save" => self.current().is_some_and(|b| b.dirty && !b.saving),
+            "save" => self.current().is_some_and(|b| !b.saving && b.modified(cx)),
             "close" => self.document().is_some(),
             "preview" => self
                 .current_path()
@@ -248,7 +257,10 @@ impl Extension for Editor {
             }
             Intent::Command("save") => {
                 if let Some(buffer) = self.current() {
-                    self.save(buffer.input.entity_id(), cx).detach();
+                    // InputEditsEvent can still be queued when a shortcut follows
+                    // an edit in the same dispatch. Snapshot both after that event.
+                    let id = buffer.input.entity_id();
+                    cx.defer_in(window, move |editor, _, cx| editor.save(id, cx).detach());
                 }
             }
             Intent::Command("preview") => self.toggle_markdown(window, cx),
@@ -384,21 +396,19 @@ impl Editor {
                 .filter_map(Document::buffer_mut)
                 .find(|b| b.input == input)
             {
-                for (edit, after) in event.edits() {
-                    buffer.endings.edit(
+                for (edit, _) in event.edits() {
+                    buffer.line_history.edit(
+                        &mut buffer.endings,
                         edit.start_position.row,
                         edit.old_end_position.row,
                         edit.new_end_position.row,
                     );
-                    if after == &buffer.saved {
-                        // Undo back to the saved revision restores its exact bytes.
-                        buffer.endings = buffer.source.endings.clone();
-                    }
                 }
+                buffer.line_history.replay = None;
                 if let Some(binding) = &mut buffer.lsp {
                     binding.change(&input, buffer.saving, cx);
                 }
-                let dirty = input.read(cx).text() != &buffer.saved;
+                let dirty = buffer.modified(cx);
                 if dirty != buffer.dirty {
                     buffer.dirty = dirty;
                     view.changed(cx);
@@ -409,6 +419,7 @@ impl Editor {
         self.documents.push(Document::Text(Box::new(Buffer {
             markdown: None,
             endings: source.endings.clone(),
+            line_history: LineHistory::default(),
             source,
             lsp,
             saved: input.read(cx).text().clone(),
@@ -419,6 +430,25 @@ impl Editor {
             _cursor: cursor,
         })));
         self.documents.len() - 1
+    }
+
+    // Queue direction in the same order as immutable edit events. If the
+    // input had nothing to undo it propagates the action back to clear it.
+    fn mark_replay(&self, replay: Option<Replay>, window: &Window, cx: &mut Context<Self>) {
+        if let Some(buffer) = self.current() {
+            let input = buffer.input.entity_id();
+            cx.defer_in(window, move |view, _, _| {
+                if let Some(buffer) = view
+                    .documents
+                    .iter_mut()
+                    .filter_map(Document::buffer_mut)
+                    .find(|buffer| buffer.input.entity_id() == input)
+                {
+                    buffer.line_history.replay = replay;
+                }
+            });
+        }
+        cx.propagate();
     }
 
     fn select(
@@ -497,7 +527,7 @@ impl Editor {
                     Ok(source) => {
                         buffer.source = source;
                         buffer.saved = snapshot;
-                        buffer.dirty = buffer.input.read(cx).text() != &buffer.saved;
+                        buffer.dirty = buffer.modified(cx);
                     }
                     Err(error) => {
                         view.error = Some(format!(
@@ -739,6 +769,20 @@ impl Render for Editor {
                 .size_full()
                 .flex()
                 .flex_col()
+                .when(matches!(buffer.endings, files::Endings::Mixed(_)), |view| {
+                    view.capture_action(cx.listener(|editor, _: &Undo, w, cx| {
+                        editor.mark_replay(Some(Replay::Undo), w, cx)
+                    }))
+                    .capture_action(cx.listener(|editor, _: &Redo, w, cx| {
+                        editor.mark_replay(Some(Replay::Redo), w, cx)
+                    }))
+                    .on_action(
+                        cx.listener(|editor, _: &Undo, w, cx| editor.mark_replay(None, w, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|editor, _: &Redo, w, cx| editor.mark_replay(None, w, cx)),
+                    )
+                })
                 .child(div().flex_1().min_h_0().overflow_hidden().py_1().child(
                     if let Some(source) = &buffer.markdown {
                         self.markdown(buffer, source.clone(), cx)
