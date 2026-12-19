@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise pointer, keyboard and focus behavior in hidden native Tuty windows."""
+"""Exercise native Tuty interactions. Use --titlebar for visible macOS Fill checks."""
 import json
 import os
 from pathlib import Path
@@ -120,6 +120,56 @@ finally:
     assert not ui.menu()
     data = (root / "Orchard" / "mouse.data").read_bytes()
     assert re.fullmatch(rb"\x1b\[<2;(\d+;\d+)M\x1b\[<2;\1m", data), data
+
+
+def titlebar_smoke():
+    action = subprocess.run(
+        ["defaults", "read", "-g", "AppleActionOnDoubleClick"],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    if action != "Fill":
+        print("Skipped title bar geometry check: macOS title bar action is not Fill")
+        return
+
+    # Fill can keep a window tiled across subsequent resize requests.
+    for region in ("title", "leading", "collapsed"):
+        with tempfile.TemporaryDirectory(prefix="tuty-titlebar-", dir="/tmp") as directory:
+            ui = UI(Path(directory), None, foreground=True)
+            try:
+                def window_size():
+                    window = next(w for w in ui.command("windows")["windows"] if w["target"])
+                    return window["width"], window["height"]
+
+                until(lambda: ui.by_id("sidebar-divider"))
+                ui.command("resize 700 400")
+                until(lambda: window_size() == (700, 400))
+                target = "id:title-drag"
+                if region == "leading":
+                    button = ui.by_id("toggle-sidebar")[0]["bounds"]
+                    x = int(button["x"] - 12)
+                    y = int(button["y"] + button["height"] / 2)
+                    target = f"{x} {y}"
+                if region == "collapsed":
+                    ui.click("toggle-sidebar")
+                    until(lambda: not ui.by_id("sidebar-divider"))
+                    ui.click("title-drag", "right")
+                    until(lambda: "Command Palette" in ui.menu())
+                    ui.escape()
+                    until(lambda: not ui.menu())
+
+                ui.command(f"click {target}")
+                ui.frame()
+                assert window_size() == (700, 400), target
+                ui.command(f"click {target} count=2")
+
+                def filled():
+                    width, height = window_size()
+                    return width > 700 and height > 400
+
+                until(filled)
+            finally:
+                ui.close(force=True)
+    print("Title bar Fill passed in both drag regions and with the sidebar hidden")
 
 
 def main():
@@ -510,4 +560,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--titlebar"]:
+        titlebar_smoke()
+    else:
+        main()
