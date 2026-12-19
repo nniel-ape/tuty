@@ -131,6 +131,11 @@ fn create<T: Extension>(
         move |host, source, event, window, cx| match event {
             Event::StatusChanged => cx.notify(),
             Event::Open(location) => {
+                // Both panes of a split are visible. A late lookup from the
+                // inactive one must not redirect keyboard input.
+                if !source.focus_handle(cx).contains_focused(window, cx) {
+                    return;
+                }
                 if let Some(workspace) = host.active().filter(|w| {
                     w.visible_tab().is_some_and(|t| {
                         t.surfaces().any(|id| {

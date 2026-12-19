@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Exercise the native Git surface and Editor on a private macOS workspace."""
+import os
+import shutil
 import subprocess
+from unittest.mock import patch
 import tempfile
 from pathlib import Path
 
@@ -23,6 +26,34 @@ def setup(repo):
         "core.autocrlf": "false",
     }.items():
         git(repo, "config", key, value)
+
+
+def controlled_window(root):
+    # Pause just one Git operation for a deterministic focus or refresh race.
+    # Only the test window inherits this PATH.
+    shim = root / "git"
+    shim.write_text("""#!/bin/sh
+for arg in "$@"; do
+    case "$arg" in
+        status) gate=status;;
+        --unified=0) gate=location;;
+        *) continue;;
+    esac
+    if test -f "$TEST_ROOT/$gate"; then
+        touch "$TEST_ROOT/$gate.waiting"
+        n=0
+        while test -f "$TEST_ROOT/$gate" && test "$n" -lt 400; do
+            sleep .02
+            n=$((n + 1))
+        done
+    fi
+done
+exec "$TEST_GIT" "$@"
+""")
+    shim.chmod(0o755)
+    with patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
+                    TEST_GIT=shutil.which("git"), TEST_ROOT=str(root)):
+        return Window(root, None)
 
 
 def main():
@@ -48,7 +79,8 @@ def main():
             workspace=workspace, placement={"placement": "tab"},
             name="Shell", program="/bin/sh", args=[],
         ))["value"]
-        window = Window(root, None)
+        window = controlled_window(root)
+        regressions = []
         command = window.command
 
         def shown(element):
@@ -117,19 +149,35 @@ def main():
         command(f"click {x} {y} mods=cmd")
 
         until(lambda: shown("project-editor") and any(e["focused"] and e["value"] == working for e in inputs()))
+        command("key cmd-up enter enter enter")
+        modified = "\n\n\n" + working
+        until(lambda: any(e["value"] == modified for e in inputs()))
+        command("key cmd-alt-g")
+        until(lambda: shown("git-diff") and not shown("git-loading"))
+        command(f"click {x} {y} mods=cmd")
+        until(lambda: any(e["focused"] and e["value"] == modified for e in inputs()))
         command("type delay=2 /*jump*/")
         command("key cmd-s")
         until(lambda: source.read_text() != working)
-        assert source.read_text() == working.replace('    "Welcome"', '/*jump*/    "Welcome"'), source.read_text()
+        if source.read_text() != modified.replace('    "Welcome"', '/*jump*/    "Welcome"'):
+            regressions.append(f"Did not map the dirty buffer: {source.read_text()!r}")
         assert git(project, "show", ":src/hello.rs") == staged.rstrip()
-        print("Command-click mapped an index line through a working copy insertion.")
+        print("Checked a staged diff against both a changed worktree and a dirty buffer.")
         command("key cmd-alt-g")
         until(lambda: shown("git-diff") and not shown("git-loading"))
         extensions = {s["extension"]["key"]: s["id"] for s in tree()["surfaces"] if s.get("extension")}
         assert set(extensions) == {"editor", "git"}
         (project / "x.bin").write_bytes(b"\0\xff")
         (project / "y.txt").touch()
+        (root / "status").touch()
         command("key cmd-r")
+        until((root / "status.waiting").exists)
+        command("click id:git-full")
+        (root / "status").unlink()
+        until(lambda: not shown("git-loading"))
+        if not shown("git-file-4"):
+            regressions.append("Full context interrupted status refresh")
+            command("key cmd-r")
         until(lambda: shown("git-file-4") and not shown("git-loading"))
         for index, name in [(2, "binary"), (3, "empty")]:
             command(f"click id:git-file-{index}")
@@ -145,10 +193,71 @@ def main():
         command("key cmd-alt-g")
         until(lambda: shown("git-diff") and not shown("git-loading"))
         assert {s["extension"]["key"]: s["id"] for s in tree()["surfaces"] if s.get("extension")} == extensions
+        command("click id:git-file-4")
+        until(lambda: shown("git-file-4")[0]["selected"] and shown("git-diff") and not shown("git-loading"))
+        active = tree()["tree"]["workspaces"][0]
+        layout("move", surface=extensions["git"], placement={"placement": "right", "tab": active["active_tab"]})
+        until(lambda: shown("terminal") and shown("split-divider") and shown("git-diff") and not shown("git-loading"))
+        # A deferred Git line lookup must not open another surface after the
+        # user has resumed work in the other half of the split.
+        bounds = shown("git-diff")[0]["bounds"]
+        (root / "location").touch()
+        command(f'click {round(bounds["x"] + bounds["width"] * .73)} {round(bounds["y"] + 54)} mods=cmd')
+        until((root / "location.waiting").exists)
+        command("click id:terminal")
+        until(lambda: tree()["tree"]["workspaces"][0]["tabs"][0]["focus"] == terminal["surface"])
+        (root / "location").unlink()
+        until(lambda: not shown("git-loading"))
+        command("frame 5")
+        if shown("terminal"):
+            window.type(f"touch {root / 'still-focused'}")
+        until(lambda: (root / "still-focused").exists() or shown("project-editor"))
+        if shown("project-editor") or not shown("terminal"):
+            regressions.append("Late Git lookup stole terminal focus")
+        layout("move", surface=extensions["git"], placement={"placement": "overlay"})
+        until(lambda: shown("git-diff") and not shown("git-loading"))
+        conflict = project / "conflict.txt"
+        for branch, content in [("main", "base"), ("incoming", "theirs"), ("main", "ours")]:
+            if content == "theirs":
+                git(project, "switch", "-qc", branch)
+            elif content == "ours":
+                git(project, "switch", "-q", branch)
+            conflict.write_text("".join(f"{content} line {i}\n" for i in range(90)))
+            git(project, "add", ".")
+            git(project, "commit", "-qm", content)
+        merged = subprocess.run(["git", "-C", project, "merge", "--no-edit", "incoming"],
+                                capture_output=True, timeout=10)
+        assert merged.returncode == 1 and "<<<<<<<" in conflict.read_text()
+        command("key cmd-r")
+        until(lambda: shown("git-file-0") and "Conflicts" in shown("git-file-0")[0]["label"]
+              and not shown("git-loading"))
+        until(lambda: shown("git-diff"))
+        bounds = shown("git-diff")[0]["bounds"]
+        x, y = round(bounds["x"] + 98), round(bounds["y"] + 98)
+        command(f"scroll {x} {y} 0 -18 line")
+        screenshot("conflict-scrolled")
+        locations = []
+        for attempt in range(2):
+            command(f"click {x} {y} mods=cmd")
+            until(lambda: any(e["focused"] and e["value"] == conflict.read_text() for e in inputs()))
+            command("type delay=2 MARKER")
+            content = until(lambda: next((e["value"] for e in inputs() if "MARKER" in e["value"]), None))
+            locations.append(content.split("MARKER")[0].count("\n") + 1)
+            command("key cmd-z")
+            until(lambda: any(e["value"] == conflict.read_text() for e in inputs()))
+            command("key cmd-alt-g")
+            until(lambda: shown("git-diff") and not shown("git-loading"))
+            screenshot(f"conflict-return-{attempt}")
+        if locations[0] <= 15:
+            regressions.append(f"Did not jump to the selected conflict line: {locations}")
+        if locations[0] != locations[1]:
+            regressions.append(f"Conflict viewport reset after reveal: {locations}")
+        print("Conflict line targets before and after restoring Git", locations)
         command("key cmd-shift-j")
         until(lambda: shown("terminal"))
         assert any(s["session"] == terminal["session"]["id"] for s in tree()["surfaces"])
         print("Git and Editor kept separate surfaces and returned to the same shell.")
+        assert not regressions, regressions
     except Exception:
         if window and window.process.poll() is None:
             screenshot("failure")

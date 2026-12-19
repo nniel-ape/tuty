@@ -324,7 +324,7 @@ impl Repository {
         line: usize,
     ) -> Result<FileLocation> {
         ensure!(
-            matches!(file.area, Area::Worktree | Area::Index) && file.kind != 'D',
+            matches!(file.area, Area::Worktree | Area::Index | Area::Conflict) && file.kind != 'D',
             "There is no working file for this change"
         );
         let path = self.root.join(&file.path);
@@ -338,7 +338,8 @@ impl Repository {
         if file.area == Area::Index && side == DiffSide::Original {
             line = self.map_line(file, true, line).await?;
         }
-        if file.area == Area::Index || side == DiffSide::Original {
+        // A conflict preview already uses line numbers including its markers.
+        if file.area == Area::Index || file.area == Area::Worktree && side == DiffSide::Original {
             line = self.map_line(file, false, line).await?;
         }
         Ok(FileLocation {

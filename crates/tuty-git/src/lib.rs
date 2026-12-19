@@ -7,7 +7,7 @@ mod worker;
 use anyhow::Result;
 use gpui_kit::{
     assets::IconName,
-    component::diff::{DiffMode, DiffSide, DiffState},
+    component::diff::{DiffFile, DiffMode, DiffSide, DiffState},
     *,
 };
 use repository::{Area, Change, Repository};
@@ -36,6 +36,26 @@ fn rows(changes: &[Change]) -> Vec<Row> {
         offset += group.len();
     }
     rows
+}
+
+fn same_patch(old: &[DiffFile], files: &[DiffFile]) -> bool {
+    old.len() == files.len()
+        && old.iter().zip(files).all(|(a, b)| {
+            a.status() == b.status()
+                && a.path() == b.path()
+                && a.extended_headers() == b.extended_headers()
+                && a.conflicts().len() == b.conflicts().len()
+                && a.conflicts().iter().zip(b.conflicts()).all(|(a, b)| {
+                    a.lines() == b.lines()
+                        && a.current_lines() == b.current_lines()
+                        && a.base_lines() == b.base_lines()
+                        && a.incoming_lines() == b.incoming_lines()
+                        && a.current_label() == b.current_label()
+                        && a.base_label() == b.base_label()
+                        && a.incoming_label() == b.incoming_label()
+                })
+                && a.source_lines().eq(b.source_lines())
+        })
 }
 
 /// One native view per workspace. Reparenting this entity keeps the current
@@ -102,10 +122,18 @@ impl Extension for Git {
         },
     ];
 
-    fn new(project: PathBuf, _: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(project: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        cx.on_focus_out(&focus, window, |view, _, _, cx| {
+            if view.loading(Request::Location) {
+                view.pending = None;
+                cx.notify();
+            }
+        })
+        .detach();
         let mut view = Self {
             project,
-            focus: cx.focus_handle(),
+            focus,
             worker: None,
             pending: None,
             repo: None,
@@ -137,9 +165,12 @@ impl Extension for Git {
         match command {
             "refresh" | "files" => true,
             "next" | "previous" | "mode" => self.diff.is_some(),
-            "open" => self
-                .current()
-                .is_some_and(|c| !matches!(c.area, Area::Commit(_)) && c.kind != 'D'),
+            "open" => {
+                !self.loading(Request::Refresh)
+                    && self
+                        .current()
+                        .is_some_and(|c| !matches!(c.area, Area::Commit(_)) && c.kind != 'D')
+            }
             _ => false,
         }
     }
@@ -303,6 +334,12 @@ impl Git {
     }
 
     fn load_patch(&mut self, cx: &mut Context<Self>) {
+        // The refresh callback selects the next file with the latest display
+        // settings. Do not supersede it with a patch for the previous list.
+        if self.loading(Request::Refresh) {
+            cx.notify();
+            return;
+        }
         let (Some(repo), Some(change)) = (self.repo.clone(), self.current().cloned()) else {
             self.diff = None;
             return;
@@ -313,23 +350,13 @@ impl Git {
         let previous = self
             .diff
             .as_ref()
-            .filter(|state| {
-                state.read(cx).context_lines().is_none() == full && change.area != Area::Conflict
-            })
+            .filter(|state| state.read(cx).context_lines().is_none() == full)
             .map(|state| state.read(cx).files().to_vec());
         self.request(
             Request::Patch,
             async move {
                 let files = repo.patch(&change, full).await?;
-                let same = previous.is_some_and(|old| {
-                    old.len() == files.len()
-                        && old.iter().zip(&files).all(|(a, b)| {
-                            a.status() == b.status()
-                                && a.path() == b.path()
-                                && a.extended_headers() == b.extended_headers()
-                                && a.source_lines().eq(b.source_lines())
-                        })
-                });
+                let same = previous.is_some_and(|old| same_patch(&old, &files));
                 Ok((files, same))
             },
             |view, (files, same), cx| {
@@ -354,9 +381,7 @@ impl Git {
         if !self.available("open", cx) {
             return;
         }
-        if let Some((side, line)) = at
-            && change.area != Area::Conflict
-        {
+        if let Some((side, line)) = at {
             self.request(
                 Request::Location,
                 async move { repo.location(&change, side, line).await },

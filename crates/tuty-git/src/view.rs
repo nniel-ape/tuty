@@ -499,15 +499,25 @@ impl Render for Git {
                         .border_color(theme.border)
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .child(repo.root.display().to_string()),
-                        )
-                        .when(self.width > 570. && self.available("open", cx), |d| {
-                            d.child("⌘-click a line to open in Editor")
-                        }),
+                        .child(div().flex_1().truncate().child(
+                            if self.current().is_some_and(|c| c.area == Area::Conflict) {
+                                "Conflict preview · Accept only changes this view".into()
+                            } else {
+                                repo.root.display().to_string()
+                            },
+                        ))
+                        .when(
+                            self.width > 570.
+                                && self.available("open", cx)
+                                && self.diff.as_ref().is_some_and(|state| {
+                                    state
+                                        .read(cx)
+                                        .files()
+                                        .iter()
+                                        .any(|file| file.source_lines().next().is_some())
+                                }),
+                            |d| d.child("⌘-click a line to open in Editor"),
+                        ),
                 )
             })
     }
