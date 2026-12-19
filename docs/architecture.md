@@ -2,32 +2,30 @@
 
 ## Decisions
 
-Build a standalone Rust application on stable Rust in a Cargo workspace. Target macOS first. Keep window-system integration in the GUI and platform-specific process handling behind the server boundary.
+Tuty is a native Rust application for macOS. The application owns the workspace API while independent terminal processes own running shells.
 
 ```text
-tuty-app (GPUI)                 tuty-cli (tuty)
-        |                              |
-        +------- local IPC ------------+
-                       |
-                  tuty-server
-                  |          |
-              workspace   sessions
-                state     PTY + emulator
-                              |
-                         shell / TUI
+tuty (CLI) ── local socket ── tuty-app (GPUI)
+                                  │
+                             tuty-workspace
+                         layout, commands, hooks
+                                  │
+                         tuty-session per terminal
+                          child, PTY, emulator
 ```
 
-These names describe responsibilities. The final crate graph is open.
-
-| Owner | Responsibilities |
+| Crate | Responsibility |
 | --- | --- |
-| tuty-app | Windows, rendering, input, focus, commands, themes, surface views, Editor, LSP and Git |
-| tuty-server | Session processes, terminal state, authoritative workspace structure, persistence, events and hooks |
-| tuty-cli | Resolve command targets, send requests and format results or stream events |
+| tuty-app | Windows, focus, rendering, local workspace service lifecycle and activation |
+| tuty-workspace | Control requests, authoritative layout, persistence, events and hooks |
+| tuty-session | Session ownership, private transport and the executable that keeps each terminal alive |
+| tuty-terminal | Terminal emulation and conversion to Tuty screen and input types |
+| tuty-client / tuty-cli | Local control connection, command parsing and output |
+| tuty-protocol | Public local messages, IDs and screen data |
 
-The server records placement and restorable metadata. The GUI owns live view objects and reports changes to restorable layout and focus. Moving a view preserves its in-memory state. GUI restart guarantees apply to terminal sessions. Editor and LSP processes may stop with the GUI. Recovery of unsaved buffers after a crash is outside this guarantee.
+The workspace service runs on a background runtime within the app. It has no GPUI dependency. Requests that need a window use a bounded channel to the UI. A future headless executable can host the same workspace service and launch the same terminal helpers.
 
-On macOS, a system quit request and **⌘Q** use the same close flow. A canceled prompt retains the window and its language servers. Once the window closes, Tuty drains pending settings writes and accepted Git operations and waits for language servers, including those retiring after a restart. Shell sessions remain on the server. GPUI 0.3 exposes only a late quit notification, so the app adds the optional `applicationShouldTerminate:` method to the GPUI delegate before launch. System Apple events receive an asynchronous reply. A direct GPUI termination call returns to the main queue first, allowing the close action to run before Tuty reissues termination. Revisit this bridge when upgrading GPUI. Forced termination cannot run the close flow.
+Closing a window releases attachments. It leaves the application and its control endpoint available. Command-Q and the system quit request use the same confirmation flow. When Tuty quits it stops the control endpoint and drains accepted workspace operations, settings, Git work and language servers. Terminal owners continue running. Editor and LSP lifetimes follow the GUI.
 
 ## Command palette
 
@@ -42,15 +40,15 @@ See [keyboard interaction](design.md#keyboard-interaction) for focus and selecti
 
 ## Session lifecycle
 
-1. On first use, the GUI or CLI connects to the local server, starting it if absent. Concurrent clients must converge on one owner.
-2. The server allocates a PTY, launches the child and feeds output into an emulator even with no GUI attached. The GUI sends input and size changes to the server.
-3. On attachment, send the current screen, cursor, modes and a consistent starting point for updates. Make scrollback available on request. Resynchronize from a snapshot if updates are lost.
-4. Disconnecting a client leaves the session running. Explicit session termination ends the process. Report natural exit and its status to clients.
-5. On server loss, show disconnected state and reconcile session IDs before accepting input again. Persisted layout and directories can seed new sessions after reboot. Never present a replacement shell as a surviving process.
+1. Opening Tuty starts one workspace owner for its runtime. `tuty open` can start the app. Other CLI commands connect to a running app.
+2. The workspace service starts one helper per terminal and saves the surface-to-session binding. Each helper keeps reading its PTY when the application is closed.
+3. On startup the workspace service reconciles saved bindings with the private session records before returning the tree. Live sessions keep their IDs. An unavailable owner retains its ID until its loss can be established. A replacement shell receives a new ID.
+4. An attachment provides the current screen and scrollback. A stale display resynchronizes from a snapshot. Mutating operations with an uncertain response are never replayed automatically.
+5. Closing a tab and explicitly terminating a terminal end the identified processes. A natural exit leaves a final screen and status for the workspace to retrieve.
 
 ## Terminal boundary
 
-Start with [alacritty_terminal](https://github.com/alacritty/alacritty/tree/master/alacritty_terminal). Keep engine-specific grid, parser and event types inside the terminal module. Expose Tuty-owned screen data, input, resize and terminal events. GPUI draws the cells. Handle terminal protocol replies on the server so programs can run unattended.
+Start with [alacritty_terminal](https://github.com/alacritty/alacritty/tree/master/alacritty_terminal). Keep engine-specific grid, parser and event types inside the terminal module. Expose Tuty-owned screen data, input, resize and terminal events. GPUI draws the cells. Handle terminal protocol replies in the session helper so programs can run unattended.
 
 The terminal adapter uses `terminput` for xterm input encoding and applies Alacritty’s negotiated input modes before writing to the PTY. Kitty keyboard negotiation is deferred.
 

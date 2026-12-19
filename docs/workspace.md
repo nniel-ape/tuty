@@ -15,7 +15,7 @@ Window
 
 ## Identity and placement
 
-A **session** owns a running terminal environment on the server. A **surface** is an instance of content that can be placed in the UI. A terminal surface refers to a session. Editor and Git surfaces need no PTY.
+A **session** owns a running terminal environment in an independent session process. A **surface** is an instance of content that can be placed in the UI. A terminal surface refers to a session. Editor and Git surfaces need no PTY.
 
 Workspaces, tabs, surfaces and sessions have stable IDs. A pane position is a location, unsuitable for addressing a moving session. Moving an instance changes its placement while preserving identity, selection, cursor and unsaved edits.
 
@@ -48,12 +48,12 @@ See [extensions](extensions.md) for lifecycle responsibilities and [automation](
 | Choose **Terminate Session…** | Stop the session and keep its last screen in place with a **Restart Shell** action |
 | Hide the overlay, switch tabs or close the window | Keep the tabs and their processes available |
 
-On macOS, the server checks the shell, its foreground process group, pending input and child processes. An idle interactive shell or an exited process can close immediately. A foreground command, a background job or an uncertain result opens a confirmation dialog. **Cancel** has initial focus. **Escape** also cancels. This check is a snapshot of local process activity. It cannot detect unsaved work inside a program or guarantee the state of remote jobs.
+On macOS, the session owner checks the shell, its foreground process group, pending input and child processes. An idle interactive shell or an exited process can close immediately. A foreground command, a background job or an uncertain result opens a confirmation dialog. **Cancel** has initial focus. **Escape** also cancels. This check is a snapshot of local process activity. It cannot detect unsaved work inside a program or guarantee the state of remote jobs.
 
-The server validates the workspace, placement, surface IDs and bound session IDs again on confirmation. Changing targets or failing to save the layout cancels the close before any stop signal is sent. Moving or hiding a terminal preserves its identity.
+The workspace service validates the workspace, placement, surface IDs and bound session IDs again on confirmation. Changing targets or failing to save the layout cancels the close before any stop signal is sent. Moving or hiding a terminal preserves its identity.
 
 ## Reopen and restore
 
-When the window closes, its terminal attachments are released. Reopening the window reconnects to the saved workspace and live sessions. The split ratio, selected main and overlay tabs, and focused pane are stored by the server.
+When the window closes, its terminal attachments are released. Reopening the window reconnects to the saved workspace and live sessions. The split ratio, selected main and overlay tabs, and focused pane are stored by the workspace service.
 
-On macOS, the server periodically saves the local terminal process’s current working directory. After the server restarts, visible terminal surfaces start new shells in their saved directories as you open their tabs. A new process receives a new session ID. When a saved directory is missing, a new shell starts in the workspace root if it is available. Only surfaces left in the saved layout participate in restoration.
+Tuty checkpoints the terminal's current working directory. Reopening the app reconnects to live session owners and keeps their IDs. If a session is lost, its surface can start a new shell in the saved directory or the workspace root. The replacement gets a new session ID. A naturally exited session retains its final viewport for reading and copying. Earlier scrollback is available while its terminal owner is running. Closing the terminal releases the saved viewport.

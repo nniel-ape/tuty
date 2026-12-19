@@ -41,7 +41,8 @@ Cargo.toml
 Cargo.lock
 crates/
   tuty-app/         GPUI application and composition of native extensions
-  tuty-server/      session owner, workspace state, persistence and hooks
+  tuty-workspace/   workspace service, persistence, local API and hooks
+  tuty-session/     terminal process ownership and private session transport
   tuty-cli/         command parsing and output for the tuty executable
   tuty-protocol/    shared wire messages, IDs and screen data
   tuty-terminal/    terminal emulation and engine-specific translation
@@ -52,7 +53,7 @@ docs/
 
 - Keep workspace membership, shared package metadata, edition and common lint policy at the root. Share dependency versions through workspace dependencies. Enable features where consumed. Keep test-only dependencies in dev-dependencies. Commit the workspace lockfile with application dependency changes.
 - Keep executable entry points thin. Parse startup options, construct dependencies, run the application and map errors to exit status. Move reusable logic into modules. Add a library target when integration tests or another consumer need it.
-- Use package names such as `tuty-server`, Rust paths such as `tuty_server` and the user-facing CLI name `tuty`. Distinguish the Cargo workspace from a user's project workspace.
+- Use package names such as `tuty-workspace`, Rust paths such as `tuty_workspace` and the user-facing CLI name `tuty`. Distinguish the Cargo workspace from a user's project workspace.
 
 ## Dependency direction
 
@@ -65,7 +66,7 @@ docs/
 | Focus, keybindings, drawing | App or owning extension view | Blocking I/O during render |
 | Editor or Git behavior | Respective extension | Direct access to window internals |
 
-Clients depend on the protocol. The server depends on the protocol and terminal engine. Keep the protocol independent of clients, server, engine, GPUI and storage. Keep socket I/O separate from message definitions. Extract a shared client library when GUI and CLI actually share connection logic.
+The app hosts the workspace service. The workspace service uses the session library to connect to terminal helpers. Only terminal helpers hold PTYs, child processes and live emulators. Clients and the workspace service share protocol types. Keep GPUI out of workspace and session crates. Keep wire definitions separate from transport.
 
 The app constructs extensions. Extensions must not depend back on the app. When the second consumer needs the same host contract, extract the narrow shared types into a lower-level crate. Keep concrete native views on the GUI side. Never resolve a cycle by dumping unrelated types into a common crate.
 

@@ -1,6 +1,6 @@
 # Automation
 
-The local server owns workspaces, terminal processes, control events and hooks. CLI commands can create a layout and run programs with the window closed. Overlay presentation requires a connected workspace window.
+The running Tuty application owns workspaces, control events and hooks. CLI commands can create a layout and run programs after the last window closes. Overlay presentation requires a connected workspace window. After Command-Q, use `tuty open` to restart the workspace API. Terminal helpers keep running across application exits.
 
 ## Script a layout
 
@@ -27,11 +27,11 @@ tuty events --json
 - `session text` returns the current viewport. Use `--scroll N` to move it back by N rows.
 - Shells inherit `TUTY_SOCKET`, `TUTY_SESSION_ID`, and, for workspace terminals, `TUTY_WORKSPACE_ID` and `TUTY_SURFACE_ID`. Explicit IDs take precedence. An exited ID fails input requests.
 - The automation command `tuty terminal close --surface <id>` removes the surface and leaves its session running. Use `tuty open --session <id>` to attach in a dedicated window or `tuty session terminate <id>` to stop it. The [workspace window's close actions](workspace.md#closing-terminals) stop the selected sessions.
-- `events --json` streams newline-delimited objects. `--after 0` replays available history. `--once` returns a batch including its cursor and whether retained history has a gap. Event sequence numbers belong to a server instance.
+- `events --json` streams newline-delimited objects. `--after 0` replays available history. `--once` returns a batch including its cursor and whether retained history has a gap. Event sequence numbers belong to one application instance. After a disconnect, reconnect and read the current layout and session status. Hooks and live events pause while the application is closed. Events that occurred during that interval are observed through the resulting session status.
 
 ## User commands
 
-The default server reads `~/Library/Application Support/Tuty/config.toml`. Select a configuration for a custom server with `TUTY_CONFIG=/absolute/path/to/config.toml` or `tuty-server --socket PATH --config PATH`. Custom servers without a selected file start with an empty configuration. The server reads regular files owned by the current user, with group and public writes disabled. Run `tuty reload-config` after a change. The previous configuration remains active when validation fails.
+The default application reads `~/Library/Application Support/Tuty/config.toml`. Set `TUTY_CONFIG=/absolute/path/to/config.toml` when launching an application with a custom socket. An isolated runtime without selected configuration starts with an empty configuration. Tuty loads regular files owned by the current user with group and public writes disabled. Run `tuty reload-config` after a change. The previous configuration remains active when validation fails.
 
 ```toml
 palette_shortcut = "cmd-shift-l"
@@ -55,7 +55,7 @@ The built-in shortcuts include `cmd-a` for selecting visible terminal text, `cmd
 
 ### Hooks
 
-Hooks run locally with the private runtime directory as their working directory. They inherit `TUTY_EVENT_JSON`, `TUTY_SOCKET` and the IDs present on the event. Supported triggers are `started`, `exited`, `layout`, `status`, `progress` and `notification`. The server queues events that match the loaded hooks and reports hook failures and queue gaps in the event stream. A hook gets five seconds to finish. Event payloads carry metadata, while reading terminal text is an explicit CLI operation.
+Hooks run locally with the private runtime directory as their working directory. They inherit `TUTY_EVENT_JSON`, `TUTY_SOCKET` and the IDs present on the event. Supported triggers are `started`, `exited`, `layout`, `status`, `progress` and `notification`. The application queues events that match the loaded hooks and reports hook failures and queue gaps in the event stream. A hook gets five seconds to finish. Event payloads carry metadata, while reading terminal text is an explicit CLI operation.
 
 ## Verification
 

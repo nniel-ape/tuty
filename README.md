@@ -10,16 +10,16 @@ With full Xcode and its Metal Toolchain installed:
 
 ```sh
 scripts/build-app.sh
-open target/Tuty.app
+open "target/Tuty Local.app"
 ```
 
-Open **Tuty.app** from Finder. On first launch, Tuty opens a shell in your home directory. Use **⌘T** to add a terminal tab, **⌘O** to open a project, **⌘D** to split the active tab, **⌃⌘S** to toggle the sidebar and **⇧⌘P** to find commands and tabs across projects.
+Open **Tuty Local.app** from Finder. On first launch, Tuty opens a shell in your home directory. Use **⌘T** to add a terminal tab, **⌘O** to open a project, **⌘D** to split the active tab, **⌃⌘S** to toggle the sidebar and **⇧⌘P** to find commands and tabs across projects.
 
 Use **⌥⌘E** to open the [editor](docs/extensions.md#editor), **⌘P** to find a file or **⇧⌘F** to search project text. Command-click a path such as `src/main.rs:18:4` in a workspace terminal to open that location. Open [Git](docs/extensions.md#git) with **⌥⌘G** to review staged and unstaged changes. Command-click a diff line to jump back into Editor. **⇧⌘J** hides or reveals the overlay.
 
-Closing a tab stops its sessions. Tuty asks first if work may be running. Closing the window leaves the server and the remaining tabs running. See [closing and restoring terminals](docs/workspace.md#closing-terminals).
+Closing a tab stops its sessions. Tuty asks first if work may be running. Closing the window keeps the application, its CLI, and terminal sessions running. Quit Tuty to stop the workspace API and leave terminal sessions running. See [closing and restoring terminals](docs/workspace.md#closing-terminals).
 
-Use the GUI, server and CLI from the same build. This build requires a version 6 server. Finish running work before manually restarting an older server.
+The current bundle is built as `Tuty Local.app` and uses `~/Library/Application Support/Tuty/local/control.sock`. Earlier builds and their terminal processes continue to use their existing runtime. Keep the matching older application and CLI to access those sessions. This release opens a separate workspace layout and leaves the older layout in place.
 
 ```sh
 target/debug/tuty tree --json

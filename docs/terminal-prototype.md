@@ -40,7 +40,7 @@ cargo build --workspace --locked --features tuty-app/ui-driver
 python3 scripts/smoke.py
 ```
 
-The script uses isolated Unix sockets and prints the directory containing screenshots and results. It checks Unicode typing, window resize, scrollback, attachment to Vim and htop, and continued foreground output across both normal GUI exit and forced termination. It verifies the original shell PID, explicit session termination, recovery after server loss and concurrent CLI startup.
+The script uses isolated Unix sockets and prints the directory containing screenshots and results. It checks Unicode typing, window resize, scrollback, attachment to Vim and htop, and continued foreground output across both normal GUI exit and forced termination. It verifies the original shell PID, explicit session termination, reconnection after replacing the application and CLI behavior while the application is closed.
 
 One debug run on an Apple M4 Pro with 24 GB RAM and macOS 27.3 used Rust 1.100.1, GPUI 0.3.0, GPUI Kit 1.0.0, Alacritty Terminal 0.26.0, portable-pty 0.9.0 and terminput 0.5.16.
 
