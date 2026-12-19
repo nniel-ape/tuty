@@ -198,6 +198,9 @@ def main():
         screenshot("no-repo")
 
         setup(project)
+        (project / "README.md").write_text("# A first revision\n")
+        git(project, "add", "README.md")
+        git(project, "commit", "-qm", "Start project", "-m", "The first revision.")
         source = project / "src" / "hello.rs"
         source.parent.mkdir()
         original = 'fn greeting() -> &\'static str {\n    "Hello"\n}\n'
@@ -215,6 +218,33 @@ def main():
         assert not shown("git-error")
         assert shown("git-path")[0]["label"] == "src/hello.rs"
         screenshot("unstaged")
+        command("resize 540 630")
+        command("frame 3")
+        command("click id:history")
+        until(lambda: shown("git-commit-1") and shown("git-file-0") and not shown("git-loading"))
+        screenshot("history-narrow")
+        command("click id:git-file-0")
+        until(lambda: shown("git-diff") and not shown("git-commit-1"))
+        command("key cmd-b")
+        until(lambda: shown("git-commit-1"))
+        command("resize 1000 700")
+        command("frame 3")
+        until(lambda: shown("git-commit-1") and shown("git-diff") and not shown("git-loading"))
+        assert shown("git-commit-0")[0]["selected"]
+        assert shown("git-message-0")[0]["label"] == "Start greeting service"
+        assert shown("git-path")[0]["label"] == "src/hello.rs"
+        screenshot("history")
+        command("click id:git-commit-1")
+        until(lambda: shown("git-message-1") and shown("git-diff") and not shown("git-loading"))
+        assert "The first revision." in shown("git-message-1")[0]["label"]
+        assert shown("git-path")[0]["label"] == "README.md"
+        command("key cmd-r")
+        until(lambda: shown("git-commit-1")[0]["selected"] and not shown("git-loading"))
+        command("key alt-up")
+        until(lambda: shown("git-message-0") and shown("git-diff") and not shown("git-loading"))
+        command("key cmd-alt-y")
+        until(lambda: not shown("git-commit-0") and shown("git-file-2") and not shown("git-loading"))
+        print("Browsed two commits and their patches, refreshed the selection and returned to changes.")
         command("key down")
         until(lambda: shown("git-path")[0]["label"] == "todo.md" and shown("git-diff"))
         command("move 530 350")

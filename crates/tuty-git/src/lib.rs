@@ -10,7 +10,7 @@ use gpui_kit::{
     component::diff::{DiffFile, DiffMode, DiffSide, DiffState},
     *,
 };
-use repository::{Area, Change, Repository};
+use repository::{Area, Change, Details, History, Repository};
 use std::{env, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
 use tuty_extension::{Command, Event, Extension, Intent};
 use worker::Worker;
@@ -32,8 +32,15 @@ fn lazygit() -> Option<String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Request {
     Refresh,
+    Details,
     Patch,
     Location,
+}
+
+struct Log {
+    history: History,
+    selected: usize,
+    details: Option<Details>,
 }
 
 enum Row {
@@ -81,6 +88,8 @@ pub struct Git {
     pending: Option<(Request, Task<()>)>,
     repo: Option<Arc<Repository>>,
     lazygit: Option<String>,
+    log: Option<Log>,
+    commits: UniformListScrollHandle,
     rows: Vec<Row>,
     selected: Option<usize>,
     files: UniformListScrollHandle,
@@ -105,6 +114,11 @@ impl Extension for Git {
     const TITLE: &'static str = "Git";
     const ICON: IconName = IconName::GitBranch;
     const COMMANDS: &'static [Command] = &[
+        Command {
+            id: "history",
+            title: "Toggle commit history",
+            shortcut: "cmd-alt-y",
+        },
         Command {
             id: "lazygit",
             title: "Open Lazygit in a new tab",
@@ -158,6 +172,8 @@ impl Extension for Git {
             pending: None,
             repo: None,
             lazygit: None,
+            log: None,
+            commits: UniformListScrollHandle::new(),
             rows: vec![],
             selected: None,
             files: UniformListScrollHandle::new(),
@@ -184,7 +200,7 @@ impl Extension for Git {
 
     fn available(&self, command: &str, _: &App) -> bool {
         match command {
-            "refresh" | "files" => true,
+            "refresh" | "files" | "history" => true,
             "lazygit" => self.repo.is_some(),
             "next" | "previous" | "mode" => self.diff.is_some(),
             "open" => {
@@ -203,6 +219,11 @@ impl Extension for Git {
             return;
         }
         match id {
+            "history" => {
+                self.focus.focus(window, cx);
+                self.sidebar = self.log.is_none().then_some(true);
+                self.refresh_list(self.log.is_none().then_some(200), cx);
+            }
             "lazygit" => {
                 if let Some(program) = &self.lazygit {
                     self.focus.focus(window, cx);
@@ -254,6 +275,9 @@ impl Git {
     }
 
     fn changes(&self) -> &[Change] {
+        if let Some(log) = &self.log {
+            return log.details.as_ref().map_or(&[], |d| &d.changes);
+        }
         self.repo.as_ref().map_or(&[], |repo| &repo.changes)
     }
 
@@ -301,6 +325,7 @@ impl Git {
                             }
                             if kind == Request::Refresh {
                                 view.repo = None;
+                                view.log = None;
                                 view.rows.clear();
                                 view.selected = None;
                                 view.diff = None;
@@ -315,16 +340,50 @@ impl Git {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_list(
+            self.log.as_ref().map(|l| l.history.commits.len().max(200)),
+            cx,
+        );
+    }
+
+    fn refresh_list(&mut self, limit: Option<usize>, cx: &mut Context<Self>) {
         let project = self.project.clone();
         self.request(
             Request::Refresh,
             async move {
                 let repo = Repository::open(&project).await?;
-                let rows = rows(&repo.changes);
-                Ok((Arc::new(repo), rows, lazygit()))
+                let (history, files) = match limit {
+                    Some(limit) => (Some(repo.history(limit).await?), Vec::new()),
+                    None => (None, rows(&repo.changes)),
+                };
+                Ok((Arc::new(repo), history, files, lazygit()))
             },
-            |view, (repo, rows, lazygit), cx| {
+            |view, (repo, history, files, lazygit), cx| {
                 view.lazygit = lazygit;
+                if let Some(history) = history {
+                    let active = view
+                        .log
+                        .as_ref()
+                        .and_then(|l| l.history.commits.get(l.selected));
+                    let index =
+                        active.and_then(|c| history.commits.iter().position(|v| v.id == c.id));
+                    view.repo = Some(repo);
+                    if let (Some(index), Some(log)) = (index, &mut view.log)
+                        && log.details.is_some()
+                    {
+                        log.selected = index;
+                        log.history = history;
+                        view.load_patch(cx);
+                    } else {
+                        view.log = Some(Log {
+                            history,
+                            selected: 0,
+                            details: None,
+                        });
+                        view.select_commit(index.unwrap_or(0), cx);
+                    }
+                    return;
+                }
                 let selected = view
                     .current()
                     .and_then(|current| {
@@ -347,9 +406,41 @@ impl Git {
                 } else {
                     view.diff = None;
                 }
+                view.log = None;
+                view.rows = files;
                 view.repo = Some(repo);
-                view.rows = rows;
                 view.select(selected, cx);
+            },
+            cx,
+        );
+    }
+
+    fn select_commit(&mut self, index: usize, cx: &mut Context<Self>) {
+        let (Some(repo), Some(log)) = (self.repo.clone(), &mut self.log) else {
+            return;
+        };
+        log.details = None;
+        self.rows.clear();
+        self.selected = None;
+        self.diff = None;
+        let Some(commit) = log.history.commits.get(index).cloned() else {
+            return;
+        };
+        log.selected = index;
+        self.commits.scroll_to_item(index, ScrollStrategy::Nearest);
+        self.request(
+            Request::Details,
+            async move {
+                let details = repo.details(&commit).await?;
+                let rows = rows(&details.changes);
+                Ok((details, rows))
+            },
+            |view, (details, rows), cx| {
+                if let Some(log) = &mut view.log {
+                    log.details = Some(details);
+                    view.rows = rows;
+                    view.select(0, cx);
+                }
             },
             cx,
         );

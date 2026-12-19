@@ -127,8 +127,24 @@ impl Git {
                         .aria_label("Reading Git data")
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("Refreshing…"),
+                        .child(if self.width > 590. {
+                            "Refreshing…"
+                        } else {
+                            "…"
+                        }),
                 )
+            })
+            .child(if self.log.is_some() {
+                self.button("history", IconName::FileDiff, "Working changes  ⌥⌘Y", cx)
+                    .when(self.width > 450., |b| b.label("Changes"))
+            } else {
+                self.button(
+                    "history",
+                    IconName::GitCommitHorizontal,
+                    "Commit history  ⌥⌘Y",
+                    cx,
+                )
+                .when(self.width > 450., |b| b.label("History"))
             })
             .child(
                 self.button(
@@ -221,6 +237,58 @@ impl Git {
         }
     }
 
+    fn commit_row(&self, index: usize, cx: &Context<Self>) -> Option<AnyElement> {
+        let log = self.log.as_ref()?;
+        let commit = log.history.commits.get(index)?;
+        let theme = cx.theme();
+        let selected = log.selected == index;
+        let subject = if commit.subject.is_empty() {
+            "(no subject)"
+        } else {
+            &commit.subject
+        };
+        Some(
+            div()
+                .id(("git-commit", index))
+                .w_full()
+                .test_support()
+                .role(Role::Button)
+                .aria_selected(selected)
+                .aria_label(format!("{} · {subject}", &commit.id[..8]))
+                .h(px(46.))
+                .px_2()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .cursor_pointer()
+                .when(selected, |d| d.bg(theme.sidebar_accent))
+                .hover(|d| d.bg(theme.list_hover))
+                .child(div().text_sm().truncate().child(subject.to_string()))
+                .child(
+                    div()
+                        .flex()
+                        .gap_1p5()
+                        .items_center()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            div()
+                                .text_color(theme.info)
+                                .child(commit.id[..8].to_owned()),
+                        )
+                        .child(div().flex_1().truncate().child(commit.author.clone()))
+                        .child(commit.date.clone()),
+                )
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !view.loading(Request::Refresh) {
+                        view.focus.focus(window, cx);
+                        view.select_commit(index, cx);
+                    }
+                }))
+                .into_any_element(),
+        )
+    }
+
     fn file_list(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         div()
@@ -229,24 +297,66 @@ impl Git {
             .h_full()
             .min_h_0()
             .when(self.width >= 590., |d| {
-                d.w(px((self.width * 0.25).clamp(195., 295.)))
-                    .flex_shrink_0()
+                let width = if self.log.is_some() {
+                    (self.width * 0.33).clamp(240., 360.)
+                } else {
+                    (self.width * 0.25).clamp(195., 295.)
+                };
+                d.w(px(width)).flex_shrink_0()
             })
-            .when(self.width < 590., |d| d.flex_1())
+            .when(self.width < 590., |d| d.flex_1().min_w_0())
             .border_r_1()
             .border_color(theme.border)
             .bg(theme.sidebar)
-            .child(
-                bar(cx)
-                    .pl_2()
-                    .text_sm()
-                    .child(
-                        Icon::new(IconName::FileDiff)
-                            .small()
-                            .text_color(theme.muted_foreground),
+            .when_some(self.log.as_ref(), |d, log| {
+                let count = log.history.commits.len();
+                d.child(
+                    bar(cx)
+                        .pl_2()
+                        .text_sm()
+                        .child("History")
+                        .child(div().flex_1())
+                        .when(log.history.more && count < 10_000, |d| {
+                            d.child(
+                                Button::new("git-older")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Load older")
+                                    .disabled(self.loading(Request::Refresh))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.refresh_list(Some((count + 200).min(10_000)), cx);
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    uniform_list(
+                        "git-commits",
+                        count,
+                        cx.processor(|view, range: Range<usize>, _, cx| {
+                            range.filter_map(|row| view.commit_row(row, cx)).collect()
+                        }),
                     )
-                    .child("Changes"),
-            )
+                    .track_scroll(&self.commits)
+                    .w_full()
+                    .h(relative(0.47))
+                    .min_h_0(),
+                )
+                .child(div().h(px(1.)).bg(theme.border))
+            })
+            .when(self.log.is_none(), |d| {
+                d.child(
+                    bar(cx)
+                        .pl_2()
+                        .text_sm()
+                        .child(
+                            Icon::new(IconName::FileDiff)
+                                .small()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child("Changes"),
+                )
+            })
             .child(
                 uniform_list(
                     "git-files",
@@ -357,8 +467,49 @@ impl Git {
             .flex()
             .flex_col()
             .overflow_hidden();
+        if let Some(log) = &self.log
+            && let Some(commit) = log.history.commits.get(log.selected)
+            && let Some(details) = &log.details
+        {
+            let theme = cx.theme();
+            pane = pane.child(
+                div()
+                    .id(("git-message", log.selected))
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(details.message.clone())
+                    .max_h(px(100.))
+                    .flex_shrink_0()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .text_sm()
+                    .child(details.message.clone())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "{}   {}   {}   {}",
+                                &commit.id[..8],
+                                commit.author,
+                                commit.date,
+                                commit.refs
+                            )),
+                    ),
+            );
+        }
         if self.selected.is_none() {
-            return pane.child(note("Select a file to review", cx));
+            let label = if self.loading(Request::Details) {
+                "Reading commit…"
+            } else if self.log.is_some() {
+                "No changed files"
+            } else {
+                "Select a file to review"
+            };
+            return pane.child(note(label, cx));
         }
         pane = pane.child(self.patch_bar(cx));
         let Some(diff) = &self.diff else {
@@ -404,10 +555,23 @@ impl Git {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus.is_focused(window)
-            || event.keystroke.modifiers != Modifiers::default()
-            || self.loading(Request::Refresh)
+        if !self.focus.is_focused(window) || self.loading(Request::Refresh) {
+            return;
+        }
+        if let Some(log) = &self.log
+            && event.keystroke.modifiers == Modifiers::alt()
         {
+            match event.keystroke.key.as_str() {
+                "up" if log.selected > 0 => self.select_commit(log.selected - 1, cx),
+                "down" if log.selected + 1 < log.history.commits.len() => {
+                    self.select_commit(log.selected + 1, cx)
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.modifiers != Modifiers::default() {
             return;
         }
         let current = self.selected.unwrap_or_default();
@@ -436,7 +600,14 @@ impl Git {
                 cx,
             ));
         }
-        if self.changes().is_empty() {
+        if self
+            .log
+            .as_ref()
+            .is_some_and(|log| log.history.commits.is_empty())
+        {
+            return body.child(note("No commits yet", cx));
+        }
+        if self.log.is_none() && self.changes().is_empty() {
             return body.child(note("Working tree clean", cx));
         }
         let files = self.show_files();
@@ -513,6 +684,8 @@ impl Render for Git {
                         .child(div().flex_1().truncate().child(
                             if self.current().is_some_and(|c| c.area == Area::Conflict) {
                                 "Conflict preview · Accept only changes this view".into()
+                            } else if self.log.is_some() {
+                                "⌥↑ / ⌥↓  Commits       ↑ / ↓  Files".into()
                             } else {
                                 repo.root.display().to_string()
                             },
