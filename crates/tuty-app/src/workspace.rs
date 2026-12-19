@@ -22,7 +22,10 @@ use gpui_kit::{
     assets::IconName,
     component::{Icon, Sizable},
 };
-use gpui_kit::{base::Selectable, component::menu::ContextMenuExt};
+use gpui_kit::{
+    base::{InteractiveElementExt, Selectable},
+    component::menu::ContextMenuExt,
+};
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable,
@@ -1137,6 +1140,7 @@ impl WorkspaceView {
         });
         let both = name.is_some() && session.is_some();
         let title = title
+            .on_double_click(|_, window, _| window.titlebar_double_click())
             .test_support()
             .role(Role::Group)
             .flex_1()
@@ -1180,9 +1184,11 @@ impl WorkspaceView {
             })
             .child(
                 div()
+                    .id("title-drag-leading")
                     .flex_1()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_double_click(|_, window, _| window.titlebar_double_click()),
             )
             .children(toggle.then(|| {
                 let label = if sidebar.is_some() {
