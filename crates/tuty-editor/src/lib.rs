@@ -851,6 +851,10 @@ impl Render for Editor {
                     .child(tabs)
                     .children(self.error.as_ref().map(|message| {
                         div()
+                            .id("editor-error")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(message.clone())
                             .flex()
                             .items_center()
                             .px_2()

@@ -193,6 +193,11 @@ def main():
         }})
         assert closed["result"] == "layout"
         until(lambda: shown("recover-view"))
+        command("click id:inspect-view")
+        until(lambda: shown("review-view") and any("retained draft" in e["value"] for e in inputs()))
+        screenshot("draft")
+        command("key escape")
+        until(lambda: not shown("review-view") and shown("recover-view"))
         command("click id:recover-view")
         until(lambda: any(e["focused"] and "retained draft" in e["value"] for e in inputs()))
         assert not shown("recover-view")

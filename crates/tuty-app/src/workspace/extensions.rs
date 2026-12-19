@@ -5,6 +5,7 @@ use gpui_kit::{
     component::{
         Sizable, WindowExt,
         button::{Button, ButtonVariants},
+        dialog::{DialogEntrance, DialogId},
     },
     *,
 };
@@ -75,6 +76,15 @@ struct Recovery {
     workspace: WorkspaceId,
     root: PathBuf,
     extension: tuty_protocol::Extension,
+    dialog: Option<DialogId>,
+}
+
+impl Recovery {
+    fn dismiss(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(dialog) = self.dialog.take() {
+            window.close_dialog_by_id(dialog, cx);
+        }
+    }
 }
 
 pub(super) struct Instance {
@@ -182,6 +192,9 @@ impl WorkspaceView {
         self.extensions.retain(|id, instance| {
             if layout.surface(*id).is_none() {
                 if closed_here.contains(id) || !instance.content.needs_confirmation(cx) {
+                    if let Some(recovery) = &mut instance.recovery {
+                        recovery.dismiss(window, cx);
+                    }
                     return false;
                 }
                 if instance.recovery.is_none()
@@ -198,10 +211,15 @@ impl WorkspaceView {
                         workspace: owner.id,
                         root: owner.root.clone(),
                         extension: extension.clone(),
+                        dialog: None,
                     });
                 }
             }
-            let shown = visible.is_some_and(|tab| tab.surfaces().any(|s| s == *id));
+            let shown = visible.is_some_and(|tab| tab.surfaces().any(|s| s == *id))
+                || instance
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|r| r.dialog.is_some());
             if instance.visible != shown {
                 instance.visible = shown;
                 instance.content.visible(shown, cx);
@@ -229,7 +247,9 @@ impl WorkspaceView {
             if let Some(old) = retained
                 && let Some(mut view) = self.extensions.remove(&old)
             {
-                view.recovery = None;
+                if let Some(mut recovery) = view.recovery.take() {
+                    recovery.dismiss(window, cx);
+                }
                 view.visible = true;
                 view.content.visible(true, cx);
                 self.extensions.insert(id, view);
@@ -281,39 +301,106 @@ impl WorkspaceView {
                         }))
                 }))
                 .child(
-                    Button::new("review-view")
+                    Button::new("inspect-view")
                         .small()
                         .ghost()
-                        .label("Save or discard…")
+                        .label("Review changes…")
                         .on_click(cx.listener(move |host, _, window, cx| {
-                            if host.confirming {
-                                return;
-                            }
-                            let Some(view) =
-                                host.extensions.get(&id).filter(|v| v.recovery.is_some())
-                            else {
-                                return;
-                            };
-                            host.confirming = true;
-                            let decision = view.content.prepare_close(window, cx);
-                            cx.spawn(async move |host, cx| {
-                                let close = decision.await;
-                                let _ = host.update(cx, |v, cx| {
-                                    v.confirming = false;
-                                    if close
-                                        && v.extensions
-                                            .get(&id)
-                                            .is_some_and(|e| e.recovery.is_some())
-                                    {
-                                        v.extensions.remove(&id);
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                            .detach();
+                            host.inspect_draft(id, window, cx);
                         })),
                 ),
         )
+    }
+
+    /// The original workspace may no longer exist. Present the live editor
+    /// locally so a failed save leaves the error and the editable text together.
+    fn inspect_draft(&mut self, id: SurfaceId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirming || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(instance) = self.extensions.get_mut(&id) else {
+            return;
+        };
+        let Some(recovery) = &mut instance.recovery else {
+            return;
+        };
+        let title = format!("Unsaved changes · {}", recovery.root.display());
+        let content = instance.content.view();
+        let host = cx.weak_entity();
+        recovery.dialog = Some(window.open_dialog(cx, move |dialog, window, _| {
+            let close = host.clone();
+            let review = host.clone();
+            let size = window.viewport_size();
+            dialog
+                .title(div().truncate().child(title.clone()))
+                .width((size.width - px(64.)).clamp(px(240.), px(1100.)))
+                .margin_top(px(24.))
+                .overlay_closable(false)
+                .entrance(DialogEntrance::None)
+                .on_close(move |_, window, cx| {
+                    let close = close.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = close.update(cx, |host, cx| {
+                            if let Some(instance) = host.extensions.get_mut(&id)
+                                && let Some(recovery) = &mut instance.recovery
+                            {
+                                recovery.dialog = None;
+                                instance.visible = false;
+                                instance.content.visible(false, cx);
+                            }
+                            if !window.has_active_dialog(cx) {
+                                host.restore_focus(window, cx);
+                            }
+                        });
+                    });
+                })
+                .child(
+                    div()
+                        .h((size.height - px(184.)).max(px(100.)))
+                        .child(content.clone()),
+                )
+                .footer(
+                    Button::new("review-view")
+                        .label("Save or discard…")
+                        .on_click(move |_, window, cx| {
+                            let _ =
+                                review.update(cx, |host, cx| host.resolve_draft(id, window, cx));
+                        }),
+                )
+        }));
+        instance.visible = true;
+        instance.content.visible(true, cx);
+        instance.focus(window, cx);
+    }
+
+    fn resolve_draft(&mut self, id: SurfaceId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirming {
+            return;
+        }
+        let Some(view) = self.extensions.get(&id).filter(|v| v.recovery.is_some()) else {
+            return;
+        };
+        self.confirming = true;
+        let decision = view.content.prepare_close(window, cx);
+        cx.spawn_in(window, async move |host, cx| {
+            let close = decision.await;
+            let _ = host.update_in(cx, |v, window, cx| {
+                v.confirming = false;
+                if let Some(instance) = v.extensions.get_mut(&id)
+                    && let Some(recovery) = &mut instance.recovery
+                {
+                    if close {
+                        recovery.dismiss(window, cx);
+                        v.extensions.remove(&id);
+                        v.restore_focus(window, cx);
+                    } else if recovery.dialog.is_some() {
+                        instance.focus(window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_extension<T: Extension>(
@@ -679,6 +766,57 @@ mod tests {
                     v.needs_confirmation(cx),
                     "Another window cannot discard our edits"
                 );
+                // The other client can remove the workspace too. A conflict
+                // must leave the local text visible and available for copying.
+                v.apply(
+                    Update {
+                        layout: Some(Layout {
+                            tree: Tree::default(),
+                            surfaces: vec![],
+                            ..layout.clone()
+                        }),
+                        ..Update::default()
+                    },
+                    w,
+                    cx,
+                );
+            });
+            std::fs::write(&file, "edited elsewhere").unwrap();
+            w.render_frame(cx);
+            assert!(w.try_find("recover-view").is_none());
+            w.click("inspect-view", cx);
+            w.render_frame(cx);
+            w.click("review-view", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Save");
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited elsewhere");
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            use gpui_kit::component::WindowExt;
+            assert!(
+                w.try_find("project-editor").is_some(),
+                "the local draft is inaccessible"
+            );
+            assert!(
+                w.find("editor-error")
+                    .label()
+                    .unwrap()
+                    .contains("changed on disk")
+            );
+            w.press("cmd-a", cx);
+            w.press("cmd-c", cx);
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("changedoriginal")
+            );
+            std::fs::write(&file, "original").unwrap();
+            host.update(cx, |v, cx| {
                 let mut reopened = layout.clone();
                 let new_id = SurfaceId::new();
                 reopened.surfaces[0].id = new_id;
@@ -692,6 +830,10 @@ mod tests {
                     },
                     w,
                     cx,
+                );
+                assert!(
+                    !w.has_active_dialog(cx),
+                    "reattachment dismisses the recovery dialog"
                 );
                 assert!(v.extensions[&new_id].content.available("save", cx));
                 assert!(v.needs_confirmation(cx));
