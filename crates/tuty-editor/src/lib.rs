@@ -69,6 +69,18 @@ impl Buffer {
     fn modified(&self) -> bool {
         self.committed != self.saved || self.endings != self.source.endings
     }
+
+    fn finish_cancellation(&self, window: &mut Window, cx: &mut App) {
+        // GPUI Kit 1.0 clears the marked range when preedit becomes empty,
+        // but may still hold an unreported deletion of the original selection.
+        // Ask the input to flush its pending change through InputEditsEvent.
+        // A cancelled preedit can only shorten the document or leave it intact.
+        let state = self.input.read(cx);
+        if !state.is_composing() && state.text().len() < self.committed.len() {
+            self.input
+                .update(cx, |state, cx| state.unmark_text(window, cx));
+        }
+    }
 }
 
 enum Document {
@@ -265,6 +277,7 @@ impl Extension for Editor {
                 if let Some(buffer) = self.current() {
                     // InputEditsEvent can still be queued when a shortcut follows
                     // an edit in the same dispatch. Snapshot both after that event.
+                    buffer.finish_cancellation(window, cx);
                     let id = buffer.input.entity_id();
                     cx.defer_in(window, move |editor, _, cx| editor.save(id, cx).detach());
                 }
@@ -424,7 +437,17 @@ impl Editor {
                 }
             }
         });
-        let cursor = cx.observe(&input, |_, _, cx| cx.notify());
+        let cursor = cx.observe_in(&input, window, |view, input, window, cx| {
+            if let Some(buffer) = view
+                .documents
+                .iter()
+                .filter_map(Document::buffer)
+                .find(|b| b.input == input)
+            {
+                buffer.finish_cancellation(window, cx);
+            }
+            cx.notify();
+        });
         self.documents.push(Document::Text(Box::new(Buffer {
             markdown: None,
             endings: source.endings.clone(),
@@ -942,16 +965,43 @@ mod tests {
         test::TestWindowExt,
     };
 
+    enum Finish {
+        Unmark,
+        Replace,
+        Clear,
+        ClearAndSave,
+    }
+
     #[gpui_kit::test]
     fn composition_replacing_a_newline_preserves_its_neighbors_and_undo(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        check_composition(cx, "first\r\nsecond\nlast", 0..6, "ésecond\nlast", false);
+        check_composition(
+            cx,
+            "first\r\nsecond\nlast",
+            0..6,
+            "ésecond\nlast",
+            Finish::Unmark,
+        );
+        check_composition(
+            cx,
+            "first\r\nsecond\nlast",
+            0..6,
+            "second\nlast",
+            Finish::Clear,
+        );
+        check_composition(
+            cx,
+            "same\r\nsame\nlast",
+            5..10,
+            "same\r\nlast",
+            Finish::ClearAndSave,
+        );
         check_composition(
             cx,
             "🦀\nsame\r\nsame\nlast\r\n",
             3..8,
             "🦀\nésame\nlast\r\n",
-            true,
+            Finish::Replace,
         );
     }
 
@@ -960,7 +1010,7 @@ mod tests {
         original: &str,
         range: std::ops::Range<usize>,
         changed: &str,
-        replace: bool,
+        finish: Finish,
     ) {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("notes.txt");
@@ -984,19 +1034,38 @@ mod tests {
             input.update(cx, |input, cx| {
                 input.replace_and_mark_text_in_range(
                     Some(range),
-                    if replace { "e" } else { "é" },
+                    if matches!(finish, Finish::Replace) {
+                        "e"
+                    } else {
+                        "é"
+                    },
                     Some(1..1),
                     w,
                     cx,
                 );
-                if replace {
-                    input.replace_text_in_range(None, "é", w, cx);
-                } else {
-                    input.unmark_text(w, cx);
+                match finish {
+                    Finish::Unmark => input.unmark_text(w, cx),
+                    Finish::Replace => input.replace_text_in_range(None, "é", w, cx),
+                    Finish::Clear | Finish::ClearAndSave => {
+                        input.replace_and_mark_text_in_range(None, "", None, w, cx)
+                    }
                 }
             });
+            if matches!(finish, Finish::ClearAndSave) {
+                editor.update(cx, |v, cx| v.handle(Intent::Command("save"), w, cx));
+            }
         })
         .unwrap();
+        cx.run_until_parked();
+        if matches!(finish, Finish::ClearAndSave) {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        } else {
+            cx.update(|cx| {
+                let view = editor.read(cx);
+                assert!(view.available("save", cx));
+                assert!(view.needs_confirmation(cx));
+            });
+        }
         for (key, expected) in [
             (None, changed),
             (Some("cmd-z"), original),
