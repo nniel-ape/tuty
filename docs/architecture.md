@@ -27,6 +27,8 @@ These names describe responsibilities. The final crate graph is open.
 
 The server records placement and restorable metadata. The GUI owns live view objects and reports changes to restorable layout and focus. Moving a view preserves its in-memory state. GUI restart guarantees apply to terminal sessions. Editor and LSP processes may stop with the GUI. Recovery of unsaved buffers after a crash is outside this guarantee.
 
+On macOS, a system quit request and **⌘Q** use the same close flow. A canceled prompt retains the window and its language servers. Once the window closes, Tuty drains pending settings writes and waits for language servers, including those retiring after a restart. Shell sessions remain on the server. GPUI 0.3 exposes only a late quit notification, so the app adds the optional `applicationShouldTerminate:` method to the GPUI delegate before launch. Revisit this bridge when upgrading GPUI. Forced termination cannot run the close flow.
+
 ## Command palette
 
 The palette is a window-level search field available from any surface, including the workspace overlay. One query searches built-in actions, extension commands, user commands, workspaces and tabs across workspaces. For example, typing `build` can find a tab named Build in another project and a user command named Build release.

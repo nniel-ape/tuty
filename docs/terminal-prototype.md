@@ -31,7 +31,7 @@ After building with the UI driver, run `python3 -B scripts/lsp_smoke.py` with `g
 
 Run `python3 -B scripts/lsp_smoke.py --many` to open 65 Go files, restart gopls and follow a definition from the first file to an unsaved declaration in the last one. The test then saves the change, closes each file and checks that the process exits.
 
-Run `python3 -B scripts/lsp_smoke.py --lifecycle` to hold an F12 answer across a restart. The previous server's result must be ignored and the replacement's answer must open the target. An isolated test server also delays or withholds its shutdown response. Tuty waits for a clean exit and bounds the wait for a stalled process.
+Run `python3 -B scripts/lsp_smoke.py --lifecycle` to hold an F12 answer across a restart. The previous server's result must be ignored and the replacement's answer must open the target. An isolated test server also delays or withholds its shutdown response. Tuty waits for a clean exit and bounds the wait for a stalled process. On macOS the script also requests system termination by PID for the test window. It cancels with a dirty file, saves, retries and verifies both the protocol exchange and process exit. Hidden driver windows use the in-window GPUI prompt so the test cannot open a sheet on the desktop.
 
 Run the native smoke from a macOS desktop session with Vim, htop and Python 3 installed:
 
