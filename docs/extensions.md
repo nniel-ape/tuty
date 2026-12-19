@@ -44,7 +44,7 @@ The editor uses the native GPUI Kit 1.0.0 component (Apache-2.0) on the same GPU
 
 ## Git
 
-**⌥⌘G** opens `tuty-git`, a separate native extension for the working tree containing the workspace root. Changes on disk and changes in the index have separate rows. Files with conflicts have their own group. Use trusted repositories. Tuty uses the Git executable on the GUI's PATH with your Git configuration, hooks and credential helpers. Commands run on a worker with terminal prompts disabled. A read has a 20 second deadline, a write has 120 seconds. Each read is limited to 8 MiB and a single patch to 50,000 lines.
+**⌥⌘G** opens `tuty-git`, a separate native extension for the working tree containing the workspace root. Changes on disk and changes in the index have separate rows. Files with conflicts have their own group. Use trusted repositories. Tuty uses the Git executable on the GUI's PATH with your Git configuration, hooks and credential helpers. Commands run on a worker with terminal prompts disabled. A read has a 20 second deadline, each write command has a five-minute deadline. Each read is limited to 8 MiB and a single patch to 50,000 lines.
 
 | Task | Control |
 | --- | --- |
@@ -53,9 +53,11 @@ The editor uses the native GPUI Kit 1.0.0 component (Apache-2.0) on the same GPU
 | Switch between unified and split views | **⇧⌘D**. Use the diff toolbar for full context or line wrapping |
 | Open the working file | **⌘Enter** opens the file. Command-click or double-click a line to jump there. For staged changes, Tuty maps the selected line through any unstaged edits |
 
-Stage and Unstage operate on individual index entries, including both sides of a rename. Resolve conflicts in external tools. A commit reserves the worktree's `index.lock` and rechecks the staged paths, object IDs and modes before running Git. A concurrent writer sees a busy index. Git hooks operate on the reserved copy. A successful commit publishes that index. If a hook rejects the commit, the original index stays in place. Hook edits to working files can remain on disk.
+In **Changes**, select a file and choose **Stage** or **Unstage**. A rename affects both paths. Use Lazygit or Git to stage an embedded repository. **Commit…** opens a message field for **Commit staged**. Tuty rechecks the branch, HEAD and staged object IDs and modes before running standard Git. If it detects a change, it refreshes the panel and keeps the message. An external Git process can still change state after this check. Git hooks run with the normal index.
 
-Switch and Pull refuse to overwrite ignored files. Pull fetches the configured upstream and permits only a fast-forward, with no automatic stash. Push targets a single branch without force, automatic tag publication or submodule pushes.
+**Pull** fetches the configured upstream and permits only a fast-forward, with no automatic stash and protection for ignored files. **Push** sends the current branch to the displayed upstream, with force, automatic tags and submodule pushes disabled. Use **Lazygit** for an interactive login, first publication, branch switching or conflict resolution.
+
+Tuty runs one write at a time per repository across app processes and linked worktrees. It coordinates writes through an advisory file lock in the common Git directory. An accepted write runs to completion after its view closes. Normal app exit waits for accepted writes. Active views refresh after it completes. On a rejected commit, the submitted message can be recovered by reopening **Commit…** in the same app process. Check the refreshed status and Git diagnostics before retrying a failed or interrupted operation.
 
 ## Future extension runtimes
 
