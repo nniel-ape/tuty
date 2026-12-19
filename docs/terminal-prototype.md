@@ -27,9 +27,11 @@ The GPUI test platform supplies an isolated clipboard. The test copies a termina
 
 The native [editor](extensions.md#editor) uses GPUI Kit on the same GPUI revision. The headless large-file test renders a 100,000-line buffer, moves the cursor to the end and inserts Unicode through GPUI key input. The native extension scenario moves a selected unsaved range between placements, edits and saves it, and follows a terminal link into the same editor. It also checks project search, Markdown scrolling, rotated PDF pages and image zoom.
 
-After building with the UI driver, run `python3 -B scripts/lsp_smoke.py` with `gopls` and `rust-analyzer` available. The script creates disposable Go and Rust projects in directories with parentheses. It checks diagnostics, symbol popovers, edits, saving and cross-file definitions after a non-BMP character. A stdio observer records method names and process exit codes. The test verifies a shared process, restart, the final shutdown and exit handshake, and editing with a missing server.
+After building with the UI driver, run `python3 -B scripts/lsp_smoke.py` with `gopls` and `rust-analyzer` available. The script creates disposable Go and Rust projects in directories with parentheses. It checks diagnostics, symbol popovers, edits, saving and cross-file definitions after a non-BMP character. A stdio observer records method names and process exit codes. The test verifies a shared process, restart, the shutdown and exit handshake on both last file close and **⌘Q**, and editing with a missing server.
 
 Run `python3 -B scripts/lsp_smoke.py --many` to open 65 Go files, restart gopls and follow a definition from the first file to an unsaved declaration in the last one. The test then saves the change, closes each file and checks that the process exits.
+
+Run `python3 -B scripts/lsp_smoke.py --lifecycle` to hold an F12 answer across a restart. The previous server's result must be ignored and the replacement's answer must open the target. An isolated test server also delays or withholds its shutdown response. Tuty waits for a clean exit and bounds the wait for a stalled process.
 
 Run the native smoke from a macOS desktop session with Vim, htop and Python 3 installed:
 
