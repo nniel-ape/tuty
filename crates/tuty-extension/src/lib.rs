@@ -28,6 +28,7 @@ pub enum Event {
     OpenTerminal {
         name: &'static str,
         program: String,
+        args: Vec<String>,
     },
     StatusChanged,
 }

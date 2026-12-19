@@ -15,6 +15,18 @@ use std::{env, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
 use tuty_extension::{Command, Event, Extension, Intent};
 use worker::Worker;
 
+// Both the viewer and the terminal tool must discover Git state from the
+// workspace, even if the GUI or session server was started in a Git hook.
+const REPOSITORY_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+];
+
 // Finder's PATH may omit Homebrew. Keep lookup off the UI thread and never
 // resolve an executable against a repository-relative PATH entry.
 fn lazygit() -> Option<String> {
@@ -227,9 +239,17 @@ impl Extension for Git {
             "lazygit" => {
                 if let Some(program) = &self.lazygit {
                     self.focus.focus(window, cx);
+                    // The server owns the child's environment. Clear these
+                    // variables at exec time without invoking a shell.
+                    let mut args: Vec<_> = REPOSITORY_ENV
+                        .iter()
+                        .flat_map(|&name| ["-u".to_owned(), name.to_owned()])
+                        .collect();
+                    args.push(program.clone());
                     cx.emit(Event::OpenTerminal {
                         name: "Lazygit",
-                        program: program.clone(),
+                        program: "/usr/bin/env".into(),
+                        args,
                     });
                 } else {
                     self.error = Some(

@@ -101,11 +101,18 @@ def lazygit_workflow(root, wire, window):
     def contains(text):
         return text in wire.request("session_text", {"id": session, "scroll_offset": 0})["value"]
 
-    until(lambda: shown("terminal") and contains("notes") and contains("main") and contains("local change"))
+    until(lambda: shown("terminal") and contains("main") and
+          (contains("local change") or contains("wrong project")))
     command("frame 3")
     command(f"screenshot {root / 'lazygit'}.png")
     command("key 2 space")
-    until(lambda: git(local, "diff", "--cached", "--name-only") == "notes")
+    def staged(repo):
+        return git(repo, "diff", "--cached", "--name-only")
+
+    unrelated = root / "Project"
+    until(lambda: staged(local) or staged(unrelated))
+    assert not staged(unrelated), "Lazygit staged a file in the server's inherited repository"
+    assert staged(local) == "notes"
     command("key space")
     until(lambda: git(local, "diff", "--cached", "--name-only") == "")
     command("key space")
@@ -151,14 +158,24 @@ def main():
     os.environ.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                       GIT_ALLOW_PROTOCOL="file", XDG_CONFIG_HOME=str(root / "config"),
                       XDG_STATE_HOME=str(root / "state"), XDG_CACHE_HOME=str(root / "cache"))
-    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "LG_CONFIG_FILE"):
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "LG_CONFIG_FILE"):
         os.environ.pop(name, None)
+    server_env = os.environ.copy()
     if args.lazygit:
+        # A server started from a Git hook may inherit a different repository.
+        setup(project)
+        (project / "different.txt").write_text("original\n")
+        git(project, "add", "different.txt")
+        git(project, "commit", "-qm", "Unrelated project")
+        (project / "different.txt").write_text("wrong project\n")
+        server_env.update(GIT_DIR=str(project / ".git"), GIT_WORK_TREE=str(project),
+                          GIT_INDEX_FILE=str(project / ".git/index"))
         config = root / "config/lazygit"
         config.mkdir(parents=True)
         (config / "config.yml").write_text(
             "git:\n  autoFetch: false\nupdate:\n  method: never\ndisableStartupPopups: true\n")
-    server = subprocess.Popen([BIN / "tuty-server", "--socket", sock])
+    server = subprocess.Popen([BIN / "tuty-server", "--socket", sock], env=server_env)
     window = wire = None
     try:
         until(sock.exists)

@@ -162,13 +162,17 @@ fn create<T: Extension>(
                 window,
                 cx,
             ),
-            Event::OpenTerminal { name, program } => host.navigate(
+            Event::OpenTerminal {
+                name,
+                program,
+                args,
+            } => host.navigate(
                 Request::Launch(Launch {
                     workspace,
                     placement: Placement::Tab,
                     name: Some((*name).into()),
                     program: Some(program.clone()),
-                    args: Vec::new(),
+                    args: args.clone(),
                 }),
                 window,
                 cx,
