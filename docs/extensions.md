@@ -20,7 +20,7 @@ Create an instance once, then show, focus, blur, hide or move it as needed. On c
 
 ## Editor
 
-The application registers `tuty-editor` through the `tuty-extension` host contract. The server persists the surface and its placement. Open documents, selections, previews and language services belong to the live GUI. Save edits before restarting the app.
+The application registers `tuty-editor` through the `tuty-extension` host contract. The server persists the surface and its placement. Open documents, selections, previews and language services belong to the live GUI. Save edits before restarting the app. A checked close asks about unsaved files before stopping a sibling session. If a different window closes the editor, choose **Reopen** to recover the local view or **Save or discard…** to review those changes. Unchecked terminal close commands cannot remove a native surface.
 
 | Task | Control |
 | --- | --- |
@@ -34,9 +34,9 @@ The application registers `tuty-editor` through the `tuty-extension` host contra
 | Review diagnostics | Click the language server in the status bar or press **⇧⌘M** in a source file. **F8** and **⇧F8** cycle through diagnostics |
 | Restart a language server | Use **Restart language server** in the palette or click its offline indicator |
 
-Workspace terminals recognize local paths, line and column suffixes, GitHub line anchors and OSC 8 links. Command-click opens a file in the existing editor. Relative paths use the terminal directory first, then the project root. Web links open in the browser. The built-in handlers do not execute shell commands.
+Workspace terminals recognize local paths, line and column suffixes, GitHub line anchors and OSC 8 links. Command-click opens a file in the existing editor. For plain relative paths the server samples the shell's working directory when it reads the output. That directory follows the text through scrolling and reflow. A command that switches directories several times in one read or changes directory only in a child can still need an absolute path or a file URL. The workspace root is the last lookup location. Web links open in the browser. The built-in handlers do not execute shell commands.
 
-The editor reads UTF-8 files up to 32 MiB. Saving uses a temporary file beside the original, preserves the executable bit, UTF-8 BOM and CRLF convention, and checks for external edits before replacing the file. On a conflict, copy unsaved changes before reopening.
+The editor reads UTF-8 files up to 32 MiB. Saving uses a temporary file beside the original, preserves the executable bit, UTF-8 BOM and existing line endings, including mixed CRLF and LF, and checks for external edits before replacing the file. On a conflict, copy unsaved changes before reopening.
 
 For language services, install `rust-analyzer` for the project's Rust toolchain or `gopls` for Go. Tuty starts the appropriate executable over stdio when opening a source file inside a Cargo or Go project. It checks manifests within the workspace root and shares a server across open project files. Use trusted workspaces, as language servers can invoke project build tools. Both servers are optional. Missing servers leave ordinary editing and syntax highlighting available. Tuty extends the inherited PATH with common Cargo, Go and Homebrew binary directories. Set `TUTY_RUST_ANALYZER` or `TUTY_GOPLS` in the GUI environment to select an executable.
 
