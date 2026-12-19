@@ -68,6 +68,12 @@ pub(super) enum Replay {
     Redo,
 }
 
+struct RowShift {
+    before: usize,
+    after: usize,
+    keep_start: bool,
+}
+
 /// Mirror just the newline tokens removed by editor transactions. The input
 /// replays their edits in reverse for undo and forward for redo. The text and
 /// the transaction boundaries stay entirely with the editor.
@@ -78,7 +84,7 @@ pub(super) struct LineHistory {
     undone: String,
     // Row boundaries moved since the on-disk snapshot. A save can finish
     // while the user is still editing, so it only consumes its own prefix.
-    shifts: Vec<(usize, usize)>,
+    shifts: Vec<RowShift>,
     saving_through: usize,
 }
 
@@ -112,20 +118,28 @@ impl LineHistory {
         if old_end != new_end {
             // Inserting a newline midway through a line leaves the start of
             // that line in place. Inserting at column zero shifts it too.
-            let keep_start =
-                usize::from(!whole && old_end < new_end && edit.old_end_position.column > 0);
-            self.shift(old_end + keep_start, new_end + keep_start);
+            let keep_start = !whole && old_end < new_end && edit.old_end_position.column > 0;
+            self.shift(old_end, new_end, keep_start);
         }
         self.edit(endings, start, old_end, new_end);
     }
 
-    fn shift(&mut self, from: usize, to: usize) {
-        // Undoing a deletion restores all the original rows. Do not fold a
-        // change into an earlier edit already captured by an in-flight save.
-        if self.shifts.len() > self.saving_through && self.shifts.last() == Some(&(to, from)) {
+    fn shift(&mut self, before: usize, after: usize, keep_start: bool) {
+        // Compare the actual edit boundaries. The insertion bias only applies
+        // when projecting a cursor, never when matching an inverse edit.
+        if self.shifts.len() > self.saving_through
+            && self
+                .shifts
+                .last()
+                .is_some_and(|s| s.before == after && s.after == before)
+        {
             self.shifts.pop();
         } else {
-            self.shifts.push((from, to));
+            self.shifts.push(RowShift {
+                before,
+                after,
+                keep_start,
+            });
         }
     }
 
@@ -147,11 +161,13 @@ impl LineHistory {
     /// Convert a zero-based disk row to its current buffer row. Deleted
     /// sections resolve to the nearest surviving row at the edit boundary.
     pub fn buffer_row(&self, row: usize) -> usize {
-        self.shifts.iter().fold(row, |row, &(before, after)| {
-            if row >= before {
-                after + (row - before)
+        self.shifts.iter().fold(row, |row, shift| {
+            if row == shift.before && shift.keep_start {
+                row
+            } else if row >= shift.before {
+                shift.after + (row - shift.before)
             } else {
-                row.min(after)
+                row.min(shift.after)
             }
         })
     }
@@ -235,7 +251,7 @@ pub(super) struct Source {
     pub endings: Endings,
     pub project: Option<super::lsp::Project>,
     /// Exact bytes last observed on disk, including the BOM and line endings.
-    original: Arc<str>,
+    pub(super) original: Arc<str>,
 }
 
 impl Source {
@@ -348,13 +364,14 @@ mod tests {
     #[test]
     fn disk_locations_follow_inserts_deletions_and_in_flight_saves() {
         let mut history = LineHistory::default();
-        history.shift(0, 3);
+        history.shift(0, 3, false);
         assert_eq!(history.buffer_row(2), 5);
-        history.shift(5, 3);
-        history.shift(3, 5);
+        history.shift(5, 3, false);
+        history.shift(3, 5, true);
         assert_eq!(history.buffer_row(0), 3);
+        assert_eq!(history.buffer_row(1), 4);
         history.begin_save();
-        history.shift(5, 3);
+        history.shift(5, 3, false);
         assert_eq!(history.buffer_row(2), 3);
         assert_eq!(history.buffer_row(3), 4);
         history.finish_save(true);

@@ -70,6 +70,24 @@ impl Buffer {
         self.committed != self.saved || self.endings != self.source.endings
     }
 
+    fn can_reload(&self, cx: &App) -> bool {
+        let state = self.input.read(cx);
+        !self.dirty && !self.saving && !state.is_composing() && state.text() == &self.saved
+    }
+
+    fn reload(&mut self, source: Source, window: &mut Window, cx: &mut Context<Editor>) {
+        self.input
+            .update(cx, |state, cx| state.set_value(source.text(), window, cx));
+        self.saved = self.input.read(cx).text().clone();
+        self.committed = self.saved.clone();
+        self.line_history = LineHistory::default();
+        self.endings = source.endings.clone();
+        self.source = source;
+        if let Some(binding) = &mut self.lsp {
+            binding.change(&self.input, &self.committed, false, cx);
+        }
+    }
+
     fn finish_cancellation(&self, window: &mut Window, cx: &mut App) {
         // GPUI Kit 1.0 clears the marked range when preedit becomes empty,
         // but may still hold an unreported deletion of the original selection.
@@ -351,9 +369,18 @@ impl Editor {
         let position = definition
             .map(Target::Utf16)
             .or_else(|| position.map(|(line, column)| Target::Point(line, column)));
+        let mut previous = None;
         if let Some(index) = self.documents.iter().position(|doc| doc.path() == path) {
-            self.select(index, position, window, cx);
-            return;
+            // A Git or search result refers to disk. Language servers already
+            // use the editor's live buffer, including unsaved edits.
+            if matches!(position, Some(Target::Point(..)))
+                && let Some(buffer) = self.documents[index].buffer().filter(|b| b.can_reload(cx))
+            {
+                previous = Some(buffer.source.original.clone());
+            } else {
+                self.select(index, position, window, cx);
+                return;
+            }
         }
         let root = self.root.clone();
         let job = cx.background_executor().spawn(async move {
@@ -375,19 +402,28 @@ impl Editor {
                 view.loading = None;
                 match loaded {
                     Ok((path, source)) => {
-                        let index = view
-                            .documents
-                            .iter()
-                            .position(|d| d.path() == path)
-                            .unwrap_or_else(|| {
-                                if let Some(source) = source {
-                                    view.add(source, window, cx)
-                                } else {
-                                    let preview = cx.new(|cx| Preview::new(path.clone(), cx));
-                                    view.documents.push(Document::Media(path, preview));
-                                    view.documents.len() - 1
+                        let index =
+                            if let Some(i) = view.documents.iter().position(|d| d.path() == path) {
+                                // Never replace edits or a newer save made during the read.
+                                if let Some(source) = source
+                                    && matches!(position, Some(Target::Point(..)))
+                                    && let Some(buffer) = view.documents[i].buffer_mut()
+                                    && buffer.can_reload(cx)
+                                    && previous.as_ref().is_none_or(|old| {
+                                        std::sync::Arc::ptr_eq(old, &buffer.source.original)
+                                    })
+                                    && source.original != buffer.source.original
+                                {
+                                    buffer.reload(source, window, cx);
                                 }
-                            });
+                                i
+                            } else if let Some(source) = source {
+                                view.add(source, window, cx)
+                            } else {
+                                let preview = cx.new(|cx| Preview::new(path.clone(), cx));
+                                view.documents.push(Document::Media(path, preview));
+                                view.documents.len() - 1
+                            };
                         view.select(index, position, window, cx);
                     }
                     Err(e) => view.error = Some(format!("{e:#}")),

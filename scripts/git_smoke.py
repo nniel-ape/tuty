@@ -210,7 +210,7 @@ def main():
         staged = original.replace("Hello", "Welcome")
         source.write_text(staged)
         git(project, "add", "src")
-        working = "// Local revision\n" + staged
+        working = "// Local revision\n" + staged + "// end\n// tail\n"
         source.write_text(working)
         (project / "todo.md").write_text("# Tasks\n\n" + "".join(f"- Task {i}\n" for i in range(120)))
         command("key cmd-r")
@@ -278,6 +278,36 @@ def main():
         command(f"click {x} {y} mods=cmd")
 
         until(lambda: shown("project-editor") and any(e["focused"] and e["value"] == working for e in inputs()))
+        command("key cmd-down")
+        command("type delay=2 DRAFT")
+        until(lambda: any(e["value"] == working + "DRAFT" for e in inputs()))
+        command("key cmd-up down cmd-right shift-down shift-down shift-down backspace")
+        until(lambda: any(e["value"].count("\n") == working.count("\n") - 3 for e in inputs()))
+        command("key cmd-z")
+        until(lambda: any(e["value"] == working + "DRAFT" for e in inputs()))
+        command("key cmd-alt-g")
+        until(lambda: shown("git-diff") and not shown("git-loading"))
+        command(f"click {x} {y} mods=cmd")
+        until(lambda: any(e["focused"] and e["value"] == working + "DRAFT" for e in inputs()))
+        command("type delay=2 REPLAY")
+        after_undo = until(lambda: next((e["value"] for e in inputs() if "REPLAY" in e["value"]), None))
+        if after_undo != working.replace('    "Welcome"', 'REPLAY    "Welcome"') + "DRAFT":
+            regressions.append(f"Jump after partial undo: {after_undo!r}")
+        command("key cmd-z cmd-down cmd-shift-left backspace")
+        until(lambda: any(e["value"] == working for e in inputs()))
+
+        working = "// external\n" * 5 + working
+        source.write_text(working)
+        command("key cmd-alt-g")
+        until(lambda: shown("git-diff") and not shown("git-loading"))
+        command(f"click {x} {y} mods=cmd")
+        until(lambda: any(e["focused"] and e["value"] == working for e in inputs()))
+        command("type delay=2 RELOADED")
+        until(lambda: any(e["value"] == working.replace('    "Welcome"', 'RELOADED    "Welcome"')
+                          for e in inputs()))
+        command("key cmd-z")
+        until(lambda: any(e["value"] == working for e in inputs()))
+        print("Checked line targets after partial undo and an external edit to a clean document.")
         command("key cmd-up enter enter enter")
         modified = "\n\n\n" + working
         until(lambda: any(e["value"] == modified for e in inputs()))
