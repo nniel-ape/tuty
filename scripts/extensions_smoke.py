@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from smoke import BIN, Window, Wire, until
+from smoke import AppProcess, BIN, Window, Wire, until
 
 
 def pdf_fixture():
@@ -43,7 +43,7 @@ def main():
     )
     (project / "pages.pdf").write_bytes(pdf_fixture())
     socket = root / "control.sock"
-    server = subprocess.Popen([BIN / "tuty-server", "--socket", socket])
+    server = AppProcess(socket)
     window = wire = None
     try:
         until(socket.exists)
@@ -267,7 +267,7 @@ def main():
         raise
     finally:
         if window:
-            window.close(force=True)
+            window.disconnect()
         if wire:
             wire.close()
         server.terminate()

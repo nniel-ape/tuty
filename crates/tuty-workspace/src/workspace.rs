@@ -16,12 +16,14 @@ use tuty_protocol::{
 pub(super) struct Model {
     tree: Tree,
     surfaces: BTreeMap<SurfaceId, Surface>,
+    #[serde(default)]
+    pending_close: Vec<SessionId>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 struct Surface {
     directory: PathBuf,
     extension: Option<Extension>,
-    #[serde(skip)]
+    #[serde(default)]
     session: Option<SessionId>,
 }
 
@@ -39,6 +41,34 @@ impl Store {
         };
         Ok(Self { path, model })
     }
+    pub fn pending_close(&self) -> &[SessionId] {
+        &self.model.pending_close
+    }
+
+    pub fn finish_close(&mut self, completed: &[SessionId]) -> Result<()> {
+        if completed.is_empty() {
+            return Ok(());
+        }
+        let mut next = self.model.clone();
+        next.pending_close.retain(|id| !completed.contains(id));
+        self.commit(next)
+    }
+
+    pub fn reconcile(&mut self, exists: impl Fn(SessionId) -> bool) -> Result<()> {
+        let mut next = self.model.clone();
+        let mut changed = false;
+        for surface in next.surfaces.values_mut() {
+            if surface.session.is_some_and(|id| !exists(id)) {
+                surface.session = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.commit(next)?;
+        }
+        Ok(())
+    }
+
     pub fn checkpoint_directories(
         &mut self,
         directories: impl IntoIterator<Item = (SurfaceId, SessionId, PathBuf)>,
@@ -85,6 +115,10 @@ impl Store {
 }
 
 impl Model {
+    pub fn queue_close(&mut self, ids: impl IntoIterator<Item = SessionId>) {
+        self.pending_close.extend(ids);
+    }
+
     pub fn layout_target(&self, action: &LayoutAction) -> EventTarget {
         match *action {
             LayoutAction::OpenExtension { workspace, .. }

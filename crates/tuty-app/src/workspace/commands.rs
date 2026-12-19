@@ -113,6 +113,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
             ])
         } else {
             Menu::new("File").items([
+                Item::action("Open Workspace Window", crate::OpenWorkspace),
                 Item::action("Open Project…", OpenProject),
                 Item::action("Open Editor", OpenEditor),
                 Item::action("Open Git", OpenGit),
@@ -130,6 +131,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::action("Close Tab", CloseTab),
                 Item::action("Close Empty Workspace", CloseProject),
                 Item::action("Close File or Window", CloseWindow),
+                Item::action("Close Workspace Window", crate::CloseWorkspaceWindow),
             ])
         },
         Menu::new("Edit").items([

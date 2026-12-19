@@ -23,8 +23,8 @@ pub(super) struct State {
     pub status: Status,
     directory: PathBuf,
 }
-#[derive(PartialEq, Eq)]
-pub(super) enum CloseState {
+#[derive(PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CloseState {
     Idle,
     Busy,
     /// Input in flight or a shell still drawing its prompt.
@@ -34,7 +34,6 @@ pub(super) enum CloseState {
 pub(super) struct Session {
     pub id: SessionId,
     pub pid: u32,
-    pub target: EventTarget,
     pub state: Arc<Mutex<State>>,
     interactive: bool,
     tx: SyncSender<Action>,
@@ -47,10 +46,14 @@ enum Action {
     Resize(Size),
 }
 impl Session {
-    pub fn spawn(create: Create, socket: &Path, mut target: EventTarget) -> Result<Self> {
+    pub fn spawn(
+        id: SessionId,
+        create: Create,
+        socket: &Path,
+        mut target: EventTarget,
+    ) -> Result<Self> {
         anyhow::ensure!(create.size.is_valid(), "invalid terminal dimensions");
         anyhow::ensure!(create.cwd.is_dir(), "working directory does not exist");
-        let id = SessionId::new();
         target.session = Some(id);
         let mut process = pty::Process::spawn(&create, socket, target)?;
         let pid = process.pid;
@@ -185,7 +188,6 @@ impl Session {
         Ok(Self {
             id,
             pid,
-            target,
             // A shell invoked with a script or -c can itself be the job.
             interactive: create.args.iter().all(|arg| {
                 matches!(
@@ -223,13 +225,6 @@ impl Session {
             status: state.status.clone(),
         }
     }
-    pub fn directory(&self) -> PathBuf {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .directory
-            .clone()
-    }
     pub fn status(&self) -> Status {
         self.state
             .lock()
@@ -248,6 +243,20 @@ impl Session {
             pty::close_state(self.pid)
         }
     }
+    pub fn copy(
+        &self,
+        revision: u64,
+        offset: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<String, ErrorCode> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.terminal.revision() != revision {
+            return Err(ErrorCode::StaleScreen);
+        }
+        Ok(state.terminal.copy(offset, start, end))
+    }
+
     pub fn text(&self, offset: usize) -> String {
         self.state
             .lock()

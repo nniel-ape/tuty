@@ -38,6 +38,8 @@ tuty-editor = { path = "crates/tuty-editor" }
 tuty-extension = { path = "crates/tuty-extension" }
 tuty-git = { path = "crates/tuty-git" }
 tuty-protocol = { path = "crates/tuty-protocol" }
+tuty-session = { path = "crates/tuty-session" }
+tuty-workspace = { path = "crates/tuty-workspace" }
 tuty-terminal = { path = "crates/tuty-terminal" }
 
 [workspace.lints.rust]

@@ -6,7 +6,7 @@ import shlex
 import subprocess
 import tempfile
 
-from smoke import BIN, until
+from smoke import AppProcess, BIN, until
 
 
 def main():
@@ -14,7 +14,7 @@ def main():
     root.chmod(0o700)
     print(f"Automation artifacts: {root}", flush=True)
     socket = root / "control.sock"
-    server = subprocess.Popen([BIN / "tuty-server", "--socket", socket])
+    server = AppProcess(socket)
 
     def cli(*args, json_result=False, expect_error=False):
         result = subprocess.run(

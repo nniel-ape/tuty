@@ -213,22 +213,20 @@ fn main() -> Result<()> {
     let socket = options
         .socket
         .map_or_else(tuty_client::default_socket, Ok)?;
-    let mut client = Client::connect_or_start(&socket)?;
     let json = options.json;
     let command = options.command.unwrap_or(Operation::Open { session: None });
-    match command {
-        Operation::Open { session } => {
-            if let Some(id) = session {
-                let Response::Sessions(items) = client.request(Request::List)? else {
-                    bail!("expected sessions");
-                };
-                anyhow::ensure!(
-                    items.iter().any(|session| session.id == id),
-                    "unknown session {id}"
-                );
-            }
-            tuty_client::open_window(&socket, session)?;
+    if let Operation::Open { session } = command {
+        return tuty_client::request_window(&socket, session);
+    }
+    let mut client = Client::connect(&socket).map_err(|error| {
+        if tuty_client::app_absent(&error) {
+            error.context("Tuty is not running. Open Tuty or run tuty open")
+        } else {
+            error
         }
+    })?;
+    match command {
+        Operation::Open { .. } => unreachable!("open handled before connecting"),
         Operation::Tree => {
             let layout = tree(&mut client)?;
             if json {

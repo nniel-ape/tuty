@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from smoke import BIN, Wire, Window, until
+from smoke import AppProcess, BIN, Wire, Window, until
 
 
 class UI(Window):
@@ -125,7 +125,7 @@ finally:
 def main():
     root = Path(tempfile.mkdtemp(prefix="tuty-interactions-", dir="/tmp"))
     print(f"Interaction artifacts: {root}", flush=True)
-    server = subprocess.Popen([BIN / "tuty-server", "--socket", root / "control.sock"],
+    server = AppProcess(root / "control.sock",
                               env=dict(os.environ, SHELL="/bin/sh"))
     wire = ui = None
     checks = []
@@ -501,7 +501,7 @@ def main():
         raise
     finally:
         if ui:
-            ui.close(force=True)
+            ui.disconnect()
         if wire:
             wire.close()
         if server.poll() is None:

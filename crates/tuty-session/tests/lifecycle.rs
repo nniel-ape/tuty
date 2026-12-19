@@ -1,4 +1,6 @@
 //! Public workflows against isolated sockets and real PTYs.
+mod support;
+
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -9,23 +11,16 @@ use tuty_protocol::{
 };
 
 async fn with_server(test: impl FnOnce(&Path) + Send + 'static) {
-    let temp = tempfile::Builder::new()
-        .prefix("tuty-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let temp = support::Runtime::new();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = temp.path().join("control.sock");
-    let server = tuty_server::Server::bind(&path).unwrap();
+    let server = support::service(&path);
     let (stop, shutdown) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(server.run(async {
         let _ = shutdown.await;
     }));
-    let result = tokio::task::spawn_blocking(move || {
-        let _temp = temp;
-        test(&path)
-    })
-    .await;
+    let result = tokio::task::spawn_blocking(move || test(&path)).await;
     let _ = stop.send(());
     task.await.unwrap().unwrap();
     result.unwrap();
@@ -221,7 +216,7 @@ async fn no_gui_does_not_block_sustained_output() {
 async fn one_owner_and_private_socket() {
     with_server(|path| {
         use std::os::unix::fs::PermissionsExt;
-        assert!(tuty_server::Server::bind(path).is_err());
+        assert!(tuty_workspace::Server::bind(path).is_err());
         assert_eq!(
             std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -281,4 +276,188 @@ async fn blocked_input_is_bounded_and_can_be_terminated() {
         client.request(Request::Terminate { id: info.id }).unwrap();
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_runtime_and_other_profiles_keep_independent_terminal_endpoints() {
+    let runtime = support::Runtime::new();
+    let long = runtime
+        .path()
+        .join("a-very-long-runtime-name-used-to-reproduce-the-macos-limit");
+    let other = runtime.path().join("other");
+    for directory in [&long, &other] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(directory)
+            .unwrap();
+    }
+    use std::os::unix::fs::DirBuilderExt;
+    let first = long.join("control.sock");
+    let second = other.join("control.sock");
+    let (shutdown, done) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(support::service(&first).run(async {
+        let _ = done.await;
+    }));
+    let socket = first.clone();
+    let original = tokio::task::spawn_blocking(move || {
+        create(&mut Client::connect(&socket).unwrap(), "/bin/sh", &[])
+    })
+    .await
+    .unwrap();
+    shutdown.send(()).unwrap();
+    service.await.unwrap().unwrap();
+    let (shutdown, done) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(support::service(&first).run(async {
+        let _ = done.await;
+    }));
+    let copied = other.join("sessions");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&copied)
+        .unwrap();
+    for entry in std::fs::read_dir(long.join("sessions")).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), copied.join(entry.file_name())).unwrap();
+    }
+    let (stop_other, done) = tokio::sync::oneshot::channel();
+    let other_service = tokio::spawn(support::service(&second).run(async {
+        let _ = done.await;
+    }));
+    let checks = tokio::task::spawn_blocking(move || {
+        let mut client = Client::connect(&first).unwrap();
+        let reply = client.request(Request::List).unwrap();
+        let mut other = Client::connect(&second).unwrap();
+        let independent = other.request(Request::List).unwrap();
+        client.request(Request::SessionInput {
+            id: original.id,
+            input: Input::Text("printf 'ORIGINAL_%s\\n' INTACT\r".into()),
+        }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let text = client.request(Request::SessionText { id: original.id, scroll_offset: 0 }).unwrap();
+            if matches!(text, Response::Text(text) if text.contains("ORIGINAL_INTACT")) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "opening a copied profile broke the original terminal");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        client.request(Request::Terminate { id: original.id }).unwrap();
+        assert!(matches!(reply, Response::Sessions(items) if items.iter().any(|item| item.id == original.id && item.pid == original.pid)));
+        assert!(matches!(independent, Response::Sessions(items) if items.is_empty()));
+    }).await;
+    shutdown.send(()).unwrap();
+    stop_other.send(()).unwrap();
+    service.await.unwrap().unwrap();
+    other_service.await.unwrap().unwrap();
+    checks.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exited_screen_reports_only_the_retained_viewport() {
+    with_server(|path| {
+        let mut client = Client::connect(path).unwrap();
+        let info = create(&mut client, "/bin/sh", &["-c", "seq 1 100"]);
+        client.request(Request::Attach { id: info.id }).unwrap();
+        let screen = wait_screen(&mut client, info.id, |screen| {
+            matches!(screen.status, Status::Exited { .. }) && screen.history_lines == 0
+        });
+        let reply = client
+            .request(Request::Screen {
+                id: info.id,
+                revision: Some(screen.revision.wrapping_sub(1)),
+                scroll_offset: 0,
+            })
+            .unwrap();
+        assert!(matches!(reply, Response::Screen(archived)
+            if archived.revision == screen.revision && archived.history_lines == 0));
+        let saved = client
+            .request(Request::SessionText {
+                id: info.id,
+                scroll_offset: 40,
+            })
+            .unwrap();
+        assert!(matches!(saved, Response::Text(text) if text.contains("100")));
+        assert!(matches!(
+            client
+                .request(Request::Screen {
+                    id: info.id,
+                    revision: Some(screen.revision),
+                    scroll_offset: 0,
+                })
+                .unwrap(),
+            Response::Unchanged
+        ));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_helper_stays_owned_and_lost_helper_reports_failure() {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime = support::Runtime::new();
+    std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = runtime.path().join("control.sock");
+    let helper = runtime.path().join("helper");
+    let pid_path = runtime.path().join("helper.pid");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec '{}' \"$@\"\n",
+        pid_path.display(),
+        env!("CARGO_BIN_EXE_tuty-session"),
+    );
+    std::fs::write(&helper, script).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut service = support::service(&socket);
+    service.set_session_executable(helper);
+    let (shutdown, done) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(service.run(async {
+        let _ = done.await;
+    }));
+    let checks = tokio::task::spawn_blocking(move || {
+        let mut client = Client::connect(&socket).unwrap();
+        let info = create(&mut client, "/bin/sleep", &["2"]);
+        let pid = Pid::from_raw(std::fs::read_to_string(pid_path).unwrap().parse().unwrap());
+        kill(pid, Signal::SIGSTOP).unwrap();
+        struct Resume(Pid);
+        impl Drop for Resume {
+            fn drop(&mut self) {
+                let _ = kill(self.0, Signal::SIGCONT);
+            }
+        }
+        let resume = Resume(pid);
+        let input = || Request::SessionInput {
+            id: info.id,
+            input: Input::Text("x".into()),
+        };
+        let unavailable = client.request(input()).unwrap_err();
+        assert!(unavailable.to_string().contains("SessionUnavailable"));
+        let Response::Sessions(items) = client.request(Request::List).unwrap() else {
+            panic!("expected sessions")
+        };
+        assert_eq!(items[0].status, Status::Running);
+        kill(pid, Signal::SIGKILL).unwrap();
+        drop(resume);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let Response::Sessions(items) = client.request(Request::List).unwrap() else {
+                panic!("expected sessions")
+            };
+            if matches!(items[0].status, Status::Failed { .. }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "lost terminal owner remained running"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    })
+    .await;
+    shutdown.send(()).unwrap();
+    service.await.unwrap().unwrap();
+    checks.unwrap();
 }

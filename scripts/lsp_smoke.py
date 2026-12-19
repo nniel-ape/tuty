@@ -7,9 +7,8 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from unittest.mock import patch
 
-from smoke import BIN, Window, Wire, until
+from smoke import AppProcess, BIN, Window, Wire, until
 
 
 def requests():
@@ -241,21 +240,19 @@ def run(lang, *, missing=False, many=False, delayed=None):
     if delayed:
         (workspace / "obsolete.go").write_text("package main\n// obsolete definition\n")
     socket = root / "control.sock"
-    server = subprocess.Popen([BIN / "tuty-server", "--socket", socket])
+    key = "TUTY_GOPLS" if lang == "go" else "TUTY_RUST_ANALYZER"
+    launcher = root / "observe"
+    if not missing:
+        args = [sys.executable, "-B", str(Path(__file__).resolve())]
+        args += ["--delayed", delayed, str(root)] if delayed else ["--observe", os.getenv(key, server_name), str(root)]
+        launcher.write_text("#!/bin/sh\nexec " + shlex.join(args) + "\n")
+        launcher.chmod(0o700)
+    server = AppProcess(socket, env=dict(os.environ, **{key: str(launcher)}))
     window = wire = None
     try:
-        until(socket.exists)
         wire = Wire(socket)
         wire.request("layout", {"action": "create_workspace", "root": str(workspace)})
-        key = "TUTY_GOPLS" if lang == "go" else "TUTY_RUST_ANALYZER"
-        launcher = root / "observe"
-        if not missing:
-            args = [sys.executable, "-B", str(Path(__file__).resolve())]
-            args += ["--delayed", delayed, str(root)] if delayed else ["--observe", os.getenv(key, server_name), str(root)]
-            launcher.write_text("#!/bin/sh\nexec " + shlex.join(args) + "\n")
-            launcher.chmod(0o700)
-        with patch.dict(os.environ, {key: str(launcher)}):
-            window = Window(root, None)
+        window = Window(root, None)
         command = window.command
 
         def shown(element):
@@ -359,16 +356,12 @@ def run(lang, *, missing=False, many=False, delayed=None):
     finally:
         if delayed:
             (root / "release").touch(exist_ok=True)
-        try:
-            if window:
-                window.close(force=sys.exc_info()[0] is not None)
-        finally:
-            if window and window.process.poll() is None:
-                window.close(force=True)
-            if wire:
-                wire.close()
-            server.terminate()
-            server.wait(timeout=8)
+        if window:
+            window.disconnect()
+        if wire:
+            wire.close()
+        server.terminate()
+
 
 
 if __name__ == "__main__":

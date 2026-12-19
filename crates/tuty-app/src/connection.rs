@@ -73,7 +73,7 @@ impl Connection {
                 }
             };
             let start = (|| -> Result<()> {
-                let mut connection = Client::connect_or_start(&path)?;
+                let mut connection = Client::connect(&path)?;
                 if let Some(id) = target {
                     attach(&mut connection, id, palette, &shared)?;
                 } else {
@@ -133,7 +133,7 @@ impl Connection {
                         match command {
                             Command::Reconnect => {
                                 drop(client.take());
-                                let mut c = Client::connect_or_start(&path)?;
+                                let mut c = Client::connect(&path)?;
                                 if let Some(id) = target {
                                     attach(&mut c, id, palette, &shared)?;
                                 }
@@ -160,13 +160,17 @@ impl Connection {
                             }
                             Command::New => {
                                 if client.is_none() {
-                                    client = Some(Client::connect_or_start(&path)?);
+                                    client = Some(Client::connect(&path)?);
                                 }
                                 let c = client.as_mut().context("disconnected")?;
-                                c.request(Request::Detach)?;
-                                target = Some(create(c, &cwd, palette, &shared)?);
-                                offset = 0;
-                                revision = None;
+                                let id = create_session(c, &cwd)?;
+                                anyhow::ensure!(
+                                    matches!(
+                                        c.request(Request::OpenWindow { session: Some(id) })?,
+                                        Response::Ok
+                                    ),
+                                    "unexpected window reply"
+                                );
                             }
                             Command::Attach(id) => {
                                 let c = client.as_mut().context("disconnected")?;
@@ -274,6 +278,12 @@ fn create(
     palette: TerminalPalette,
     shared: &Arc<Mutex<Updates>>,
 ) -> Result<SessionId> {
+    let id = create_session(client, cwd)?;
+    attach(client, id, palette, shared)?;
+    Ok(id)
+}
+
+fn create_session(client: &mut Client, cwd: &std::path::Path) -> Result<SessionId> {
     let Response::Created(info) = client.request(Request::Create(Create {
         cwd: cwd.into(),
         program: None,
@@ -283,7 +293,6 @@ fn create(
     else {
         anyhow::bail!("unexpected create response")
     };
-    attach(client, info.id, palette, shared)?;
     Ok(info.id)
 }
 

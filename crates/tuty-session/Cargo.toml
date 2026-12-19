@@ -1,5 +1,5 @@
 [package]
-name = "tuty-server"
+name = "tuty-session"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,15 +13,16 @@ anyhow.workspace = true
 fs2.workspace = true
 nix.workspace = true
 portable-pty.workspace = true
-tokio.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 tempfile.workspace = true
-toml.workspace = true
 
 tuty-protocol.workspace = true
 tuty-terminal.workspace = true
 uuid.workspace = true
 
+
 [dev-dependencies]
+tokio.workspace = true
 tuty-client.workspace = true
+tuty-workspace.workspace = true

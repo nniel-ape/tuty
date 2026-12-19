@@ -570,7 +570,7 @@ impl WorkspaceView {
     }
 
     /// Check all affected native views before asking the server to stop any sibling shells.
-    pub(super) fn close_with_extensions(
+    pub(crate) fn close_with_extensions(
         &mut self,
         target: Option<CloseTarget>,
         window: &mut Window,
@@ -578,7 +578,7 @@ impl WorkspaceView {
     ) {
         if self.confirming {
             if target.is_none() {
-                crate::cancel_quit();
+                crate::cancel_quit(cx);
             }
             return;
         }
@@ -620,7 +620,7 @@ impl WorkspaceView {
                     v.finish_close(target, w, cx);
                 } else {
                     if target.is_none() {
-                        crate::cancel_quit();
+                        crate::cancel_quit(cx);
                     }
                     v.restore_focus(w, cx);
                 }
@@ -636,7 +636,11 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let Some(target) = target else {
-            window.remove_window();
+            if cx.global::<crate::LocalApp>().quitting {
+                crate::quit(cx);
+            } else {
+                window.remove_window();
+            }
             return;
         };
         if self.connected && self.closing_tab(&target).is_some() {
@@ -728,6 +732,19 @@ mod tests {
             Root::new(entity, w, cx)
         });
         let host = host.unwrap();
+        cx.update(|cx| {
+            let (requests, _) = tokio::sync::mpsc::channel(1);
+            cx.set_global(crate::LocalApp {
+                path: Default::default(),
+                requests,
+                windows: [(None, window.into())].into(),
+                workspace: Some(host.downgrade()),
+                quitting: false,
+                service: None,
+            });
+            cx.on_action(crate::request_quit);
+        });
+
         cx.update_window(window.into(), |_, w, cx| {
             w.activate_window();
             host.update(cx, |v, cx| {

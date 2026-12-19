@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from smoke import BIN, Window, until
+from smoke import AppProcess, BIN, Window, until
 
 
 def main():
@@ -45,7 +45,7 @@ args = [{json.dumps(str(hook))}]
     (root / "Alpha" / "config.toml").write_text('[[commands]]\nid="user.project"\ntitle="Invalid project config"\n')
     socket = root / "control.sock"
     (root / "config.toml").write_text(original)
-    unconfigured = subprocess.Popen([BIN / "tuty-server", "--socket", socket])
+    unconfigured = AppProcess(socket)
     try:
         until(socket.exists)
         result = subprocess.check_output([BIN / "tuty", "--socket", socket, "commands", "--json"], text=True)
@@ -53,7 +53,7 @@ args = [{json.dumps(str(hook))}]
     finally:
         unconfigured.terminate()
         unconfigured.wait(timeout=8)
-    server = subprocess.Popen([BIN / "tuty-server", "--socket", socket, "--config", config])
+    server = AppProcess(socket, config=config)
     window = None
 
     def cli(*args, json_result=False, invalid=False):
@@ -129,7 +129,7 @@ args = [{json.dumps(str(hook))}]
         raise
     finally:
         if window is not None:
-            window.close(force=True)
+            window.disconnect()
         if server.poll() is None:
             server.terminate()
             server.wait(timeout=8)

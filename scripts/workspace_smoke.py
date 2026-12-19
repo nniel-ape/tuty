@@ -8,14 +8,14 @@ import subprocess
 import tempfile
 import re
 
-from smoke import BIN, Wire, Window, until
+from smoke import AppProcess, BIN, Wire, Window, until
 
 
 def main():
     root = Path(tempfile.mkdtemp(prefix="tuty-workspace-", dir="/tmp"))
     root.chmod(0o700)
     print(f"Workspace artifacts: {root}", flush=True)
-    server = subprocess.Popen([BIN / "tuty-server", "--socket", root / "control.sock"])
+    server = AppProcess(root / "control.sock")
     wire = window = None
     try:
         until((root / "control.sock").exists)
@@ -427,35 +427,35 @@ def main():
         assert appearance()["theme"] == "light"
         assert appearance()["terminal_size"] == 16
         checked.append("normal quit drains queued appearance changes")
-        live = next(item for item in wire.request("list")["value"] if item["id"] == session)
-        assert live["pid"] == pid
-        checked.append("window restart preserves pane focus and shell PID")
-
         window.close()
         window = None
         wire.close()
         wire = None
-        server.terminate()
-        server.wait(timeout=8)
-        server = subprocess.Popen([BIN / "tuty-server", "--socket", root / "control.sock"])
-        until((root / "control.sock").exists)
-        wire = Wire(root / "control.sock")
+        server = AppProcess(root / "control.sock")
+        def reconnect():
+            try:
+                return Wire(root / "control.sock")
+            except OSError:
+                return None
+        wire = until(reconnect)
         window = Window(root, None)
+        live = next(item for item in wire.request("list")["value"] if item["id"] == session)
+        assert live["pid"] == pid
 
         def session_for(id):
             return next(item["session"] for item in tree()["surfaces"] if item["id"] == id)
 
         replacement = until(lambda: session_for(surface))
-        assert replacement != session
-        assert session_for(second["surface"]) is None
+        assert replacement == session
+        assert session_for(second["surface"]) == second["session"]["id"]
         until(lambda: any(element["label"] == "Terminal ready" for element in pane(surface)))
         restored_dir = root / "restored-dir"
         window.type(f"pwd > {shlex.quote(str(restored_dir))}")
         until(lambda: restored_dir.exists() and restored_dir.read_text().strip())
         assert Path(restored_dir.read_text().strip()).resolve() == saved.resolve()
         layout("activate_tab", workspace=b, tab=tab_b)
-        assert until(lambda: session_for(second["surface"])) != second["session"]["id"]
-        checked.append("server restart restores visible shells and saved folders when their tabs are shown")
+        assert session_for(second["surface"]) == second["session"]["id"]
+        checked.append("app restart reconnects visible shells and preserves their saved folders")
         print(json.dumps({"passed": True, "artifacts": str(root), "split_ratio": resized,
                           "session": session, "same_pid": pid, "checks": checked}, indent=2))
     except Exception:
@@ -464,7 +464,7 @@ def main():
         raise
     finally:
         if window is not None:
-            window.close(force=True)
+            window.disconnect()
         if wire is not None:
             wire.close()
         if server.poll() is None:

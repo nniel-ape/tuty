@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 pub const MAX_REQUEST_FRAME: usize = 16 * 1024 * 1024;
 // A 500 × 300 screen needs about 26 MB with JSON cell attributes.
 pub const MAX_RESPONSE_FRAME: usize = 32 * 1024 * 1024;
@@ -372,6 +372,9 @@ pub enum Request {
     },
     ReloadConfig,
     GuiPresence,
+    OpenWindow {
+        session: Option<SessionId>,
+    },
     PresentOverlay {
         workspace: WorkspaceId,
         visible: Option<bool>,
@@ -414,6 +417,7 @@ pub enum ErrorCode {
     IncompatibleVersion,
     GuiUnavailable,
     UnknownSession,
+    SessionUnavailable,
     Busy,
     NotAttached,
     Exited,

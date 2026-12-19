@@ -7802,6 +7802,7 @@ dependencies = [
  "tuty-git",
  "tuty-protocol",
  "tuty-terminal",
+ "tuty-workspace",
 ]
 
 [[package]]
@@ -7873,7 +7874,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tuty-server"
+name = "tuty-session"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -7884,10 +7885,10 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "toml 1.2.3+spec-1.1.0",
  "tuty-client",
  "tuty-protocol",
  "tuty-terminal",
+ "tuty-workspace",
  "uuid",
 ]
 
@@ -7899,6 +7900,23 @@ dependencies = [
  "serde_json",
  "terminput",
  "tuty-protocol",
+]
+
+[[package]]
+name = "tuty-workspace"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fs2",
+ "nix 0.32.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "tuty-protocol",
+ "tuty-session",
+ "uuid",
 ]
 
 [[package]]

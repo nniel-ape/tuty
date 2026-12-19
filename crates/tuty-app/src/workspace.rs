@@ -215,19 +215,6 @@ impl WorkspaceView {
         .detach();
         let switcher_keys = Self::intercept_switcher_keys(window, cx);
         let host = cx.weak_entity();
-        // Each Tuty process owns one window. Dialogs (including Settings) are
-        // siblings of WorkspaceView and can bypass all view-level actions.
-        let handle = window.window_handle();
-        let owner = host.clone();
-        App::on_action(cx, move |_: &crate::Quit, cx| {
-            let owner = owner.clone();
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, cx| {
-                    let _ =
-                        owner.update(cx, |view, cx| view.close_with_extensions(None, window, cx));
-                });
-            });
-        });
         window.on_window_should_close(cx, move |window, cx| {
             host.update(cx, |view, cx| {
                 if !view.needs_confirmation(cx) {

@@ -5,11 +5,10 @@ import fcntl
 import os
 import shutil
 import subprocess
-from unittest.mock import patch
 import tempfile
 from pathlib import Path
 
-from smoke import BIN, Window, Wire, until
+from smoke import AppProcess, BIN, Window, Wire, until
 
 
 def git(root, *args):
@@ -30,9 +29,9 @@ def setup(repo):
         git(repo, "config", key, value)
 
 
-def controlled_window(root):
+def controlled_environment(root, environment):
     # Pause just one Git operation for a deterministic focus or refresh race.
-    # Only the test window inherits this PATH.
+    # Only the test application inherits this PATH.
     shim = root / "git"
     shim.write_text("""#!/bin/sh
 for arg in "$@"; do
@@ -54,9 +53,8 @@ done
 exec "$TEST_GIT" "$@"
 """)
     shim.chmod(0o755)
-    with patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
-                    TEST_GIT=shutil.which("git"), TEST_ROOT=str(root)):
-        return Window(root, None)
+    return dict(environment, PATH=f"{root}:{environment['PATH']}",
+                TEST_GIT=shutil.which("git"), TEST_ROOT=str(root))
 
 
 def lazygit_workflow(root, wire, window):
@@ -230,13 +228,17 @@ exit {exit_code}
     assert until(lambda: any(e["value"] == "Native commit" for e in
                              command("find role:textinput within=git-message")["elements"]))
 
-    # Tuty CLI creates windows in separate processes. Attach another driver
-    # to the same server and check the repository lock and completion refresh.
+    # Use another isolated application profile against the same repository
+    # to check the cross-process repository lock and completion refresh.
     second_root = root / "second"
-    second_root.mkdir()
-    (second_root / "control.sock").symlink_to(root / "control.sock")
-    second = Window(second_root, None)
+    second_root.mkdir(mode=0o700)
+    second_app = AppProcess(second_root / "control.sock")
+    second_wire = Wire(second_root / "control.sock")
+    second = None
     try:
+        second_wire.request("layout", {"action": "create_workspace", "root": str(project)})
+        second = Window(second_root, None)
+        second.command("key cmd-alt-g")
         assert window.process.pid != second.process.pid
         second_shown = lambda name: second.command(f"find id:{name}")["elements"]
         until(lambda: second_shown("git-path"))
@@ -258,7 +260,10 @@ exit {exit_code}
         assert git(project, "status", "--porcelain") == "?? other"
     finally:
         gate.unlink(missing_ok=True)
-        second.close()
+        if second:
+            second.disconnect()
+        second_wire.close()
+        second_app.terminate()
     command("click id:git-push")
     until(lambda: result("Push complete"))
     assert git(project, "rev-parse", "HEAD") == git(remote, "rev-parse", "main")
@@ -339,7 +344,7 @@ def main():
         config.mkdir(parents=True)
         (config / "config.yml").write_text(
             "git:\n  autoFetch: false\nupdate:\n  method: never\ndisableStartupPopups: true\n")
-    server = subprocess.Popen([BIN / "tuty-server", "--socket", sock], env=server_env)
+    server = AppProcess(sock, env=controlled_environment(root, server_env))
     window = wire = None
     try:
         until(sock.exists)
@@ -356,7 +361,7 @@ def main():
             workspace=workspace, placement={"placement": "tab"},
             name="Shell", program="/bin/sh", args=[],
         ))["value"]
-        window = controlled_window(root)
+        window = Window(root, None)
         regressions = []
         command = window.command
 
@@ -610,7 +615,7 @@ def main():
         raise
     finally:
         if window:
-            window.close(force=True)
+            window.disconnect()
         if wire:
             wire.close()
         server.terminate()

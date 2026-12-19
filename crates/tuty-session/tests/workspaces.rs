@@ -1,4 +1,6 @@
 //! Exercise workspace mutations through IPC and check the same store through a server restart.
+mod support;
+
 use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
@@ -68,7 +70,7 @@ async fn serve<T: Send + 'static>(
         std::fs::Permissions::from_mode(0o700),
     )
     .unwrap();
-    let server = tuty_server::Server::bind(&socket).unwrap();
+    let server = support::service(&socket);
     let (stop, signal) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(server.run(async {
         let _ = signal.await;
@@ -81,7 +83,7 @@ async fn serve<T: Send + 'static>(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extension_is_unique_movable_and_never_restores_as_a_shell() {
-    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = support::Runtime::new();
     let socket = runtime.path().join("control.sock");
     let surface = serve(&socket, |socket| {
         let mut client = Client::connect(socket).unwrap();
@@ -169,7 +171,7 @@ async fn extension_is_unique_movable_and_never_restores_as_a_shell() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_moves_preserve_identity_and_restart_restores_layout() {
-    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = support::Runtime::new();
     let project_a = tempfile::tempdir_in("/tmp").unwrap();
     let project_b = tempfile::tempdir_in("/tmp").unwrap();
     let socket = runtime.path().join("control.sock");
@@ -311,14 +313,14 @@ async fn workspace_moves_preserve_identity_and_restart_restores_layout() {
         let tab = layout.tree.active_workspace().unwrap().visible_tab().unwrap();
         assert_eq!(tab.ratio, 680);
         assert_eq!(Some(tab.focus), tab.right);
-        assert!(layout.surfaces.iter().all(|surface| surface.session.is_none()));
-        assert!(matches!(client.request(Request::List).unwrap(), Response::Sessions(items) if items.is_empty()));
+        assert_eq!(layout.surfaces.iter().filter(|surface| surface.session.is_some()).count(), 2);
+        assert!(matches!(client.request(Request::List).unwrap(), Response::Sessions(items) if items.len() == 2));
     }).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restored_surface_keeps_directory_and_gets_a_new_session() {
-    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+async fn restored_surface_keeps_directory_and_reattaches_to_the_same_shell() {
+    let runtime = support::Runtime::new();
     let project = tempfile::tempdir_in("/tmp").unwrap();
     let root = project.path().canonicalize().unwrap();
     let expected = if cfg!(target_os = "macos") {
@@ -354,16 +356,18 @@ async fn restored_surface_keeps_directory_and_gets_a_new_session() {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        send.send((info.surface, info.session.id)).unwrap();
+        type_line(&mut client, info.session.id, "tuty_marker=survived");
+        wait_text(&mut client, info.session.id, "tuty_marker=survived");
+        send.send((info.surface, info.session.id, info.session.pid)).unwrap();
     })
     .await;
-    let (surface, old_id) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (surface, old_id, pid) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
     serve(&socket, move |socket| {
         let mut client = Client::connect(socket).unwrap();
-        assert!(client.request(Request::Attach { id: old_id }).is_err());
+        client.request(Request::Attach { id: old_id }).unwrap();
         let saved = tree(&mut client);
         assert_eq!(saved.surface(surface).unwrap().directory, expected);
-        assert_eq!(saved.surface(surface).unwrap().session, None);
+        assert_eq!(saved.surface(surface).unwrap().session, Some(old_id));
         let Response::Launched(first) = client.request(Request::Restore { surface }).unwrap()
         else {
             panic!("expected restored session");
@@ -372,7 +376,10 @@ async fn restored_surface_keeps_directory_and_gets_a_new_session() {
         else {
             panic!("expected existing session");
         };
-        assert_ne!(first.session.id, old_id);
+        assert_eq!(first.session.id, old_id);
+        assert_eq!(first.session.pid, pid);
+        type_line(&mut client, old_id, r#"printf 'STATE_%s\n' "$tuty_marker""#);
+        wait_text(&mut client, old_id, "STATE_survived");
         assert_eq!(again.session.id, first.session.id);
         assert_eq!(first.session.cwd, expected);
         let id = first.session.id;
@@ -424,7 +431,7 @@ fn wait_text(client: &mut Client, id: tuty_protocol::SessionId, marker: &str) {
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clean_shutdown_captures_directory_without_waiting_for_a_checkpoint() {
-    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = support::Runtime::new();
     let project = tempfile::tempdir_in("/tmp").unwrap();
     let root = project.path().canonicalize().unwrap();
     let nested = root.join("nested");
@@ -447,14 +454,14 @@ async fn clean_shutdown_captures_directory_without_waiting_for_a_checkpoint() {
         let mut client = Client::connect(socket).unwrap();
         let layout = tree(&mut client);
         assert_eq!(layout.surfaces[0].directory, nested);
-        assert_eq!(layout.surfaces[0].session, None);
+        assert!(layout.surfaces[0].session.is_some());
     })
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn newly_started_shell_can_be_terminated_before_it_renders() {
-    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = support::Runtime::new();
     let socket = runtime.path().join("control.sock");
     serve(&socket, move |socket| {
         let mut client = Client::connect(socket).unwrap();
@@ -493,7 +500,7 @@ async fn newly_started_shell_can_be_terminated_before_it_renders() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn whole_tab_moves_preserve_split_and_detach_both_panes_on_close() {
-    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = support::Runtime::new();
     let socket = runtime.path().join("control.sock");
     serve(&socket, move |socket| {
         let mut client = Client::connect(socket).unwrap();
@@ -614,7 +621,7 @@ fn wait_exit(client: &mut Client, id: tuty_protocol::SessionId) {
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_a_split_checks_all_jobs_and_removes_only_that_tab_on_restart() {
-    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = support::Runtime::new();
     let socket = runtime.path().join("control.sock");
     let survivor = serve(&socket, move |socket| {
         let mut client = Client::connect(socket).unwrap();
@@ -678,7 +685,7 @@ async fn closing_a_split_checks_all_jobs_and_removes_only_that_tab_on_restart() 
         let after = tree(&mut client);
         assert_eq!(after.surfaces.len(), 1);
         assert_eq!(after.surfaces[0].id, survivor);
-        assert_eq!(after.surfaces[0].session, None);
+        assert!(after.surfaces[0].session.is_some());
     })
     .await;
 }
@@ -686,7 +693,7 @@ async fn closing_a_split_checks_all_jobs_and_removes_only_that_tab_on_restart() 
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_rechecks_prompt_helpers_without_ignoring_long_running_work() {
-    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = support::Runtime::new();
     let socket = runtime.path().join("control.sock");
     serve(&socket, move |socket| {
         let mut client = Client::connect(socket).unwrap();
@@ -719,7 +726,7 @@ async fn close_rechecks_prompt_helpers_without_ignoring_long_running_work() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_pane_closes_at_once_and_a_background_job_requires_confirmation() {
     use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
-    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = support::Runtime::new();
     let socket = runtime.path().join("control.sock");
     serve(&socket, move |socket| {
         let mut client = Client::connect(socket).unwrap();
@@ -794,7 +801,7 @@ async fn idle_pane_closes_at_once_and_a_background_job_requires_confirmation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_rejects_replaced_sessions_and_failed_saves_without_stopping_jobs() {
-    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = support::Runtime::new();
     let socket = runtime.path().join("control.sock");
     serve(&socket, move |socket| {
         let mut client = Client::connect(socket).unwrap();
@@ -862,4 +869,149 @@ async fn closing_rejects_replaced_sessions_and_failed_saves_without_stopping_job
         assert!(matches!(reply, Response::Layout(layout) if layout.surfaces.is_empty()));
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_close_discards_an_already_archived_viewport() {
+    let runtime = support::Runtime::new();
+    let socket = runtime.path().join("control.sock");
+    serve(&socket, move |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let workspace = workspace(&mut client, socket.parent().unwrap());
+        let Response::Launched(launched) = client
+            .request(Request::Launch(Launch {
+                workspace,
+                placement: Placement::Tab,
+                name: None,
+                program: Some("/bin/sh".into()),
+                args: vec!["-c".into(), "printf 'ARCHIVED\\n'".into()],
+            }))
+            .unwrap()
+        else {
+            panic!("expected launched terminal");
+        };
+        let id = launched.session.id;
+        let archive = socket
+            .parent()
+            .unwrap()
+            .join("sessions")
+            .join(id.to_string().replace('-', ""))
+            .with_extension("exit");
+        wait_exit(&mut client, id);
+        wait_text(&mut client, id, "ARCHIVED");
+        assert!(archive.is_file());
+
+        let layout = tree(&mut client);
+        let tab = layout.tree.active_workspace().unwrap().active_tab.unwrap();
+        let target = layout.close_target(workspace, tab, None).unwrap();
+        client
+            .request(Request::CloseTerminals {
+                target,
+                confirmed: true,
+            })
+            .unwrap();
+        assert!(!archive.exists());
+        assert!(
+            client
+                .request(Request::SessionText {
+                    id,
+                    scroll_offset: 0
+                })
+                .is_err()
+        );
+    })
+    .await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_uses_saved_directory_if_recovered_helper_dies_before_info() {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+
+    let runtime = support::Runtime::new();
+    let socket = runtime.path().join("control.sock");
+    std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let project = tempfile::tempdir_in("/tmp").unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let helper = runtime.path().join("helper");
+    let helper_pid = runtime.path().join("helper.pid");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec '{}' \"$@\"\n",
+        helper_pid.display(),
+        env!("CARGO_BIN_EXE_tuty-session"),
+    );
+    std::fs::write(&helper, script).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut service = support::service(&socket);
+    service.set_session_executable(helper);
+    let (shutdown, done) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(service.run(async {
+        let _ = done.await;
+    }));
+    let path = socket.clone();
+    let launched = tokio::task::spawn_blocking(move || {
+        let mut client = Client::connect(&path).unwrap();
+        let workspace = workspace(&mut client, &root);
+        let launched = launch(&mut client, workspace, Placement::Tab);
+        type_line(
+            &mut client,
+            launched.session.id,
+            "cd nested && printf 'NESTED_%s\\n' READY",
+        );
+        wait_text(&mut client, launched.session.id, "NESTED_READY");
+        launched
+    })
+    .await;
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let launched = launched.unwrap();
+
+    // Bind observes the live owner without polling Info until run starts.
+    let service = support::service(&socket);
+    let pid = Pid::from_raw(
+        std::fs::read_to_string(helper_pid)
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    kill(pid, Signal::SIGKILL).unwrap();
+    let (shutdown, done) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(service.run(async {
+        let _ = done.await;
+    }));
+    let checks = tokio::task::spawn_blocking(move || {
+        let mut client = Client::connect(&socket).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !matches!(
+            status(&mut client, launched.session.id),
+            Status::Failed { .. }
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "terminal owner loss was not observed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let surface = launched.surface;
+        assert_eq!(
+            tree(&mut client).surface(surface).unwrap().directory,
+            nested
+        );
+        let Response::Launched(restored) = client.request(Request::Restore { surface }).unwrap()
+        else {
+            panic!("expected replacement shell");
+        };
+        assert_ne!(restored.session.id, launched.session.id);
+        assert_eq!(restored.session.cwd, nested);
+    })
+    .await;
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    checks.unwrap();
 }

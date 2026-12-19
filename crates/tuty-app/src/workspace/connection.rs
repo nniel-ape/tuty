@@ -141,7 +141,7 @@ impl Worker {
         self.revision = None;
         self.activity_revision = None;
         self.commands_revision = None;
-        let mut client = Client::connect_or_start(&self.socket)?;
+        let mut client = Client::connect(&self.socket)?;
         client.request(Request::GuiPresence)?;
         let Response::Layout(mut layout) = client.request(Request::Tree {
             revision: None,

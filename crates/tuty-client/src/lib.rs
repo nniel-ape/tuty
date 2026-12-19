@@ -18,45 +18,6 @@ impl Client {
     pub fn connect(path: &Path) -> Result<Self> {
         Self::from_socket(UnixStream::connect(path).context("connect to Tuty server")?)
     }
-    pub fn connect_or_start(path: &Path) -> Result<Self> {
-        match UnixStream::connect(path) {
-            Ok(socket) => return Self::from_socket(socket),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) => {}
-            Err(e) => return Err(e.into()),
-        }
-        let executable = sibling("tuty-server", "TUTY_SERVER_BIN")?;
-        let mut child = Command::new(&executable)
-            .arg("--socket")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .with_context(|| {
-                format!("start {}; build the workspace first", executable.display())
-            })?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(socket) = UnixStream::connect(path) {
-                return Self::from_socket(socket);
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                anyhow::bail!(
-                    "server did not become ready; run tuty-server --socket {} for diagnostics",
-                    path.display()
-                );
-            }
-            let _ = child.try_wait();
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
     fn from_socket(socket: UnixStream) -> Result<Self> {
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -68,9 +29,7 @@ impl Client {
             if error.downcast_ref::<RemoteError>().is_some_and(|remote| {
                 remote.code == tuty_protocol::ErrorCode::IncompatibleVersion
             }) {
-                error.context(format!(
-                    "This build requires Tuty protocol {VERSION}. Finish running work before restarting the server"
-                ))
+                error.context(format!("This Tuty application uses a different control protocol (expected {VERSION})"))
             } else {
                 error
             }
@@ -127,7 +86,7 @@ pub fn default_socket() -> Result<PathBuf> {
         return Ok(path.into());
     }
     let home = std::env::var_os("HOME").context("HOME is not set; specify --socket")?;
-    Ok(PathBuf::from(home).join("Library/Application Support/Tuty/runtime/control.sock"))
+    Ok(PathBuf::from(home).join("Library/Application Support/Tuty/local/control.sock"))
 }
 pub fn sibling(name: &str, override_var: &str) -> Result<PathBuf> {
     if let Some(path) = std::env::var_os(override_var) {
@@ -138,18 +97,52 @@ pub fn sibling(name: &str, override_var: &str) -> Result<PathBuf> {
         .context("executable has no parent")?
         .join(name))
 }
-pub fn open_window(path: &Path, id: Option<tuty_protocol::SessionId>) -> Result<()> {
-    let executable = sibling("tuty-app", "TUTY_APP_BIN")?;
-    let mut command = Command::new(&executable);
-    command.arg("--socket").arg(path);
-    if let Some(id) = id {
-        command.arg("--session").arg(id.to_string());
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .with_context(|| format!("open {}; build the workspace first", executable.display()))?;
+pub fn request_window(path: &Path, id: Option<tuty_protocol::SessionId>) -> Result<()> {
+    let mut client = match Client::connect(path) {
+        Ok(client) => client,
+        Err(error) if app_absent(&error) => {
+            let executable = sibling("tuty-app", "TUTY_APP_BIN")?;
+            let mut child = Command::new(&executable)
+                .arg("--socket")
+                .arg(path)
+                .arg("--start-without-window")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .with_context(|| format!("start {}", executable.display()))?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let result = loop {
+                match Client::connect(path) {
+                    Err(error) if app_absent(&error) && Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    result => break result,
+                }
+            };
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            result.context("Tuty did not become ready")?
+        }
+        Err(error) => return Err(error),
+    };
+    anyhow::ensure!(
+        matches!(
+            client.request(Request::OpenWindow { session: id })?,
+            Response::Ok
+        ),
+        "unexpected window reply"
+    );
     Ok(())
+}
+
+pub fn app_absent(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        )
+    })
 }

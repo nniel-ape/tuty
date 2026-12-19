@@ -38,7 +38,7 @@ class Wire:
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.settimeout(8)
         self.socket.connect(str(path))
-        self.server = self.request("hello", {"version": 6})["value"]["server"]
+        self.server = self.request("hello", {"version": 7})["value"]["server"]
 
     def read(self, length):
         data = b""
@@ -65,21 +65,94 @@ class Wire:
         self.socket.close()
 
 
+class AppProcess(subprocess.Popen):
+    """Own only the app and sessions created under a temporary test runtime."""
+
+    def __init__(self, path, *, env=None, config=None, foreground=False, **kwargs):
+        self.control = Path(path)
+        root = self.control.parent
+        self.driver = root / "driver.sock"
+        self.driver.unlink(missing_ok=True)
+        self.environment = dict(
+            os.environ if env is None else env,
+            TUTY_TEST_HIDDEN="1",
+            TUTY_SETTINGS=str(root / "settings.toml"),
+            GPUI_KIT_DRIVER="socket:" + str(self.driver),
+            GPUI_KIT_DRIVER_FOREGROUND="1" if foreground else "0",
+        )
+        self.environment.pop("TUTY_CONFIG", None)
+        if foreground:
+            self.environment.pop("TUTY_TEST_HIDDEN", None)
+        if config is not None:
+            self.environment["TUTY_CONFIG"] = str(config)
+        super().__init__([BIN / "tuty-app", "--socket", self.control, "--start-without-window"],
+                         env=self.environment, **kwargs)
+        apps[self.control] = self
+        def ready():
+            if self.poll() is not None:
+                raise RuntimeError(f"Tuty exited before it bound {self.control}")
+            try:
+                wire = Wire(self.control)
+            except OSError:
+                return False
+            wire.close()
+            return True
+        try:
+            until(ready)
+        except BaseException:
+            if self.poll() is None:
+                self.kill()
+                self.wait(timeout=8)
+            raise
+
+    def terminate(self):
+        # A native quit leaves sessions alive. End only this fixture's sessions
+        # before tearing down its temporary directory, including after a crash.
+        app = self
+        if self.poll() is not None and (self.control.parent / "sessions").exists():
+            app = AppProcess(self.control, env=self.environment)
+        if app.poll() is None:
+            wire = None
+            try:
+                def connect():
+                    try:
+                        return Wire(app.control)
+                    except OSError:
+                        return None
+                wire = until(connect)
+                for session in wire.request("list")["value"]:
+                    if session["status"]["state"] == "running":
+                        wire.request("terminate", {"id": session["id"]})
+            finally:
+                if wire is not None:
+                    wire.close()
+                subprocess.Popen.terminate(app)
+                app.wait(timeout=8)
+
+
+apps = {}
+
+
 class Window:
     def __init__(self, root, session, foreground=False):
         self.path = root / "driver.sock"
-        self.path.unlink(missing_ok=True)
         self.log = open(root / "gui.log", "a")
-        arguments = [BIN / "tuty-app", "--socket", root / "control.sock"]
-        if session is not None:
-            arguments.extend(["--session", session])
-        self.process = subprocess.Popen(
-            arguments,
-            env=dict(os.environ, **({} if foreground else {"TUTY_TEST_HIDDEN": "1"}), TUTY_SETTINGS=str(root / "settings.toml"),
-                     GPUI_KIT_DRIVER="socket:" + str(self.path),
-                     GPUI_KIT_DRIVER_FOREGROUND="1" if foreground else "0"),
-            stdout=self.log, stderr=subprocess.STDOUT,
-        )
+        control = root / "control.sock"
+        self.process = apps.get(control)
+        self.owns_process = self.process is None or self.process.poll() is not None
+        if self.owns_process:
+            self.process = AppProcess(control, foreground=foreground,
+                                      stdout=self.log, stderr=subprocess.STDOUT)
+        def connect():
+            try:
+                return Wire(control)
+            except OSError:
+                return None
+        wire = until(connect)
+        try:
+            wire.request("open_window", {"session": session})
+        finally:
+            wire.close()
         try:
             def ready():
                 if self.process.poll() is not None:
@@ -117,13 +190,17 @@ class Window:
 
     def close(self, force=False):
         if self.process.poll() is None:
-            if force:
-                self.process.kill()
-            else:
-                self.command("quit")
-            self.process.wait(timeout=5)
+            if self.owns_process and force:
+                self.process.terminate()
+            elif hasattr(self, "file"):
+                self.command("key cmd-shift-w", allow_disconnect=True)
+                until(lambda: not self.command("windows")["windows"])
+        self.disconnect()
+
+    def disconnect(self):
         if hasattr(self, "file"):
             self.file.close()
+            del self.file
         if hasattr(self, "socket"):
             self.socket.close()
         self.log.close()
@@ -137,7 +214,7 @@ def main():
     root.chmod(0o700)
     print(f"Native artifacts: {root}", flush=True)
     server_log = open(root / "server.log", "w")
-    server = subprocess.Popen([BIN / "tuty-server", "--socket", root / "control.sock"], stdout=server_log, stderr=subprocess.STDOUT)
+    server = AppProcess(root / "control.sock", stdout=server_log, stderr=subprocess.STDOUT, foreground=options.trace)
     windows = []
     wire = None
     measurements = {}
@@ -234,7 +311,7 @@ def main():
         start = time.perf_counter()
         window.command("screenshot " + str(root / "build-reattached.png"))
         measurements["driver_screenshot_ms"] = round((time.perf_counter() - start) * 1000, 1)
-        measurements["active_processes"] = sample_processes(server.pid, window.process.pid)
+        measurements["app_resources"] = sample_app(server.pid)
         if options.trace:
             measurements["instruments"] = capture_frames(root, window.process.pid)
         before = int(heartbeat.read_text())
@@ -251,54 +328,80 @@ def main():
         measurements["same_shell_pid"] = pid
         measurements["foreground_terminated"] = foreground_pid
 
-        # Concurrent first clients must converge to a single socket owner.
-        race = root / "race"
-        clients = [subprocess.Popen([BIN / "tuty", "--socket", race / "control.sock", "session", "list", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(8)]
-        for client in clients:
-            stdout, stderr = client.communicate(timeout=8)
-            assert client.returncode == 0, stderr.decode()
-            assert json.loads(stdout) == []
-        owners = own_servers(race / "control.sock")
-        assert len(owners) == 1, owners
-        for owner in owners:
-            os.kill(owner, signal.SIGTERM)
-        measurements["concurrent_start_clients"] = len(clients)
-        # Keep a live terminal window open through a server crash.
-        live = json.loads(subprocess.check_output([BIN / "tuty", "--socket", root / "control.sock", "session", "create", "--json", "--", "/bin/sh"], text=True))
+        # Both explicit activation and ordinary CLI commands share one app.
+        assert len(own_servers(root / "control.sock")) == 1
+        live = json.loads(subprocess.check_output([BIN / "tuty", "--socket", root / "control.sock",
+                                                   "session", "create", "--json", "--", "/bin/sh"], text=True))
+        wire.request("session_input", {"id": live["id"], "input": {"Text": "tuty_state=survived\r"}})
+        until(lambda: "tuty_state=survived" in wire.request("session_text", {"id": live["id"], "scroll_offset": 0})["value"])
+        wire.close()
+        wire = None
+        server.kill()
+        server.wait(timeout=5)
+        absent = subprocess.run([BIN / "tuty", "--socket", root / "control.sock", "tree"],
+                                capture_output=True, text=True)
+        assert absent.returncode and "Tuty is not running" in absent.stderr
+        server = AppProcess(root / "control.sock", stdout=server_log, stderr=subprocess.STDOUT)
+        def reconnect():
+            try:
+                return Wire(root / "control.sock")
+            except OSError:
+                return None
+        wire = until(reconnect)
+        same = next(item for item in wire.request("list")["value"] if item["id"] == live["id"])
+        assert same["pid"] == live["pid"]
+        wire.request("session_input", {"id": live["id"], "input": {"Text": "printf 'STATE_%s\\n' \"$tuty_state\"\r"}})
+        until(lambda: "STATE_survived" in wire.request("session_text", {"id": live["id"], "scroll_offset": 0})["value"])
+        measurements["app_replacement_preserved_shell"] = True
         window = Window(root, live["id"])
         windows.append(window)
         until(lambda: window.status() == "Terminal")
-        server.kill()
-        server.wait(timeout=5)
-        until(lambda: window.status() == "Disconnected")
-        window.command("screenshot " + str(root / "disconnected.png"))
-        window.type("printf unexpected > " + str(root / "unexpected-input"))
-        window.command("click label:Reconnect")
-        until(lambda: (root / "control.sock").exists() and own_servers(root / "control.sock"))
-        until(lambda: window.status() == "Disconnected")
-        replacement = Wire(root / "control.sock")
+        original, = window.command("windows")["windows"]
+        window.command(f"target {original['id']}")
+        before = {item["id"] for item in wire.request("list")["value"]}
+        window.command("click id:new")
+        other = until(lambda: next((item["id"] for item in wire.request("list")["value"]
+                                    if item["id"] not in before), None))
+        until(lambda: len(window.command("windows")["windows"]) == 2)
+        for _ in range(2):
+            subprocess.run([BIN / "tuty", "--socket", root / "control.sock",
+                            "open", "--session", live["id"]], check=True, capture_output=True, timeout=6)
+        window.type("printf 'ORIGINAL_%s\\n' ONLY")
+        until(lambda: "ORIGINAL_ONLY" in wire.request(
+            "session_text", {"id": live["id"], "scroll_offset": 0})["value"])
+        assert "ORIGINAL_ONLY" not in wire.request(
+            "session_text", {"id": other, "scroll_offset": 0})["value"]
+        assert len(window.command("windows")["windows"]) == 2
+        measurements["dedicated_window_keeps_original_input_target"] = True
+
+        # A detached application must close the invoking CLI's capture pipes.
+        cold = root / "activation"
+        cold.mkdir(mode=0o700)
+        pid_file = cold / "app.pid"
+        launcher = cold / "launcher"
+        launcher.write_text(f"#!/bin/sh\nprintf '%s' \"$$\" > {shlex.quote(str(pid_file))}\n"
+                            f"exec {shlex.quote(str(BIN / 'tuty-app'))} \"$@\"\n")
+        launcher.chmod(0o700)
         try:
-            assert replacement.server != wire.server
-            assert replacement.request("list")["value"] == []
-            assert not (root / "unexpected-input").exists()
+            result = subprocess.run(
+                [BIN / "tuty", "--socket", cold / "control.sock", "open", "--session",
+                 "11111111-1111-4111-8111-111111111111"],
+                env=dict(os.environ, TUTY_APP_BIN=str(launcher), TUTY_TEST_HIDDEN="1",
+                         TUTY_SETTINGS=str(cold / "settings.toml")),
+                capture_output=True, text=True, timeout=8,
+            )
+            assert result.returncode and "unknown session" in result.stderr.lower(), result.stderr
         finally:
-            replacement.close()
-        measurements["server_loss_observed"] = True
+            if pid_file.exists():
+                os.kill(int(pid_file.read_text()), signal.SIGTERM)
+        measurements["cold_cli_capture_reached_eof"] = True
+
         (root / "results.json").write_text(json.dumps(measurements, indent=2) + "\n")
         print(json.dumps({"passed": True, "artifacts": str(root), **measurements}, indent=2))
     finally:
-        for window in windows:
-            if window.process.poll() is None:
-                window.close(force=True)
         if wire:
             wire.close()
-        if server.poll() is None:
-            server.terminate()
-            server.wait(timeout=5)
-        for owner in own_servers(root / "control.sock"):
-            os.kill(owner, signal.SIGTERM)
-        for owner in own_servers(root / "race/control.sock"):
-            os.kill(owner, signal.SIGTERM)
+        server.terminate()
         server_log.close()
 
 
@@ -354,16 +457,11 @@ def screen_with(wire, session, marker):
     return screen if marker in "".join(cell["text"] for cell in screen["cells"]) else None
 
 
-def sample_processes(server_pid, gui_pid):
-    output = subprocess.check_output(
-        ["ps", "-p", f"{server_pid},{gui_pid}", "-o", "pid=,%cpu=,rss="], text=True,
-    )
-    samples = {}
-    for line in output.splitlines():
-        pid, cpu, rss = line.split()
-        name = "server" if int(pid) == server_pid else "gui"
-        samples[name] = {"cpu_percent": float(cpu), "rss_kib": int(rss)}
-    return samples
+def sample_app(pid):
+    cpu, rss = subprocess.check_output(
+        ["ps", "-p", str(pid), "-o", "%cpu=,rss="], text=True,
+    ).split()
+    return {"cpu_percent": float(cpu), "rss_kib": int(rss)}
 
 
 def process_exists(pid):
@@ -378,7 +476,7 @@ def own_servers(path):
     result = []
     for line in subprocess.check_output(["ps", "-axo", "pid=,command="], text=True).splitlines():
         fields = line.strip().split(None, 1)
-        if len(fields) == 2 and fields[1] == str(BIN / "tuty-server") + " --socket " + str(path):
+        if len(fields) == 2 and fields[1] == str(BIN / "tuty-app") + " --socket " + str(path) + " --start-without-window":
             result.append(int(fields[0]))
     return result
 

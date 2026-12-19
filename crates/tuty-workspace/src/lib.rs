@@ -1,11 +1,9 @@
 //! Local session owner. The GUI is a disposable client.
 mod automation;
-mod session;
 mod workspace;
 use anyhow::{Context, Result};
 use automation::Automation;
 use fs2::FileExt;
-use session::{CloseState, Session};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -24,8 +22,15 @@ use tuty_protocol::{
     LayoutAction, MAX_REQUEST_FRAME, MAX_RESPONSE_FRAME, Request, Response, SessionId, Size,
     Status, SurfaceId, VERSION,
 };
+use tuty_session::{CloseState, Session};
 use uuid::Uuid;
 use workspace::Store;
+
+pub struct OpenWindow {
+    pub session: Option<SessionId>,
+    pub controlled: bool,
+    pub reply: tokio::sync::oneshot::Sender<Result<(), (ErrorCode, String)>>,
+}
 
 struct Registry {
     sessions: HashMap<SessionId, Arc<Session>>,
@@ -34,12 +39,18 @@ struct Registry {
     running: HashSet<SessionId>,
     automation: Automation,
     socket: PathBuf,
+    session_executable: Option<PathBuf>,
+    windows: Option<tokio::sync::mpsc::Sender<OpenWindow>>,
 }
 impl Registry {
     fn register(&mut self, session: Arc<Session>) {
         self.running.insert(session.id);
-        self.automation
-            .publish(session.target, EventKind::Started { pid: session.pid });
+        self.automation.publish(
+            session.target,
+            EventKind::Started {
+                pid: session.info().pid,
+            },
+        );
         self.sessions.insert(session.id, session);
     }
 
@@ -72,26 +83,49 @@ struct Workspaces {
     mutation: Arc<tokio::sync::Mutex<()>>,
 }
 impl Workspaces {
-    async fn save_directories(&self, registry: &Shared) -> Result<()> {
+    async fn save_directories(&self, registry: &Shared, refresh: bool) -> Result<()> {
         let store = self.store.clone();
         let registry = registry.clone();
-        let mutation = self.mutation.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
-            let _mutation = mutation;
-            let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
-            let sessions: Vec<_> = {
+            let (sessions, pending): (Vec<_>, Vec<_>) = {
+                let store = store.lock().unwrap_or_else(|e| e.into_inner());
                 let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
-                store
+                let sessions = store
                     .model
                     .bound_sessions()
                     .filter_map(|(surface, id)| {
                         Some((surface, registry.sessions.get(&id)?.clone()))
                     })
-                    .collect()
+                    .collect();
+                let pending = store
+                    .pending_close()
+                    .iter()
+                    .map(|&id| (id, registry.sessions.get(&id).cloned()))
+                    .collect();
+                (sessions, pending)
             };
-            let directories = sessions
+            let completed: Vec<_> = pending
+                .into_iter()
+                .filter(|(_, session)| {
+                    session
+                        .as_ref()
+                        .is_none_or(|session| session.discard().is_ok())
+                })
+                .map(|(id, _)| id)
+                .collect();
+            let directories: Vec<_> = sessions
                 .iter()
-                .map(|(surface, session)| (*surface, session.id, session.directory()));
+                .filter_map(|(surface, session)| {
+                    if refresh {
+                        let _ = session.try_info();
+                    }
+                    session
+                        .confirmed_directory()
+                        .map(|directory| (*surface, session.id, directory))
+                })
+                .collect();
+            let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+            store.finish_close(&completed)?;
             let targets = store.checkpoint_directories(directories)?;
             if !targets.is_empty() {
                 let revision = store.model.revision();
@@ -114,7 +148,7 @@ impl Workspaces {
             tokio::select! {
                 _ = &mut stop => break,
                 _ = ticks.tick() => {
-                    if let Err(error) = self.save_directories(&registry).await {
+                    if let Err(error) = self.save_directories(&registry, false).await {
                         eprintln!("save terminal directories: {error:#}");
                     }
                 }
@@ -176,8 +210,30 @@ impl Server {
             );
             fs::remove_file(path)?;
         }
+        let sessions: HashMap<_, _> = Session::discover(path)?
+            .into_iter()
+            .map(|session| (session.id, Arc::new(session)))
+            .collect();
+        let running = sessions
+            .iter()
+            .filter(|(_, session)| matches!(session.status(), Status::Running))
+            .map(|(&id, _)| id)
+            .collect();
+        let mut store = Store::open(directory.join("layout.json"))?;
+        store.reconcile(|id| sessions.contains_key(&id))?;
+        let completed: Vec<_> = store
+            .pending_close()
+            .iter()
+            .copied()
+            .filter(|id| {
+                sessions
+                    .get(id)
+                    .is_none_or(|session| session.discard().is_ok())
+            })
+            .collect();
+        store.finish_close(&completed)?;
         let workspaces = Workspaces {
-            store: Arc::new(Mutex::new(Store::open(directory.join("layout.json"))?)),
+            store: Arc::new(Mutex::new(store)),
             mutation: Arc::new(tokio::sync::Mutex::new(())),
         };
         let listener = UnixListener::bind(path).context("bind control socket")?;
@@ -188,23 +244,40 @@ impl Server {
             workspaces,
             runtime_lock: lock,
             registry: Arc::new(Mutex::new(Registry {
-                sessions: HashMap::new(),
+                sessions,
                 attachments: HashMap::new(),
                 gui: HashSet::new(),
-                running: HashSet::new(),
+                running,
                 automation: Automation::new(
                     config
                         .map(|path| std::env::current_dir().map(|directory| directory.join(path)))
                         .transpose()?,
                 ),
                 socket: std::env::current_dir()?.join(path),
+                windows: None,
+                session_executable: None,
             })),
             instance: Uuid::new_v4(),
         })
     }
+    pub fn set_session_executable(&mut self, executable: PathBuf) {
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_executable = Some(executable);
+    }
+
+    pub fn set_window_requests(&mut self, requests: tokio::sync::mpsc::Sender<OpenWindow>) {
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .windows = Some(requests);
+    }
+
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         tokio::pin!(shutdown);
         let mut clients = JoinSet::new();
+        let (stop_clients, _) = tokio::sync::watch::channel(false);
         let (stop_hooks, hooks) = automation::spawn_hooks(self.registry.clone());
         let (stop_checkpoint, checkpoint_signal) = tokio::sync::oneshot::channel();
         let checkpoint = tokio::spawn(
@@ -214,10 +287,25 @@ impl Server {
         );
         let mut lifecycle = tokio::time::interval(Duration::from_millis(50));
         lifecycle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut refresh = None;
         let result = loop {
             tokio::select! {
                 _ = &mut shutdown => break Ok(()),
-                _ = lifecycle.tick() => self.registry.lock().unwrap_or_else(|e| e.into_inner()).observe_exits(),
+                _ = lifecycle.tick() => {
+                    let registry = self.registry.clone();
+                    if refresh.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+                        refresh = Some(tokio::task::spawn_blocking(move || {
+                            let sessions: Vec<_> = {
+                                let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                                registry.running.iter().filter_map(|id| registry.sessions.get(id).cloned()).collect()
+                            };
+                            for session in sessions {
+                                let _ = session.try_info();
+                            }
+                            registry.lock().unwrap_or_else(|e| e.into_inner()).observe_exits();
+                        }));
+                    }
+                },
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 connection = self.listener.accept() => {
                     let socket = match connection {
@@ -230,37 +318,22 @@ impl Server {
                     let registry = self.registry.clone();
                     let workspaces = self.workspaces.clone();
                     let instance = self.instance;
+                    let stopping = stop_clients.subscribe();
                     clients.spawn(async move {
-                        let _ = connection_loop(socket, registry, workspaces, instance).await;
+                        let _ = connection_loop(socket, registry, workspaces, instance, stopping).await;
                     });
                 }
             }
         };
+        if let Some(refresh) = refresh {
+            refresh.await?;
+        }
         let _ = stop_hooks.send(());
-        clients.abort_all();
+        let _ = stop_clients.send(true);
         while clients.join_next().await.is_some() {}
         let _ = stop_checkpoint.send(());
         checkpoint.await?;
-        let sessions: Vec<_> = {
-            let _mutation = self.workspaces.mutation.lock().await;
-            self.registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .sessions
-                .values()
-                .cloned()
-                .collect()
-        };
-        for session in &sessions {
-            session.terminate();
-        }
-        tokio::task::spawn_blocking(move || {
-            for session in sessions {
-                session.join_worker();
-            }
-        })
-        .await?;
-        let saved = self.workspaces.save_directories(&self.registry).await;
+        let saved = self.workspaces.save_directories(&self.registry, true).await;
         hooks.await?;
         saved.context("save terminal directories at shutdown")?;
         result
@@ -403,12 +476,15 @@ impl Connection {
             let target = next.layout_target(&action);
             let changed = next.apply(action).map_err(invalid)?;
             if changed {
+                next.queue_close(stop.iter().map(|session| session.id));
                 store.commit(next).map_err(internal)?;
-                // Persistence can fail. Don't touch any process until the entire
-                // edit has committed, including both sides of a split.
-                for session in stop {
-                    session.terminate();
-                }
+                // Never terminate a process before its exact binding was committed.
+                let completed: Vec<_> = stop
+                    .into_iter()
+                    .filter(|session| session.discard().is_ok())
+                    .map(|session| session.id)
+                    .collect();
+                store.finish_close(&completed).map_err(internal)?;
             }
             let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
             if changed {
@@ -471,14 +547,19 @@ impl Connection {
                 });
                 let mut cwd = saved.to_path_buf();
                 if let Some(session) = existing {
-                    let info = session.info();
+                    let mut info = session.info();
+                    if let Some(directory) = session.confirmed_directory() {
+                        cwd = directory;
+                    }
                     if matches!(info.status, Status::Running) {
+                        // Before the first successful Info, keep the same cwd
+                        // already published in the restored workspace tree.
+                        info.cwd = cwd;
                         return Ok(Response::Launched(LaunchInfo {
                             surface,
                             session: info,
                         }));
                     }
-                    cwd = info.cwd;
                 }
                 if !cwd.is_dir() {
                     let workspace = next.owner(surface).map_err(internal)?;
@@ -502,16 +583,35 @@ impl Connection {
                 surface: Some(surface),
                 session: None,
             };
-            let socket = registry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .socket
-                .clone();
-            let session = Arc::new(Session::spawn(create, &socket, target).map_err(invalid)?);
-            let info = session.info();
-            next.bind(surface, info.id, info.cwd.clone())
+            let (socket, executable) = {
+                let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                (registry.socket.clone(), registry.session_executable.clone())
+            };
+            let id = SessionId::new();
+            let previous = store.model.clone();
+            next.bind(surface, id, create.cwd.clone())
                 .map_err(internal)?;
             store.commit(next).map_err(internal)?;
+            let session = match Session::spawn(id, create, &socket, target, executable.as_deref()) {
+                Ok(session) => Arc::new(session),
+                Err(error) => {
+                    let recovered = Session::discover(&socket)
+                        .map_err(internal)?
+                        .into_iter()
+                        .find(|session| session.id == id);
+                    if let Some(session) = recovered {
+                        registry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .sessions
+                            .insert(id, Arc::new(session));
+                    } else {
+                        store.commit(previous).map_err(internal)?;
+                    }
+                    return Err(invalid(error));
+                }
+            };
+            let info = session.info();
             let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
             registry.automation.publish(
                 session.target,
@@ -552,14 +652,18 @@ impl Connection {
                 }
                 Request::Create(create) => {
                     validate_create(&create)?;
-                    let socket = self
-                        .registry
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .socket
-                        .clone();
+                    let (socket, executable) = {
+                        let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                        (registry.socket.clone(), registry.session_executable.clone())
+                    };
                     let session = tokio::task::spawn_blocking(move || {
-                        Session::spawn(create, &socket, EventTarget::default())
+                        Session::spawn(
+                            SessionId::new(),
+                            create,
+                            &socket,
+                            EventTarget::default(),
+                            executable.as_deref(),
+                        )
                     })
                     .await
                     .map_err(internal)?
@@ -588,7 +692,7 @@ impl Connection {
                         self.attached = Some(id);
                         self.last_view = None;
                         drop(registry);
-                        session.set_view_palette(None);
+                        let _ = session.set_view_palette(None);
                     }
                     Response::Ok
                 }
@@ -610,7 +714,9 @@ impl Connection {
                     Response::Ok
                 }
                 Request::SetTerminalPalette { id, palette } => {
-                    self.session(id, true)?.set_view_palette(Some(palette));
+                    self.session(id, true)?
+                        .set_view_palette(Some(palette))
+                        .map_err(operation_error)?;
                     Response::Ok
                 }
                 Request::Screen {
@@ -625,7 +731,10 @@ impl Connection {
                         } else {
                             None
                         };
-                    match session.screen(revision, scroll_offset) {
+                    match session
+                        .screen(revision, scroll_offset)
+                        .map_err(operation_error)?
+                    {
                         Some(screen) => {
                             self.last_view = Some((screen.revision, scroll_offset));
                             Response::Screen(screen)
@@ -641,14 +750,11 @@ impl Connection {
                     end,
                 } => {
                     let session = self.session(id, true)?;
-                    let state = session.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if state.terminal.revision() != revision {
-                        return Err(failure(
-                            ErrorCode::StaleScreen,
-                            "terminal changed; select again",
-                        ));
-                    }
-                    Response::Text(state.terminal.copy(scroll_offset, start, end))
+                    Response::Text(
+                        session
+                            .copy(revision, scroll_offset, start, end)
+                            .map_err(operation_error)?,
+                    )
                 }
                 Request::Tree {
                     revision,
@@ -722,6 +828,33 @@ impl Connection {
                             .expect("unconditional command list"),
                     )
                 }
+                Request::OpenWindow { session } => {
+                    let (sender, controlled) = {
+                        let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                        if session.is_some_and(|id| !registry.sessions.contains_key(&id)) {
+                            return Err(failure(ErrorCode::UnknownSession, "unknown session"));
+                        }
+                        (
+                            registry.windows.clone(),
+                            session.is_some_and(|id| registry.attachments.contains_key(&id)),
+                        )
+                    };
+                    let sender =
+                        sender.ok_or_else(|| operation_error(ErrorCode::GuiUnavailable))?;
+                    let (reply, result) = tokio::sync::oneshot::channel();
+                    sender
+                        .try_send(OpenWindow {
+                            session,
+                            controlled,
+                            reply,
+                        })
+                        .map_err(|_| operation_error(ErrorCode::GuiUnavailable))?;
+                    tokio::time::timeout(Duration::from_secs(3), result)
+                        .await
+                        .map_err(internal)?
+                        .map_err(internal)??;
+                    Response::Ok
+                }
                 Request::GuiPresence => {
                     self.registry
                         .lock()
@@ -737,9 +870,11 @@ impl Connection {
                     }))
                     .await?
                 }
-                Request::SessionText { id, scroll_offset } => {
-                    Response::Text(self.session(id, false)?.text(scroll_offset))
-                }
+                Request::SessionText { id, scroll_offset } => Response::Text(
+                    self.session(id, false)?
+                        .text(scroll_offset)
+                        .map_err(operation_error)?,
+                ),
                 Request::SessionInput { id, input } => {
                     if !matches!(
                         input,
@@ -776,9 +911,12 @@ impl Connection {
                 }
                 Request::Terminate { id } => {
                     let session = self.session(id, false)?;
-                    session.terminate();
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                    while matches!(session.info().status, Status::Running) {
+                    session.terminate().map_err(operation_error)?;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+                    while session
+                        .try_info()
+                        .map_or(true, |info| matches!(info.status, Status::Running))
+                    {
                         if tokio::time::Instant::now() >= deadline {
                             return Err(failure(ErrorCode::Internal, "termination timed out"));
                         }
@@ -812,6 +950,9 @@ fn operation_error(code: ErrorCode) -> Failure {
         match code {
             ErrorCode::QueueFull => "input queue is full; input was not accepted",
             ErrorCode::Exited => "session has exited",
+            ErrorCode::SessionUnavailable => {
+                "terminal owner is unavailable; the session was not replaced"
+            }
             _ => "invalid terminal operation",
         },
     )
@@ -866,8 +1007,12 @@ async fn connection_loop(
     registry: Shared,
     workspaces: Workspaces,
     instance: Uuid,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let hello = tokio::time::timeout(Duration::from_secs(5), read_request(&mut socket)).await??;
+    let hello = tokio::select! {
+        _ = stopping.changed() => return Ok(()),
+        hello = tokio::time::timeout(Duration::from_secs(5), read_request(&mut socket)) => hello??,
+    };
     if !matches!(hello, Request::Hello { version: VERSION }) {
         respond(
             &mut socket,
@@ -895,7 +1040,11 @@ async fn connection_loop(
         last_view: None,
     };
     loop {
-        let request = read_request(&mut socket).await?;
+        let request = tokio::select! {
+            biased;
+            _ = stopping.changed() => return Ok(()),
+            request = read_request(&mut socket) => request?,
+        };
         let response = connection.dispatch(request).await;
         respond(&mut socket, response).await?;
     }

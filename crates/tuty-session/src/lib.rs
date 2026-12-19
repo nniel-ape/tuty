@@ -1,0 +1,548 @@
+//! Private transport to the process that owns a single terminal.
+mod daemon;
+mod terminal;
+
+use anyhow::{Context, Result};
+pub use daemon::run_daemon;
+use fs2::FileExt;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        net::UnixStream,
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+pub use terminal::CloseState;
+use tuty_protocol::{
+    Create, ErrorCode, EventTarget, Input, Screen, SessionId, SessionInfo, Size, Status,
+    TerminalPalette,
+};
+
+const LIMIT: usize = 96 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct Launch {
+    create: Create,
+    control: PathBuf,
+    target: EventTarget,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Operation {
+    Info,
+    CloseState,
+    Text(usize),
+    Screen(Option<u64>, usize),
+    Copy(u64, usize, usize, usize),
+    Palette(Option<TerminalPalette>),
+    Input(Input),
+    Resize(Size),
+    Terminate,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Reply {
+    Info(SessionInfo),
+    CloseState(CloseState),
+    Text(String),
+    Screen(Option<Screen>),
+    Done,
+    Error(ErrorCode),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Record {
+    target: EventTarget,
+    info: SessionInfo,
+    revision: Option<u64>,
+}
+
+fn read_message<T: DeserializeOwned>(mut stream: impl Read) -> Result<T> {
+    let mut length = [0; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_be_bytes(length) as usize;
+    anyhow::ensure!(length <= LIMIT, "terminal response exceeds frame limit");
+    let mut data = vec![0; length];
+    stream.read_exact(&mut data)?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
+fn write_message(mut stream: impl Write, value: &impl Serialize) -> Result<()> {
+    let data = serde_json::to_vec(value)?;
+    anyhow::ensure!(data.len() <= LIMIT, "terminal request exceeds frame limit");
+    stream.write_all(&(data.len() as u32).to_be_bytes())?;
+    stream.write_all(&data)?;
+    Ok(())
+}
+
+pub struct Session {
+    pub id: SessionId,
+    pub target: EventTarget,
+    endpoint: PathBuf,
+    record: PathBuf,
+    cached: Mutex<SessionCache>,
+}
+
+struct SessionCache {
+    info: SessionInfo,
+    revision: Option<u64>,
+    cwd_confirmed: bool,
+}
+
+fn sibling() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("TUTY_SESSION_BIN") {
+        return Ok(path.into());
+    }
+    let exe = std::env::current_exe()?;
+    let directory = exe.parent().context("missing executable directory")?;
+    let directory = if directory.ends_with("deps") {
+        directory.parent().context("missing target directory")?
+    } else {
+        directory
+    };
+    Ok(directory.join("tuty-session"))
+}
+
+fn private_directory(directory: &Path) -> Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = fs::symlink_metadata(directory)?;
+    anyhow::ensure!(
+        metadata.is_dir()
+            && metadata.uid() == nix::unistd::geteuid().as_raw()
+            && metadata.permissions().mode() & 0o077 == 0,
+        "invalid session directory"
+    );
+    Ok(())
+}
+
+fn session_directory(control: &Path) -> Result<PathBuf> {
+    let directory = control
+        .parent()
+        .context("missing runtime directory")?
+        .join("sessions");
+    private_directory(&directory)?;
+    Ok(directory)
+}
+
+/// A Unix socket has a much shorter path limit than the workspace files.
+fn session_endpoint(control: &Path, id: SessionId) -> Result<PathBuf> {
+    let directory = PathBuf::from(format!("/tmp/tuty-{}", nix::unistd::geteuid()));
+    private_directory(&directory)?;
+    // The runtime lock and the socket must refer to the same profile even
+    // when someone copies its session records into a new directory.
+    let profile = fs::metadata(control.parent().context("missing runtime directory")?)?;
+    let id = id.to_string().replace('-', "");
+    Ok(directory.join(format!("{:x}-{:x}-{id}.sock", profile.dev(), profile.ino())))
+}
+
+use std::os::unix::fs::DirBuilderExt;
+
+impl Session {
+    pub fn discover(control: &Path) -> Result<Vec<Self>> {
+        let directory = session_directory(control)?;
+        let mut sessions = Vec::new();
+        for entry in fs::read_dir(&directory)? {
+            let path = entry?.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Record {
+                target,
+                info,
+                revision,
+            } = serde_json::from_reader(File::open(&path)?)?;
+            let session = Self {
+                id: info.id,
+                target,
+                endpoint: session_endpoint(control, info.id)?,
+                record: path.clone(),
+                cached: Mutex::new(SessionCache {
+                    info,
+                    revision,
+                    cwd_confirmed: false,
+                }),
+            };
+            if session.is_owned()? {
+                sessions.push(session);
+                continue;
+            }
+
+            // Opening the old metadata inode does not pin the daemon's
+            // state. Re-read after the lifetime lock has been released.
+            let record = session.read_record()?;
+            if !matches!(record.info.status, Status::Running) && !session.discard_requested() {
+                *session.cached.lock().unwrap_or_else(|e| e.into_inner()) = SessionCache {
+                    info: record.info,
+                    revision: record.revision,
+                    cwd_confirmed: true,
+                };
+                sessions.push(session);
+            } else {
+                session.remove_records()?;
+            }
+        }
+        Ok(sessions)
+    }
+
+    pub fn is_owned(&self) -> Result<bool> {
+        let lock = match File::open(self.record.with_extension("lock")) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        match FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn spawn(
+        id: SessionId,
+        create: Create,
+        control: &Path,
+        mut target: EventTarget,
+        executable: Option<&Path>,
+    ) -> Result<Self> {
+        target.session = Some(id);
+        let endpoint = session_endpoint(control, id)?;
+        let record = session_directory(control)?
+            .join(id.to_string().replace('-', ""))
+            .with_extension("json");
+        let initial = SessionInfo {
+            id,
+            pid: 0,
+            cwd: create.cwd.clone(),
+            title: String::new(),
+            status: Status::Running,
+        };
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(record.with_extension("lock"))?;
+        FileExt::try_lock_exclusive(&lock)?;
+        save(
+            &record,
+            &Record {
+                target,
+                info: initial.clone(),
+                revision: None,
+            },
+        )?;
+        let session = Self {
+            id,
+            endpoint,
+            target,
+            record,
+            cached: Mutex::new(SessionCache {
+                info: initial,
+                revision: None,
+                cwd_confirmed: false,
+            }),
+        };
+        let executable = executable.map(Path::to_path_buf).map_or_else(sibling, Ok)?;
+        let mut child = Command::new(executable)
+            .arg(&session.endpoint)
+            .arg(&session.record)
+            .stdin(Stdio::piped())
+            // The helper inherits the open file description, so ownership
+            // has no gap even if the application dies during spawn.
+            .stdout(Stdio::from(lock))
+            .process_group(0)
+            .spawn()
+            .context("start terminal session helper")?;
+        let started = write_message(
+            child.stdin.take().context("missing helper startup pipe")?,
+            &Launch {
+                create,
+                control: control.into(),
+                target,
+            },
+        );
+        if let Err(error) = started {
+            let _ = child.wait();
+            return Err(error);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if session.try_info().is_ok_and(|info| info.pid != 0) {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(session);
+            }
+            if let Some(status) = child.try_wait()? {
+                anyhow::bail!("terminal session helper exited: {status}");
+            }
+            if Instant::now() >= deadline {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                anyhow::bail!("terminal session startup could not be confirmed");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn call(&self, operation: Operation) -> Result<Reply> {
+        let mut socket = UnixStream::connect(&self.endpoint)?;
+        socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+        socket.set_write_timeout(Some(Duration::from_millis(500)))?;
+        write_message(&mut socket, &operation)?;
+        read_message(socket)
+    }
+
+    fn read_record(&self) -> Result<Record> {
+        let record: Record = serde_json::from_reader(File::open(&self.record)?)?;
+        anyhow::ensure!(
+            record.info.id == self.id,
+            "terminal session identity mismatch"
+        );
+        Ok(record)
+    }
+
+    fn finished(&self) -> Result<Screen> {
+        anyhow::ensure!(!self.discard_requested(), "terminal output was discarded");
+        let archive = fs::read(self.record.with_extension("exit"))?;
+        anyhow::ensure!(!self.discard_requested(), "terminal output was discarded");
+        Ok(serde_json::from_slice(&archive)?)
+    }
+
+    fn finished_revision(&self) -> Option<u64> {
+        self.cached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision
+    }
+
+    fn archived_screen(&self) -> Result<Screen> {
+        let screen = self.finished()?;
+        // The helper publishes its final record after writing the viewport.
+        // Remember the revision even when the last live poll raced with exit.
+        self.cached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision = Some(screen.revision);
+        Ok(screen)
+    }
+
+    pub fn try_info(&self) -> Result<SessionInfo> {
+        let (info, revision, confirmed) = match self.call(Operation::Info) {
+            Ok(Reply::Info(info)) => (info, None, true),
+            _ => {
+                let owned = self.is_owned()?;
+                let record = self.read_record()?;
+                if !matches!(record.info.status, Status::Running) {
+                    (record.info, record.revision, true)
+                } else if owned {
+                    anyhow::bail!("terminal owner is unavailable");
+                } else {
+                    let mut info = self.info();
+                    info.status = Status::Failed {
+                        message: "terminal owner exited without a result".into(),
+                    };
+                    (info, None, false)
+                }
+            }
+        };
+        anyhow::ensure!(info.id == self.id, "terminal session identity mismatch");
+        let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        cached.info = info.clone();
+        cached.revision = revision;
+        cached.cwd_confirmed |= confirmed;
+        Ok(info)
+    }
+
+    pub fn info(&self) -> SessionInfo {
+        self.cached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .info
+            .clone()
+    }
+
+    pub fn confirmed_directory(&self) -> Option<PathBuf> {
+        let cache = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        cache.cwd_confirmed.then(|| cache.info.cwd.clone())
+    }
+
+    fn discard_requested(&self) -> bool {
+        self.record.with_extension("discard").exists()
+    }
+
+    fn remove_records(&self) -> Result<()> {
+        for path in [
+            self.endpoint.clone(),
+            self.record.with_extension("exit"),
+            self.record.with_extension("lock"),
+            self.record.with_extension("discard"),
+            self.record.clone(),
+        ] {
+            remove_if_present(&path)?;
+        }
+        Ok(())
+    }
+
+    pub fn discard(&self) -> Result<(), ErrorCode> {
+        save(&self.record.with_extension("discard"), &()).map_err(|_| ErrorCode::Internal)?;
+        remove_if_present(&self.record.with_extension("exit")).map_err(|_| ErrorCode::Internal)?;
+        if self.is_owned().map_err(|_| ErrorCode::Internal)? {
+            self.terminate()?;
+        }
+        Ok(())
+    }
+
+    pub fn status(&self) -> Status {
+        self.info().status
+    }
+
+    pub fn close_state(&self) -> CloseState {
+        match self.call(Operation::CloseState) {
+            Ok(Reply::CloseState(state)) => state,
+            _ if !self.is_owned().unwrap_or(true) => CloseState::Idle,
+            _ => CloseState::Busy,
+        }
+    }
+
+    pub fn text(&self, offset: usize) -> Result<String, ErrorCode> {
+        match self.call(Operation::Text(offset)) {
+            Ok(Reply::Text(text)) => Ok(text),
+            _ => self
+                .finished()
+                .map(|screen| {
+                    screen_text(&screen, 0, screen.cells.len().saturating_sub(1))
+                        .trim_end_matches('\n')
+                        .to_owned()
+                })
+                .map_err(|_| ErrorCode::SessionUnavailable),
+        }
+    }
+
+    pub fn screen(
+        &self,
+        revision: Option<u64>,
+        offset: usize,
+    ) -> Result<Option<Screen>, ErrorCode> {
+        if revision.is_some() && self.finished_revision() == revision && !self.discard_requested() {
+            return Ok(None);
+        }
+        match self.call(Operation::Screen(revision, offset)) {
+            Ok(Reply::Screen(screen)) => Ok(screen),
+            _ => self
+                .archived_screen()
+                .map(|screen| (Some(screen.revision) != revision).then_some(screen))
+                .map_err(|_| ErrorCode::SessionUnavailable),
+        }
+    }
+
+    pub fn copy(
+        &self,
+        revision: u64,
+        offset: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<String, ErrorCode> {
+        match self.call(Operation::Copy(revision, offset, start, end)) {
+            Ok(Reply::Text(text)) => Ok(text),
+            Ok(Reply::Error(code)) => Err(code),
+            _ => {
+                let screen = self.finished().map_err(|_| ErrorCode::StaleScreen)?;
+                if screen.revision != revision || offset != screen.scroll_offset {
+                    return Err(ErrorCode::StaleScreen);
+                }
+                Ok(screen_text(&screen, start, end))
+            }
+        }
+    }
+
+    fn change(&self, operation: Operation) -> Result<(), ErrorCode> {
+        match self.call(operation) {
+            Ok(Reply::Done) => Ok(()),
+            Ok(Reply::Error(code)) => Err(code),
+            _ if !matches!(
+                self.try_info().map(|info| info.status),
+                Ok(Status::Running) | Err(_)
+            ) =>
+            {
+                Err(ErrorCode::Exited)
+            }
+            _ => Err(ErrorCode::SessionUnavailable),
+        }
+    }
+
+    pub fn set_view_palette(&self, value: Option<TerminalPalette>) -> Result<(), ErrorCode> {
+        match self.change(Operation::Palette(value)) {
+            Err(ErrorCode::Exited) => Ok(()),
+            outcome => outcome,
+        }
+    }
+    pub fn input(&self, input: Input) -> Result<(), ErrorCode> {
+        self.change(Operation::Input(input))
+    }
+    pub fn resize(&self, size: Size) -> Result<(), ErrorCode> {
+        self.change(Operation::Resize(size))
+    }
+    pub fn terminate(&self) -> Result<(), ErrorCode> {
+        match self.change(Operation::Terminate) {
+            Err(ErrorCode::Exited) => Ok(()),
+            result => result,
+        }
+    }
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().context("missing record directory")?)?;
+    {
+        let mut writer = std::io::BufWriter::new(&mut file);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+    }
+    file.persist(path)?;
+    Ok(())
+}
+
+/// Extract a selection from a saved viewport.
+fn screen_text(screen: &Screen, start: usize, end: usize) -> String {
+    let columns = usize::from(screen.size.columns);
+    if columns == 0 || start >= screen.cells.len() || end >= screen.cells.len() {
+        return String::new();
+    }
+    let (start, end) = (start.min(end), start.max(end));
+    let mut text = String::new();
+    for row in start / columns..=end / columns {
+        let first = start.max(row * columns);
+        let last = end.min((row + 1) * columns - 1);
+        let line: String = screen.cells[first..=last]
+            .iter()
+            .filter(|cell| !cell.spacer)
+            .map(|cell| cell.text.as_str())
+            .collect();
+        text.push_str(line.trim_end());
+        if last < end && !screen.cells[last].wrapline {
+            text.push('\n');
+        }
+    }
+    text
+}

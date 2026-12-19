@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from smoke import BIN, Wire, screen_with, until
+from smoke import AppProcess, BIN, Wire, screen_with, until
 
 
 def create(wire, program, args):
@@ -72,7 +72,7 @@ def main():
         root = Path(directory)
         root.chmod(0o700)
         path = root / "control.sock"
-        server = subprocess.Popen([BIN / "tuty-server", "--socket", path])
+        server = AppProcess(path)
         wire = None
         stalled = None
         try:
@@ -110,6 +110,12 @@ def main():
             start = time.perf_counter()
             gate.touch()
             loaded = measure_input(wire, foreground, "LOADED")
+            rows = subprocess.check_output(
+                ["ps", "-axo", "ppid=,%cpu=,rss=,command="], text=True,
+            ).splitlines()
+            helpers = [row.strip().split(None, 3) for row in rows
+                       if row.strip().split(None, 3)[0] == str(server.pid)]
+            helpers = [row for row in helpers if len(row) == 4 and str(BIN / "tuty-session") in row[3]]
             process = subprocess.check_output(
                 ["ps", "-p", str(server.pid), "-o", "%cpu=,rss="], text=True,
             ).split()
@@ -131,8 +137,11 @@ def main():
                 "foreground_only": baseline,
                 "under_load": loaded,
                 "after_viewport_fills": scrolling,
-                "server_cpu_percent_sample": float(process[0]),
-                "server_rss_kib_sample": int(process[1]),
+                "app_cpu_percent_sample": float(process[0]),
+                "app_rss_kib_sample": int(process[1]),
+                "helper_processes_sample": len(helpers),
+                "helper_cpu_percent_sample_sum": sum(float(row[1]) for row in helpers),
+                "helper_rss_kib_sample_sum": sum(int(row[2]) for row in helpers),
             }, indent=2))
         finally:
             if stalled:
