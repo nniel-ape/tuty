@@ -27,7 +27,9 @@ The GPUI test platform supplies an isolated clipboard. The test copies a termina
 
 The native [editor](extensions.md#editor) uses GPUI Kit on the same GPUI revision. The headless large-file test renders a 100,000-line buffer, moves the cursor to the end and inserts Unicode through GPUI key input. The native extension scenario moves a selected unsaved range between placements, edits and saves it, and follows a terminal link into the same editor. It also checks project search, Markdown scrolling, rotated PDF pages and image zoom.
 
-After building with the UI driver, run `python3 -B scripts/lsp_smoke.py` with `gopls` and `rust-analyzer` available. The script creates disposable Go and Rust projects. It checks diagnostics, edits, saving and cross-file definitions after a non-BMP character, and records the symbol popovers as screenshots. It also forces a missing server to check that editing still works.
+After building with the UI driver, run `python3 -B scripts/lsp_smoke.py` with `gopls` and `rust-analyzer` available. The script creates disposable Go and Rust projects in directories with parentheses. It checks diagnostics, symbol popovers, edits, saving and cross-file definitions after a non-BMP character. A stdio observer records method names and process exit codes. The test verifies a shared process, restart, the final shutdown and exit handshake, and editing with a missing server.
+
+Run `python3 -B scripts/lsp_smoke.py --many` to open 65 Go files, restart gopls and follow a definition from the first file to an unsaved declaration in the last one. The test then saves the change, closes each file and checks that the process exits.
 
 Run the native smoke from a macOS desktop session with Vim, htop and Python 3 installed:
 
