@@ -172,9 +172,10 @@ impl Service {
                                     && let Some(binding) = buffer.lsp.as_mut()
                                     && Rc::ptr_eq(&current, &binding.server.status)
                                     && binding.provider.snapshot.borrow().version == version
+                                    && !buffer.input.read(cx).is_composing()
                                     && (!buffer.saving
                                         || binding.provider.snapshot.borrow().text
-                                            == *buffer.input.read(cx).text())
+                                            == buffer.committed)
                                 {
                                     // rust-analyzer combines fresh parser diagnostics with the
                                     // last on-disk cargo check until the next successful save.
@@ -394,7 +395,13 @@ impl Binding {
         !self.diagnostics.is_empty()
     }
 
-    pub fn change(&mut self, input: &Entity<EditorState>, saving: bool, cx: &mut Context<Editor>) {
+    pub fn change(
+        &mut self,
+        input: &Entity<EditorState>,
+        committed: &Rope,
+        saving: bool,
+        cx: &mut Context<Editor>,
+    ) {
         input.update(cx, |state, cx| state.clear_hover_state(cx));
         if !self.diagnostics.is_empty() {
             self.publish(input, vec![], cx);
@@ -406,7 +413,7 @@ impl Binding {
         }
         let mut current = self.provider.snapshot.borrow_mut();
         current.version = self.server.version();
-        current.text = input.read(cx).text().clone();
+        current.text = committed.clone();
         let snapshot = current.clone();
         let server = self.server.clone();
         let timer = cx.background_executor().timer(Duration::from_millis(140));
@@ -419,6 +426,7 @@ impl Binding {
     pub fn finish_save(
         &mut self,
         input: &Entity<EditorState>,
+        committed: &Rope,
         success: bool,
         cx: &mut Context<Editor>,
     ) {
@@ -426,8 +434,8 @@ impl Binding {
             self.debounce = None;
             self.server.send(Request::Save(self.snapshot()));
         }
-        if &self.provider.snapshot.borrow().text != input.read(cx).text() {
-            self.change(input, false, cx);
+        if &self.provider.snapshot.borrow().text != committed {
+            self.change(input, committed, false, cx);
         }
     }
 
@@ -491,9 +499,11 @@ impl Editor {
                 && let Some(mut binding) =
                     Binding::attach(&b.source.path, server.clone(), &b.input, cx)
             {
-                if b.saving {
-                    binding.provider.snapshot.borrow_mut().text = previous.snapshot().text;
-                }
+                binding.provider.snapshot.borrow_mut().text = if b.saving {
+                    previous.snapshot().text
+                } else {
+                    b.committed.clone()
+                };
                 documents.push(binding.snapshot());
                 binding.publish(&b.input, vec![], cx);
                 b.lsp = Some(binding);
@@ -713,7 +723,7 @@ mod tests {
         scalar,
     };
     use crate::Source;
-    use gpui_kit::{AppContext, Task, TestAppContext, base::Root};
+    use gpui_kit::{AppContext, EntityInputHandler as _, Task, TestAppContext, base::Root};
     use std::{
         cell::{Cell, RefCell},
         path::Path,
@@ -777,7 +787,10 @@ mod tests {
                 "a delayed mouse hover must not send old text under the current version"
             );
             editor.update(cx, |v, cx| v.save(input.entity_id(), cx).detach());
-            input.update(cx, |s, cx| s.replace_all("unsaved B", w, cx));
+            input.update(cx, |s, cx| {
+                s.replace_all("unsaved B", w, cx);
+                s.replace_and_mark_text_in_range(Some(9..9), "仮", None, w, cx);
+            });
         })
         .unwrap();
         cx.run_until_parked();
@@ -785,7 +798,8 @@ mod tests {
         cx.update(|cx| {
             let b = editor.read(cx).current().unwrap();
             assert!(b.dirty);
-            assert_eq!(b.input.read(cx).text().to_string(), "unsaved B");
+            assert!(b.input.read(cx).is_composing());
+            assert_eq!(b.committed.to_string(), "unsaved B");
             let reply = b
                 .lsp
                 .as_ref()
@@ -829,7 +843,8 @@ mod tests {
                     b.lsp = Binding::attach(&path, old.clone(), &b.input, cx);
                     if n == 64 {
                         b.input.update(cx, |s, cx| {
-                            s.replace_all("package p\nconst Latest = 1", w, cx)
+                            s.replace_all("package p\nconst Latest = 1", w, cx);
+                            s.replace_and_mark_text_in_range(Some(0..0), "仮", None, w, cx);
                         });
                     }
                 }

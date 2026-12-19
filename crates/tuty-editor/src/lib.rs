@@ -54,6 +54,8 @@ struct Buffer {
     input: Entity<EditorState>,
     lsp: Option<lsp::Binding>,
     saved: Rope,
+    /// Last committed input event. Excludes an IME's provisional marked text.
+    committed: Rope,
     endings: files::Endings,
     line_history: LineHistory,
     markdown: Option<Entity<TextViewState>>,
@@ -64,8 +66,8 @@ struct Buffer {
 }
 
 impl Buffer {
-    fn modified(&self, cx: &App) -> bool {
-        self.input.read(cx).text() != &self.saved || self.endings != self.source.endings
+    fn modified(&self) -> bool {
+        self.committed != self.saved || self.endings != self.source.endings
     }
 }
 
@@ -227,7 +229,11 @@ impl Extension for Editor {
 
     fn available(&self, command: &str, cx: &App) -> bool {
         match command {
-            "save" => self.current().is_some_and(|b| !b.saving && b.modified(cx)),
+            "save" => self.current().is_some_and(|b| {
+                !b.saving
+                    && !b.input.read(cx).is_composing()
+                    && (b.dirty || b.input.read(cx).text() != &b.saved)
+            }),
             "close" => self.document().is_some(),
             "preview" => self
                 .current_path()
@@ -396,19 +402,22 @@ impl Editor {
                 .filter_map(Document::buffer_mut)
                 .find(|b| b.input == input)
             {
-                for (edit, _) in event.edits() {
-                    buffer.line_history.edit(
+                let state = input.read(cx);
+                for (edit, after) in event.edits() {
+                    buffer.line_history.apply(
                         &mut buffer.endings,
-                        edit.start_position.row,
-                        edit.old_end_position.row,
-                        edit.new_end_position.row,
+                        &buffer.committed,
+                        edit,
+                        after,
+                        || (state.text() == after).then(|| state.cursor()),
                     );
+                    buffer.committed = after.clone();
                 }
                 buffer.line_history.replay = None;
                 if let Some(binding) = &mut buffer.lsp {
-                    binding.change(&input, buffer.saving, cx);
+                    binding.change(&input, &buffer.committed, buffer.saving, cx);
                 }
-                let dirty = buffer.modified(cx);
+                let dirty = buffer.modified();
                 if dirty != buffer.dirty {
                     buffer.dirty = dirty;
                     view.changed(cx);
@@ -423,6 +432,7 @@ impl Editor {
             source,
             lsp,
             saved: input.read(cx).text().clone(),
+            committed: input.read(cx).text().clone(),
             input,
             dirty: false,
             saving: false,
@@ -498,7 +508,7 @@ impl Editor {
         else {
             return Task::ready(false);
         };
-        let snapshot = buffer.input.read(cx).text().clone();
+        let snapshot = buffer.committed.clone();
         let data = snapshot.clone();
         let source = buffer.source.clone();
         let endings = buffer.endings.clone();
@@ -521,13 +531,13 @@ impl Editor {
                 };
                 buffer.saving = false;
                 if let Some(binding) = &mut buffer.lsp {
-                    binding.finish_save(&buffer.input, result.is_ok(), cx);
+                    binding.finish_save(&buffer.input, &buffer.committed, result.is_ok(), cx);
                 }
                 match result {
                     Ok(source) => {
                         buffer.source = source;
                         buffer.saved = snapshot;
-                        buffer.dirty = buffer.modified(cx);
+                        buffer.dirty = buffer.modified();
                     }
                     Err(error) => {
                         view.error = Some(format!(
@@ -921,5 +931,88 @@ impl Render for Editor {
                     .child(div().flex_1().min_h_0().child(body)),
             )
             .children(self.picker(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Editor, Extension, Intent, Source};
+    use gpui_kit::{
+        AppContext as _, EntityInputHandler as _, Focusable as _, TestAppContext, base::Root,
+        test::TestWindowExt,
+    };
+
+    #[gpui_kit::test]
+    fn composition_replacing_a_newline_preserves_its_neighbors_and_undo(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        check_composition(cx, "first\r\nsecond\nlast", 0..6, "ésecond\nlast", false);
+        check_composition(
+            cx,
+            "🦀\nsame\r\nsame\nlast\r\n",
+            3..8,
+            "🦀\nésame\nlast\r\n",
+            true,
+        );
+    }
+
+    fn check_composition(
+        cx: &mut TestAppContext,
+        original: &str,
+        range: std::ops::Range<usize>,
+        changed: &str,
+        replace: bool,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("notes.txt");
+        std::fs::write(&path, original).unwrap();
+        let source = Source::read(path.clone(), root.path()).unwrap();
+        let mut editor = None;
+        let handle = cx.add_window(|w, cx| {
+            let view = cx.new(|cx| Editor::new(root.path().into(), w, cx));
+            view.update(cx, |v, cx| {
+                let index = v.add(source, w, cx);
+                v.select(index, None, w, cx);
+                v.focus_handle(cx).focus(w, cx);
+            });
+            editor = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        let editor = editor.unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let input = editor.read(cx).current().unwrap().input.clone();
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(
+                    Some(range),
+                    if replace { "e" } else { "é" },
+                    Some(1..1),
+                    w,
+                    cx,
+                );
+                if replace {
+                    input.replace_text_in_range(None, "é", w, cx);
+                } else {
+                    input.unmark_text(w, cx);
+                }
+            });
+        })
+        .unwrap();
+        for (key, expected) in [
+            (None, changed),
+            (Some("cmd-z"), original),
+            (Some("cmd-shift-z"), changed),
+        ] {
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.render_frame(cx);
+                if let Some(key) = key {
+                    w.press(key, cx);
+                }
+                editor.update(cx, |v, cx| v.handle(Intent::Command("save"), w, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        }
     }
 }

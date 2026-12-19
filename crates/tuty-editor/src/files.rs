@@ -1,6 +1,6 @@
 //! File system work runs on the background executor.
 use anyhow::{Context, Result, ensure};
-use gpui_kit::component::input::Rope;
+use gpui_kit::component::input::{InputEdit, Rope, RopeExt};
 use std::{
     fs,
     io::{Read, Write},
@@ -79,7 +79,35 @@ pub(super) struct LineHistory {
 }
 
 impl LineHistory {
-    pub fn edit(&mut self, endings: &mut Endings, start: usize, old_end: usize, new_end: usize) {
+    pub fn apply(
+        &mut self,
+        endings: &mut Endings,
+        before: &Rope,
+        edit: &InputEdit,
+        after: &Rope,
+        cursor: impl FnOnce() -> Option<usize>,
+    ) {
+        let start = edit.start_position.row;
+        let old_end = edit.old_end_position.row;
+        let new_end = edit.new_end_position.row;
+        // GPUI Kit 1.0 reports committed IME text as a single whole-buffer
+        // replacement. Exclude the unchanged tail from the replaced rows.
+        // Ordinary edits and replay already have their exact ranges.
+        let tail = if matches!(endings, Endings::Mixed(_))
+            && self.replay.is_none()
+            && old_end != new_end
+            && edit.start_byte == 0
+            && edit.old_end_byte == before.len()
+            && edit.new_end_byte == after.len()
+        {
+            unchanged_tail(before, after, cursor())
+        } else {
+            0
+        };
+        self.edit(endings, start, old_end - tail, new_end - tail);
+    }
+
+    fn edit(&mut self, endings: &mut Endings, start: usize, old_end: usize, new_end: usize) {
         let Endings::Mixed(tags) = endings else {
             return;
         };
@@ -129,6 +157,27 @@ impl LineHistory {
             tags.insert(old_end, &style.repeat(count));
         }
     }
+}
+
+fn unchanged_tail(before: &Rope, after: &Rope, cursor: Option<usize>) -> usize {
+    // When the caret belongs to this event it disambiguates repeated text.
+    // Compare rope slices directly, without copying the document.
+    if let Some(cursor) = cursor
+        && let Some(old) = before.len().checked_sub(after.len() - cursor)
+        && before
+            .try_slice(old..)
+            .is_ok_and(|s| s == after.slice(cursor..))
+    {
+        return after.lines_len() - 1 - after.offset_to_point(cursor).row;
+    }
+    // A later input event may already have moved the caret.
+    before
+        .bytes_at(before.len())
+        .reversed()
+        .zip(after.bytes_at(after.len()).reversed())
+        .take_while(|(a, b)| a == b)
+        .filter(|(a, _)| *a == b'\n')
+        .count()
 }
 
 #[derive(Clone)]
