@@ -25,6 +25,7 @@ pub(super) struct Snapshot {
 }
 
 pub(super) enum Request {
+    Reopen(Vec<Snapshot>),
     Sync(Snapshot),
     Save(Snapshot),
     Query(Snapshot, &'static str, Position, Reply),
@@ -96,7 +97,10 @@ async fn run(
         loop {
             let frame = read_frame(&mut reader).await;
             let failed = frame.is_err();
-            if messages.send(frame).await.is_err() || failed {
+            // Drain through EOF even after the session stops handling messages.
+            // Closing stdout while gopls flushes late diagnostics can cause SIGPIPE.
+            let _ = messages.send(frame).await;
+            if failed {
                 break;
             }
         }
@@ -114,13 +118,15 @@ async fn run(
     };
     let result = session.serve(inbox).await;
     if result.is_ok() {
-        let _ = timeout(Duration::from_secs(1), session.shutdown()).await;
+        // gopls waits for ongoing analysis before replying to shutdown. Use
+        // the normal request deadline so it can also receive the final exit.
+        let _ = timeout(TIMEOUT, session.shutdown()).await;
     }
     drop(session);
-    reader.abort();
-    if timeout(Duration::from_secs(1), child.wait()).await.is_err() {
+    if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
         let _ = child.kill().await;
     }
+    reader.abort();
     result
 }
 
@@ -260,8 +266,9 @@ impl Session<'_> {
         }
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
+            // All senders belong to the service. Drain its last didSave/didClose
+            // in order even when the editor has already stopped receiving updates.
             tokio::select! {
-                _ = self.updates.closed() => return Ok(()),
                 request = inbox.recv() => match request {
                     Some(request) => self.send(request).await?,
                     None => return Ok(()),
@@ -316,17 +323,22 @@ impl Session<'_> {
         if method == "textDocument/publishDiagnostics" {
             let notice: PublishDiagnosticsParams =
                 serde_json::from_value(message["params"].take())?;
-            if let Some(snapshot) = self.documents.get(notice.uri.as_str())
+            // Servers may encode more characters than url::Url (notably Go's
+            // net/url escapes parentheses). Compare the same file URI encoding.
+            if let Ok(url) = Url::parse(notice.uri.as_str())
+                && let Ok(path) = url.to_file_path()
+                && let Ok(uri) = Url::from_file_path(&path)
+                && let Some(snapshot) = self.documents.get(uri.as_str())
                 && notice.version.is_none_or(|v| v == snapshot.version)
-                && let Ok(path) = Url::parse(notice.uri.as_str())?.to_file_path()
             {
-                self.updates
+                let _ = self
+                    .updates
                     .send(Update::Diagnostics(
                         path,
                         snapshot.version,
                         notice.diagnostics,
                     ))
-                    .await?;
+                    .await;
             }
         }
         Ok(())
@@ -366,6 +378,17 @@ impl Session<'_> {
 
     async fn send(&mut self, request: Request) -> Result<()> {
         match request {
+            Request::Reopen(documents) => {
+                for doc in documents {
+                    self.sync(doc).await?;
+                    // Let the server make progress while a large project opens.
+                    for _ in 0..self.incoming.len() {
+                        let frame = self.incoming.try_recv()??;
+                        self.handle(frame).await?;
+                    }
+                }
+                Ok(())
+            }
             Request::Sync(doc) => self.sync(doc).await,
             Request::Close(uri) => {
                 self.documents.remove(&uri);
@@ -382,6 +405,16 @@ impl Session<'_> {
             }
             Request::Query(doc, method, at, reply) => {
                 if reply.is_closed() {
+                    return Ok(());
+                }
+                // An outstanding GPUI callback must never resurrect a closed
+                // document or navigate in a newly opened generation of it.
+                if self
+                    .documents
+                    .get(&doc.uri)
+                    .is_none_or(|open| open.version > doc.version)
+                {
+                    let _ = reply.send(Err(anyhow::anyhow!("Document changed or closed")));
                     return Ok(());
                 }
                 if self.queries.len() >= 32 {

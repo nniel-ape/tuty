@@ -16,7 +16,7 @@ use std::{
     cell::{Cell, RefCell},
     ffi::OsString,
     path::{Path, PathBuf},
-    rc::Rc,
+    rc::{Rc, Weak},
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -135,7 +135,13 @@ impl Service {
                 if editor
                     .update(cx, |editor, cx| {
                         match event {
-                            Update::Ready => *current.borrow_mut() = Status::Ready,
+                            Update::Ready => {
+                                // A queue error during initialization requires a restart even if
+                                // the server subsequently completes its handshake.
+                                if matches!(*current.borrow(), Status::Starting) {
+                                    *current.borrow_mut() = Status::Ready;
+                                }
+                            }
                             Update::Failed(message) => {
                                 *current.borrow_mut() = Status::Failed(message)
                             }
@@ -147,7 +153,10 @@ impl Service {
                                     .find(|b| b.source.path == path)
                                     && let Some(binding) = buffer.lsp.as_mut()
                                     && Rc::ptr_eq(&current, &binding.server.status)
-                                    && binding.version() == version
+                                    && binding.provider.snapshot.borrow().version == version
+                                    && (!buffer.saving
+                                        || binding.provider.snapshot.borrow().text
+                                            == *buffer.input.read(cx).text())
                                 {
                                     // rust-analyzer combines fresh parser diagnostics with the
                                     // last on-disk cargo check until the next successful save.
@@ -193,30 +202,30 @@ impl Service {
 }
 
 struct Provider {
-    sender: Sender,
-    uri: String,
-    version: Cell<i32>,
+    server: Weak<Service>,
+    snapshot: RefCell<Snapshot>,
 }
 
 impl Provider {
-    fn snapshot(&self, text: &Rope) -> Snapshot {
-        Snapshot {
-            uri: self.uri.clone(),
-            version: self.version.get(),
-            text: text.clone(),
-        }
-    }
-
     fn query(
         &self,
         method: &'static str,
         text: &Rope,
         offset: usize,
     ) -> Result<oneshot::Receiver<Result<serde_json::Value>>> {
+        // A delayed mouse hover may supply a rope captured before the last edit.
+        // Never pair that stale text (or its offset) with a newer version.
+        let doc = self.snapshot.borrow();
+        anyhow::ensure!(&doc.text == text, "Document changed before the request");
         let (send, receive) = oneshot::channel();
-        self.sender
+        let server = self
+            .server
+            .upgrade()
+            .ok_or_else(|| anyhow!("Language server stopped"))?;
+        server
+            .sender
             .try_send(Request::Query(
-                self.snapshot(text),
+                doc.clone(),
                 method,
                 position(text, offset),
                 send,
@@ -291,7 +300,8 @@ pub(super) struct Binding {
 
 impl Drop for Binding {
     fn drop(&mut self) {
-        self.server.send(Request::Close(self.provider.uri.clone()));
+        self.server
+            .send(Request::Close(self.provider.snapshot.borrow().uri.clone()));
     }
 }
 
@@ -303,13 +313,17 @@ impl Binding {
         cx: &mut Context<Editor>,
     ) -> Option<Self> {
         let provider = Rc::new(Provider {
-            uri: Url::from_file_path(path).ok()?.into(),
-            sender: server.sender.clone(),
-            version: Cell::new(server.version()),
+            server: Rc::downgrade(&server),
+            snapshot: RefCell::new(Snapshot {
+                uri: Url::from_file_path(path).ok()?.into(),
+                version: server.version(),
+                text: input.read(cx).text().clone(),
+            }),
         });
         let editor = cx.weak_entity();
         let origin = input.entity_id();
         input.update(cx, |state, cx| {
+            state.clear_hover_state(cx);
             let lsp = state.lsp_mut();
             lsp.hover_provider = Some(provider.clone());
             lsp.definition_provider = Some(provider.clone());
@@ -332,7 +346,6 @@ impl Binding {
                 });
                 true
             }));
-            server.send(Request::Sync(provider.snapshot(state.text())));
             cx.notify();
         });
         Some(Self {
@@ -345,8 +358,8 @@ impl Binding {
         })
     }
 
-    fn version(&self) -> i32 {
-        self.provider.version.get()
+    fn snapshot(&self) -> Snapshot {
+        self.provider.snapshot.borrow().clone()
     }
 
     pub fn ready(&self) -> bool {
@@ -357,24 +370,41 @@ impl Binding {
         !self.diagnostics.is_empty()
     }
 
-    pub fn change(&mut self, input: &Entity<EditorState>, cx: &mut Context<Editor>) {
-        self.provider.version.set(self.server.version());
-        let snapshot = self.provider.snapshot(input.read(cx).text());
+    pub fn change(&mut self, input: &Entity<EditorState>, saving: bool, cx: &mut Context<Editor>) {
+        input.update(cx, |state, cx| state.clear_hover_state(cx));
+        if !self.diagnostics.is_empty() {
+            self.publish(input, vec![], cx);
+        }
+        // Keep the write's revision until didSave. Servers like gopls check the
+        // saved text against their overlay. Only then send the newer edits.
+        if saving {
+            return;
+        }
+        let mut current = self.provider.snapshot.borrow_mut();
+        current.version = self.server.version();
+        current.text = input.read(cx).text().clone();
+        let snapshot = current.clone();
         let server = self.server.clone();
         let timer = cx.background_executor().timer(Duration::from_millis(140));
         self.debounce = Some(cx.spawn(async move |_, _| {
             timer.await;
             server.send(Request::Sync(snapshot));
         }));
-        if !self.diagnostics.is_empty() {
-            self.publish(input, vec![], cx);
-        }
     }
 
-    pub fn save(&mut self, text: &Rope) {
-        self.debounce = None;
-        self.server
-            .send(Request::Save(self.provider.snapshot(text)));
+    pub fn finish_save(
+        &mut self,
+        input: &Entity<EditorState>,
+        success: bool,
+        cx: &mut Context<Editor>,
+    ) {
+        if success {
+            self.debounce = None;
+            self.server.send(Request::Save(self.snapshot()));
+        }
+        if &self.provider.snapshot.borrow().text != input.read(cx).text() {
+            self.change(input, false, cx);
+        }
     }
 
     fn publish(
@@ -415,7 +445,9 @@ impl Editor {
             .find(|b| &b.server.project == project)
             .map(|b| b.server.clone())
             .unwrap_or_else(|| Service::start(project.clone(), cx));
-        Binding::attach(&source.path, server, input, cx)
+        let binding = Binding::attach(&source.path, server, input, cx)?;
+        binding.server.send(Request::Sync(binding.snapshot()));
+        Some(binding)
     }
 
     fn restart(&mut self, cx: &mut Context<Self>) {
@@ -424,17 +456,27 @@ impl Editor {
         };
         let old = binding.server.clone();
         let server = Service::start(old.project.clone(), cx);
+        self.rebind(old, server, cx);
+    }
+
+    fn rebind(&mut self, old: Rc<Service>, server: Rc<Service>, cx: &mut Context<Self>) {
+        let mut documents = Vec::new();
         for b in self.documents.iter_mut().filter_map(Document::buffer_mut) {
-            if b.lsp
-                .as_ref()
-                .is_some_and(|binding| Rc::ptr_eq(&binding.server, &old))
+            if let Some(previous) = &b.lsp
+                && Rc::ptr_eq(&previous.server, &old)
+                && let Some(mut binding) =
+                    Binding::attach(&b.source.path, server.clone(), &b.input, cx)
             {
-                b.lsp = Binding::attach(&b.source.path, server.clone(), &b.input, cx);
-                if let Some(binding) = &mut b.lsp {
-                    binding.publish(&b.input, vec![], cx);
+                if b.saving {
+                    binding.provider.snapshot.borrow_mut().text = previous.snapshot().text;
                 }
+                documents.push(binding.snapshot());
+                binding.publish(&b.input, vec![], cx);
+                b.lsp = Some(binding);
             }
         }
+        // Reopening a project must fit in the bounded queue even before initialize returns.
+        server.send(Request::Reopen(documents));
         cx.notify();
     }
 
@@ -642,7 +684,158 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Position, Project, Rope, RopeExt, position, scalar};
+    use super::{
+        Binding, Editor, Position, Project, Request, Rope, RopeExt, Service, Status, position,
+        scalar,
+    };
+    use crate::Source;
+    use gpui_kit::{AppContext, Task, TestAppContext, base::Root};
+    use std::{
+        cell::{Cell, RefCell},
+        path::Path,
+        rc::Rc,
+    };
+    use tokio::sync::mpsc;
+    use tuty_extension::Extension;
+
+    fn mock_service(root: &Path) -> (Rc<Service>, mpsc::Receiver<Request>) {
+        let (sender, inbox) = mpsc::channel(64);
+        (
+            Rc::new(Service {
+                project: Project {
+                    root: root.into(),
+                    language: "go",
+                },
+                status: Rc::new(RefCell::new(Status::Starting)),
+                sender,
+                sequence: Cell::new(0),
+                _updates: Task::ready(()),
+            }),
+            inbox,
+        )
+    }
+
+    // The test executor cannot finish the background save until the window update returns.
+    #[gpui_kit::test]
+    fn delayed_hover_and_typing_during_save_keep_each_revision_intact(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file.go");
+        std::fs::write(&path, "original").unwrap();
+        let (server, mut inbox) = mock_service(root.path());
+        let mut view = None;
+        let window = cx.add_window(|w, cx| {
+            let editor = cx.new(|cx| Editor::new(root.path().into(), w, cx));
+            editor.update(cx, |v, cx| {
+                let index = v.add(Source::read(path.clone(), root.path()).unwrap(), w, cx);
+                v.active = Some(index);
+                let b = v.current_mut().unwrap();
+                b.lsp = Binding::attach(&path, server.clone(), &b.input, cx);
+            });
+            view = Some(editor.clone());
+            Root::new(editor, w, cx)
+        });
+        let editor = view.unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            let input = editor.read(cx).current().unwrap().input.clone();
+            input.update(cx, |s, cx| s.replace_all("saved A", w, cx));
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, w, cx| {
+            let b = editor.read(cx).current().unwrap();
+            let input = b.input.clone();
+            let binding = b.lsp.as_ref().unwrap();
+            assert!(
+                binding
+                    .provider
+                    .query("textDocument/hover", &Rope::from("original"), 0)
+                    .is_err(),
+                "a delayed mouse hover must not send old text under the current version"
+            );
+            editor.update(cx, |v, cx| v.save(input.entity_id(), cx).detach());
+            input.update(cx, |s, cx| s.replace_all("unsaved B", w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "saved A");
+        cx.update(|cx| {
+            let b = editor.read(cx).current().unwrap();
+            assert!(b.dirty);
+            assert_eq!(b.input.read(cx).text().to_string(), "unsaved B");
+            let reply = b
+                .lsp
+                .as_ref()
+                .unwrap()
+                .provider
+                .query("textDocument/hover", &Rope::from("unsaved B"), 0)
+                .unwrap();
+            let mut saves = vec![];
+            let mut overlay = None;
+            while let Ok(request) = inbox.try_recv() {
+                match request {
+                    Request::Save(doc) => saves.push((doc.version, doc.text.to_string())),
+                    Request::Query(doc, ..) => overlay = Some((doc.version, doc.text.to_string())),
+                    _ => {}
+                }
+            }
+            assert_eq!(saves.len(), 1);
+            assert_eq!(saves[0].1, "saved A");
+            let (version, text) = overlay.unwrap();
+            assert!(version > saves[0].0);
+            assert_eq!(text, "unsaved B");
+            drop(reply);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn restart_reopens_every_overlay_before_the_new_server_starts_reading(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = tempfile::tempdir().unwrap();
+        let (old, _previous) = mock_service(root.path());
+        let (server, mut startup) = mock_service(root.path());
+        let mut view = None;
+        let window = cx.add_window(|w, cx| {
+            let editor = cx.new(|cx| Editor::new(root.path().into(), w, cx));
+            editor.update(cx, |v, cx| {
+                for n in 0..65 {
+                    let path = root.path().join(format!("f{n}.go"));
+                    std::fs::write(&path, format!("package p\nconst X{n} = {n}")).unwrap();
+                    let index = v.add(Source::read(path.clone(), root.path()).unwrap(), w, cx);
+                    let b = v.documents[index].buffer_mut().unwrap();
+                    b.lsp = Binding::attach(&path, old.clone(), &b.input, cx);
+                    if n == 64 {
+                        b.input.update(cx, |s, cx| {
+                            s.replace_all("package p\nconst Latest = 1", w, cx)
+                        });
+                    }
+                }
+            });
+            view = Some(editor.clone());
+            Root::new(editor, w, cx)
+        });
+        let editor = view.unwrap();
+        cx.update_window(window.into(), |_, _, cx| {
+            editor.update(cx, |v, cx| v.rebind(old, server.clone(), cx));
+        })
+        .unwrap();
+        assert!(
+            !matches!(*server.status.borrow(), Status::Failed(_)),
+            "restart overflowed"
+        );
+        let Request::Reopen(opened) = startup.try_recv().unwrap() else {
+            panic!("missing reopen")
+        };
+        assert_eq!(opened.len(), 65);
+        for (n, doc) in opened.iter().enumerate() {
+            assert!(doc.uri.ends_with(&format!("/f{n}.go")));
+            let expected = if n == 64 {
+                "package p\nconst Latest = 1".into()
+            } else {
+                format!("package p\nconst X{n} = {n}")
+            };
+            assert_eq!(doc.text.to_string(), expected);
+        }
+    }
 
     #[test]
     fn members_share_a_workspace_and_external_links_do_not_launch_servers() {

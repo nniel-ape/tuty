@@ -384,7 +384,7 @@ impl Editor {
                     .find(|b| b.input == input)
             {
                 if let Some(binding) = &mut buffer.lsp {
-                    binding.change(&input, cx);
+                    binding.change(&input, buffer.saving, cx);
                 }
                 let dirty = input.read(cx).text() != &buffer.saved;
                 if dirty != buffer.dirty {
@@ -476,16 +476,14 @@ impl Editor {
                     return false;
                 };
                 buffer.saving = false;
+                if let Some(binding) = &mut buffer.lsp {
+                    binding.finish_save(&buffer.input, result.is_ok(), cx);
+                }
                 match result {
                     Ok(source) => {
                         buffer.source = source;
                         buffer.saved = snapshot;
                         buffer.dirty = buffer.input.read(cx).text() != &buffer.saved;
-                        if let Some(binding) = &mut buffer.lsp
-                            && !buffer.dirty
-                        {
-                            binding.save(&buffer.saved);
-                        }
                     }
                     Err(error) => {
                         view.error = Some(format!(
