@@ -20,9 +20,27 @@ Create an instance once, then show, focus, blur, hide or move it as needed. On c
 
 ## Editor
 
-Provide a file tree, quick file search, project text search, syntax highlighting, editing and saving. Retain open files and cursor positions. Support LSP diagnostics, hover and go to definition. Keep basic editing available when a language server is missing.
+The application registers `tuty-editor` through the `tuty-extension` host contract. The server persists the surface and its placement. Open documents, selections, previews and language services belong to the live GUI. Save edits before restarting the app.
 
-Evaluate a ready-made native editor first. GPUI Component / GPUI Kit are research leads. Verify exact project identities, dependency compatibility, licensing, large-file behavior, Unicode editing and the integration work required for LSP before choosing. Exercise Rust with rust-analyzer and Go with gopls. Defer completion, refactoring and broader IDE features.
+| Task | Control |
+| --- | --- |
+| Open Editor, find a file, search project text | **⌥⌘E**, **⌘P**, **⇧⌘F** |
+| Show or hide the file tree | **⌘B** |
+| Save or close the current document | **⌘S**, **⌘W** |
+| Preview a Markdown buffer, including unsaved edits | **⇧⌘M**. Use the wheel, arrows, Page Up, Page Down or **⌘↑** and **⌘↓** to scroll |
+| View images and PDFs | Open the file, then use the zoom and fit controls. Left and Right change PDF pages |
+| Inspect a symbol | Hover or press **⌘K** |
+| Go to a definition | **F12** or Command-click a resolved symbol |
+| Review diagnostics | Click the language server in the status bar or press **⇧⌘M** in a source file. **F8** and **⇧F8** cycle through diagnostics |
+| Restart a language server | Use **Restart language server** in the palette or click its offline indicator |
+
+Workspace terminals recognize local paths, line and column suffixes, GitHub line anchors and OSC 8 links. Command-click opens a file in the existing editor. Relative paths use the terminal directory first, then the project root. Web links open in the browser. The built-in handlers do not execute shell commands.
+
+The editor reads UTF-8 files up to 32 MiB. Saving uses a temporary file beside the original, preserves the executable bit, UTF-8 BOM and CRLF convention, and checks for external edits before replacing the file. On a conflict, copy unsaved changes before reopening.
+
+For language services, install `rust-analyzer` for the project's Rust toolchain or `gopls` for Go. Tuty starts the appropriate executable over stdio when opening a source file inside a Cargo or Go project. It checks manifests within the workspace root and shares a server across open project files. Use trusted workspaces, as language servers can invoke project build tools. Both servers are optional. Missing servers leave ordinary editing and syntax highlighting available. Tuty extends the inherited PATH with common Cargo, Go and Homebrew binary directories. Set `TUTY_RUST_ANALYZER` or `TUTY_GOPLS` in the GUI environment to select an executable.
+
+The editor uses the native GPUI Kit 1.0.0 component (Apache-2.0) on the same GPUI revision as the workspace. Its Tree-sitter integration supplies syntax highlighting. Kit constrains the Go grammar to the compatible 0.23 series. Revisit that dependency when Kit supports the current grammar. The host supplies project discovery, file operations, LSP synchronization, UTF-16 conversion and cross-document navigation. Completion and refactoring remain outside v1.
 
 ## Git
 

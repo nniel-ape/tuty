@@ -2,7 +2,7 @@
 
 Tuty is a native, terminal-first workspace for long-running shells, AI agents, code navigation and Git. Start an agent in one pane, follow a build in another and review the diff in an overlay. Move the editor beside the agent without losing your edits.
 
-**Status — daily-use macOS terminal milestone.** Tuty supports persistent shells, workspaces, tabs, resizable splits, a workspace overlay, and CLI automation.
+Tuty supports persistent shells, workspaces, tabs, resizable splits, a workspace overlay, CLI automation and a built-in editor on macOS.
 
 ## Build and run
 
@@ -15,9 +15,11 @@ open target/Tuty.app
 
 Open **Tuty.app** from Finder. On first launch, Tuty opens a shell in your home directory. Use **⌘T** to add a terminal tab, **⌘O** to open a project, **⌘D** to split the active tab, **⌃⌘S** to toggle the sidebar and **⇧⌘P** to find commands and tabs across projects.
 
+Use **⌥⌘E** to open the [editor](docs/extensions.md#editor), **⌘P** to find a file or **⇧⌘F** to search project text. Command-click a path such as `src/main.rs:18:4` in a workspace terminal to open that location. **⇧⌘J** hides or reveals the overlay.
+
 Closing a tab stops its sessions. Tuty asks first if work may be running. Closing the window leaves the server and the remaining tabs running. See [closing and restoring terminals](docs/workspace.md#closing-terminals).
 
-Use the GUI, server and CLI from the same build. This build requires a version 5 server. Finish running work before manually restarting an older server.
+Use the GUI, server and CLI from the same build. This build requires a version 6 server. Finish running work before manually restarting an older server.
 
 ```sh
 target/debug/tuty tree --json

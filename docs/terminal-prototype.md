@@ -25,7 +25,9 @@ A daily-use milestone run on macOS 27.3 passed the native workspace, CLI and hoo
 
 The GPUI test platform supplies an isolated clipboard. The test copies a terminal selection containing a wide glyph and a combining character, then checks the paste command sent to the same session. A second test drives the same text input handler used by the terminal view. It checks that marked text and canceled composition do not send input and that committed text sends exactly one request. These checks use the GPUI test platform. Exercising an actual macOS input method and AppKit's system pasteboard remains separate.
 
-The GPUI Kit editor candidate builds against the same GPUI revision. A headless window renders a 100,000-line buffer, moves the cursor to the end and inserts Unicode through GPUI key input. This confirms basic editing on the candidate. Syntax highlighting and connecting an actual Rust or Go language server remain to be verified. The editor exposes provider hooks, so the host needs to provide document synchronization and language-server requests.
+The native [editor](extensions.md#editor) uses GPUI Kit on the same GPUI revision. The headless large-file test renders a 100,000-line buffer, moves the cursor to the end and inserts Unicode through GPUI key input. The native extension scenario moves a selected unsaved range between placements, edits and saves it, and follows a terminal link into the same editor. It also checks project search, Markdown scrolling, rotated PDF pages and image zoom.
+
+After building with the UI driver, run `python3 -B scripts/lsp_smoke.py` with `gopls` and `rust-analyzer` available. The script creates disposable Go and Rust projects. It checks diagnostics, edits, saving and cross-file definitions after a non-BMP character, and records the symbol popovers as screenshots. It also forces a missing server to check that editing still works.
 
 Run the native smoke from a macOS desktop session with Vim, htop and Python 3 installed:
 
