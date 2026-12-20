@@ -87,9 +87,6 @@ impl Edit {
                     self.collect(path, before, after, reset);
                 }
                 (None, Some(toml::Value::Table(after))) => self.collect(path, &empty, after, reset),
-                (Some(toml::Value::Table(before)), None) => {
-                    self.collect(path, before, &empty, reset)
-                }
                 _ if reset || before != after => {
                     self.0.insert(path.clone(), after.cloned());
                 }
@@ -100,7 +97,12 @@ impl Edit {
     }
 
     fn merge(&mut self, next: Self) {
-        self.0.extend(next.0);
+        for (path, value) in next.0 {
+            if value.is_none() {
+                self.0.retain(|earlier, _| !earlier.starts_with(&path));
+            }
+            self.0.insert(path, value);
+        }
     }
 
     fn apply(&self, appearance: Appearance) -> toml::Table {
@@ -147,7 +149,7 @@ fn save(path: &Path, edit: &Edit) -> Result<()> {
         .context("open appearance lock")?;
     FileExt::lock_exclusive(&lock).context("lock appearance")?;
     let appearance = match fs::read_to_string(path) {
-        Ok(source) => parse(&source).unwrap_or_default(),
+        Ok(source) => parse(&source).context("read appearance before saving")?,
         Err(error) if error.kind() == ErrorKind::NotFound => Appearance::default(),
         Err(error) => return Err(error).context("read appearance before saving"),
     };
@@ -290,6 +292,81 @@ mod tests {
         let saved = load(&path).unwrap().extension_bar.git;
         assert_eq!(saved.display, ItemDisplay::Text);
         assert_eq!(saved.location, ItemLocation::TitleBar);
+    }
+
+    #[test]
+    fn resetting_a_personal_panel_preserves_an_independent_terminal_edit() {
+        use super::super::{
+            extension_bar::{BarPosition, ExtensionBar, ItemDisplay},
+            projects::PersonalOverride,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let root = "/project";
+        let mut original = Appearance::default();
+        original.projects.overrides.insert(
+            root.into(),
+            PersonalOverride {
+                panel: Some(ExtensionBar::default()),
+                git: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut changed = original.clone();
+        changed
+            .projects
+            .overrides
+            .get_mut(root)
+            .unwrap()
+            .panel
+            .as_mut()
+            .unwrap()
+            .git
+            .display = ItemDisplay::Text;
+        let mut inherited = changed.clone();
+        inherited.projects.overrides.get_mut(root).unwrap().panel = None;
+        let mut positioned = inherited.clone();
+        positioned
+            .projects
+            .overrides
+            .get_mut(root)
+            .unwrap()
+            .position = Some(BarPosition::Right);
+
+        let mut on_disk = original.clone();
+        on_disk.terminal.padding = 17;
+        fs::write(&path, toml::to_string(&on_disk).unwrap()).unwrap();
+        let mut pending = Edit::between(&original, &changed, false);
+        pending.merge(Edit::between(&changed, &inherited, false));
+        save(&path, &pending).unwrap();
+        assert!(
+            load(&path).unwrap().projects.overrides[root]
+                .panel
+                .is_none()
+        );
+
+        save(&path, &Edit::between(&inherited, &positioned, false)).unwrap();
+        let saved = load(&path).unwrap();
+        assert_eq!(saved.terminal.padding, 17);
+        assert_eq!(saved.projects.overrides[root].git, Some(false));
+        assert_eq!(
+            saved.projects.overrides[root].position,
+            Some(BarPosition::Right)
+        );
+    }
+
+    #[test]
+    fn edits_leave_an_unreadable_profile_intact() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let contents = "[terminal]\npadding = 17\n[interface]\nsidebar = invalid\n";
+        fs::write(&path, contents).unwrap();
+        let before = Appearance::default();
+        let mut after = before.clone();
+        after.terminal.terminal_size = 24;
+        assert!(save(&path, &Edit::between(&before, &after, false)).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), contents);
     }
 
     #[test]
