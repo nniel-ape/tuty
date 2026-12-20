@@ -66,11 +66,37 @@ pub enum Operation {
     Unstage(Change),
     UnstageMany(Vec<Change>),
     Commit(String),
+    Fetch,
     Pull,
     Push,
 }
 
-pub(super) async fn target(root: &Path, head: &Head) -> Result<Option<PushTarget>> {
+pub(super) struct Upstream {
+    pub remote: String,
+    destination: String,
+    tracking: String,
+}
+
+impl Upstream {
+    pub(super) fn push_target(&self) -> Option<PushTarget> {
+        let branch = self.destination.strip_prefix("refs/heads/")?;
+        self.tracking
+            .starts_with("refs/remotes/")
+            .then(|| PushTarget {
+                remote: self.remote.clone(),
+                branch: branch.to_owned(),
+                tracking: self.tracking.clone(),
+            })
+    }
+}
+
+async fn target(root: &Path, head: &Head) -> Result<Option<PushTarget>> {
+    Ok(upstream(root, head)
+        .await?
+        .and_then(|upstream| upstream.push_target()))
+}
+
+pub(super) async fn upstream(root: &Path, head: &Head) -> Result<Option<Upstream>> {
     let Some(branch) = &head.name else {
         return Ok(None);
     };
@@ -90,17 +116,39 @@ pub(super) async fn target(root: &Path, head: &Head) -> Result<Option<PushTarget
             && *name == reference
             && !remote.is_empty()
             && *remote != "."
-            && let Some(branch) = destination.strip_prefix("refs/heads/")
-            && tracking.starts_with("refs/remotes/")
         {
-            return Ok(Some(PushTarget {
+            return Ok(Some(Upstream {
                 remote: (*remote).into(),
-                branch: branch.into(),
+                destination: (*destination).into(),
                 tracking: (*tracking).into(),
             }));
         }
     }
     Ok(None)
+}
+
+pub(super) async fn fetch_target(
+    root: &Path,
+    upstream: Option<&Upstream>,
+) -> Result<(Option<String>, bool)> {
+    let output = read(root, ["remote"]).await?;
+    let remotes: Vec<_> = std::str::from_utf8(&output)?
+        .lines()
+        .filter(|name| !name.is_empty())
+        .collect();
+    let selected = if let Some(upstream) = upstream {
+        remotes
+            .iter()
+            .copied()
+            .find(|remote| *remote == upstream.remote)
+    } else {
+        remotes
+            .iter()
+            .copied()
+            .find(|name| *name == "origin")
+            .or_else(|| (remotes.len() == 1).then(|| remotes[0]))
+    };
+    Ok((selected.map(ToOwned::to_owned), !remotes.is_empty()))
 }
 
 fn same_head(expected: &Head, current: &Head) -> Result<()> {
@@ -151,6 +199,24 @@ impl Repository {
                     "Staged changes changed. Review the refreshed index and try again."
                 );
                 run(&self.root, ["commit", "-m", &message], Mode::Write).await?;
+            }
+            Operation::Fetch => {
+                let remote = self
+                    .fetch_remote
+                    .as_deref()
+                    .context("Select a Git remote before fetching.")?;
+                let upstream = upstream(&self.root, &head).await?;
+                let (current, _) = fetch_target(&self.root, upstream.as_ref()).await?;
+                ensure!(
+                    current.as_deref() == Some(remote),
+                    "The fetch remote changed. Review the refreshed destination."
+                );
+                run(
+                    &self.root,
+                    ["fetch", "--no-recurse-submodules", "--", remote],
+                    Mode::Write,
+                )
+                .await?;
             }
             network @ (Operation::Pull | Operation::Push) => {
                 let destination = self.push_target.as_ref().context(

@@ -3,17 +3,59 @@ use super::{
     Area, Git, Request, Worker,
     repository::{Operation, Repository},
 };
-use gpui_kit::{component::input::InputState, *};
+use gpui_kit::{
+    component::input::{InputState, TextareaState},
+    *,
+};
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 use tokio::sync::{oneshot, watch};
 use tuty_extension::watch::{Changes, RecursiveMode};
 
+gpui_kit::actions!(git, [SubmitCommit, CancelCommit]);
+
 #[derive(Default)]
 struct Writes {
-    busy: HashMap<PathBuf, watch::Receiver<()>>,
+    busy: HashMap<PathBuf, ActiveWrite>,
     finished: HashMap<PathBuf, Completion>,
     revision: u64,
-    rejected_drafts: HashMap<PathBuf, String>,
+    rejected_drafts: HashMap<PathBuf, CommitText>,
+}
+
+#[derive(Clone)]
+struct ActiveWrite {
+    done: watch::Receiver<()>,
+    label: &'static str,
+}
+
+#[derive(Clone, Default)]
+struct CommitText {
+    subject: String,
+    description: String,
+}
+
+impl CommitText {
+    fn message(&self) -> String {
+        let subject = self.subject.trim();
+        if self.description.trim().is_empty() {
+            subject.to_owned()
+        } else {
+            format!("{subject}\n\n{}", self.description)
+        }
+    }
+}
+
+pub(super) struct CommitDraft {
+    pub subject: Entity<InputState>,
+    pub description: Entity<TextareaState>,
+}
+
+impl CommitDraft {
+    fn read(&self, cx: &App) -> CommitText {
+        CommitText {
+            subject: self.subject.read(cx).value().to_string(),
+            description: self.description.read(cx).value().to_string(),
+        }
+    }
 }
 
 struct Completion {
@@ -28,9 +70,9 @@ pub fn drain_writes(cx: &App) -> impl Future<Output = ()> + use<> {
     let pending = cx.try_global::<Writes>().map(|writes| writes.busy.clone());
     async move {
         if let Some(pending) = pending {
-            for mut completion in pending.into_values() {
+            for mut write in pending.into_values() {
                 // The completion task drops its only sender after publishing.
-                let _ = completion.changed().await;
+                let _ = write.done.changed().await;
             }
         }
     }
@@ -39,6 +81,10 @@ pub fn drain_writes(cx: &App) -> impl Future<Output = ()> + use<> {
 pub(super) fn observe(cx: &mut Context<Git>) {
     if !cx.has_global::<Writes>() {
         cx.set_global(Writes::default());
+        cx.bind_keys([
+            KeyBinding::new("cmd-enter", SubmitCommit, Some("GitCommitForm")),
+            KeyBinding::new("escape", CancelCommit, Some("GitCommitForm")),
+        ]);
     }
     cx.observe_global::<Writes>(|view, cx| {
         if let Some(repo) = view.repo.clone()
@@ -54,13 +100,19 @@ pub(super) fn observe(cx: &mut Context<Git>) {
         let mut watcher = None;
         let mut refresh = false;
         let mut retry = std::time::Instant::now();
+        let mut age = None;
         loop {
             cx.background_executor()
                 .timer(Duration::from_millis(500))
                 .await;
-            let Ok(watch_roots) = view.update(cx, |view, _| {
+            let Ok(watch_roots) = view.update(cx, |view, cx| {
                 if !view.shown {
                     return None;
+                }
+                let minutes = view.last_refresh.map(|time| time.elapsed().as_secs() / 60);
+                if minutes != age {
+                    age = minutes;
+                    cx.notify();
                 }
                 let mut roots = Vec::<(PathBuf, RecursiveMode)>::new();
                 if let Some(repo) = &view.repo {
@@ -130,21 +182,89 @@ pub(super) fn revision(cx: &App) -> u64 {
 }
 
 /// Copy the newest result once, including when a view reopens during a write.
-pub(super) fn publish(view: &mut Git, repo: &Repository, cx: &App) -> Option<u64> {
+pub(super) fn publish(view: &mut Git, repo: &Repository, cx: &mut Context<Git>) -> Option<u64> {
     let result = cx.global::<Writes>().finished.get(&repo.common_dir)?;
     if result.revision <= view.seen_write {
         return None;
     }
-    view.seen_write = result.revision;
-    view.write_feedback = Some(result.feedback.clone());
-    Some(result.revision)
+    let revision = result.revision;
+    let feedback = result.feedback.clone();
+    view.seen_write = revision;
+    view.set_write_feedback(Some(feedback), cx);
+    Some(revision)
 }
 
 impl Git {
     pub(super) fn writing(&self, cx: &App) -> bool {
-        self.repo
+        self.writing_label(cx).is_some()
+    }
+
+    pub(super) fn writing_label(&self, cx: &App) -> Option<&'static str> {
+        let repo = self.repo.as_ref()?;
+        cx.global::<Writes>()
+            .busy
+            .get(&repo.common_dir)
+            .map(|write| write.label)
+    }
+
+    pub(super) fn set_write_feedback(
+        &mut self,
+        feedback: Option<(bool, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.feedback_expiry = None;
+        self.write_feedback = feedback;
+        if self
+            .write_feedback
             .as_ref()
-            .is_some_and(|repo| cx.global::<Writes>().busy.contains_key(&repo.common_dir))
+            .is_some_and(|(error, _)| !error)
+        {
+            self.feedback_expiry = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let _ = view.update(cx, |view, cx| {
+                    view.write_feedback = None;
+                    view.feedback_expiry = None;
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn commit_form_open(&self) -> bool {
+        self.log.is_none() && self.draft_open && self.draft.is_some()
+    }
+
+    pub(super) fn cancel_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commit_form_open() && !self.writing(cx) {
+            self.draft_open = false;
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn network_action_hint(&self, command: &str, cx: &App) -> &'static str {
+        let Some(repo) = &self.repo else {
+            return "Open a Git repository";
+        };
+        if let Some(action) = self.writing_label(cx) {
+            return action;
+        }
+        if self.loading(Request::Refresh) {
+            return "Waiting for Git status";
+        }
+        if self.change_list.preparing.is_some() {
+            return "Preparing Stage…";
+        }
+        match command {
+            "git-fetch" if !repo.has_remotes => "No Git remote configured",
+            "git-fetch" if repo.fetch_remote.is_none() => "Configure an upstream for this branch",
+            "git-fetch" => "Fetch updates without merging",
+            _ if repo.head.name.is_none() => "Check out a branch to use its upstream",
+            _ if repo.push_target.is_none() => "Configure a remote upstream for this branch",
+            "git-pull" => "Pull from upstream using fast-forward only",
+            _ => "Push this branch to its upstream",
+        }
     }
 
     pub(super) fn write_available(&self, command: &str, cx: &App) -> bool {
@@ -168,10 +288,18 @@ impl Git {
             "git-unstage" => {
                 !self.sections.deferred_diff && !self.selection_for_action(Area::Index).is_empty()
             }
-            "git-commit" => {
-                repo.changes.iter().any(|file| file.area == Area::Index)
-                    && !repo.changes.iter().any(|file| file.area == Area::Conflict)
+            "git-commit" | "git-submit" => {
+                let staged = repo.changes.iter().any(|file| file.area == Area::Index);
+                let conflicts = repo.changes.iter().any(|file| file.area == Area::Conflict);
+                staged
+                    && !conflicts
+                    && (command == "git-commit"
+                        || self.commit_form_open()
+                            && self.draft.as_ref().is_some_and(|draft| {
+                                !draft.subject.read(cx).value().trim().is_empty()
+                            }))
             }
+            "git-fetch" => repo.fetch_remote.is_some(),
             "git-pull" | "git-push" => repo.push_target.is_some(),
             _ => false,
         }
@@ -186,7 +314,7 @@ impl Git {
         match command {
             "git-commit" => {
                 let draft = self.draft.get_or_insert_with(|| {
-                    let message = self
+                    let text = self
                         .repo
                         .as_ref()
                         .and_then(|repo| {
@@ -196,15 +324,27 @@ impl Git {
                                 .cloned()
                         })
                         .unwrap_or_default();
-                    let draft = cx.new(|cx| {
+                    let subject = cx.new(|cx| {
                         InputState::new(window, cx)
                             .placeholder("Commit message")
-                            .default_value(message)
+                            .default_value(text.subject)
                     });
-                    cx.observe(&draft, |_, _, cx| cx.notify()).detach();
-                    draft
+                    let description = cx.new(|cx| {
+                        TextareaState::new(window, cx)
+                            .rows(2)
+                            .placeholder("Description (optional)")
+                            .default_value(text.description)
+                    });
+                    cx.observe(&subject, |_, _, cx| cx.notify()).detach();
+                    cx.observe(&description, |_, _, cx| cx.notify()).detach();
+                    CommitDraft {
+                        subject,
+                        description,
+                    }
                 });
-                cx.focus_view(draft, window);
+                self.draft_open = true;
+                cx.focus_view(&draft.subject, window);
+                cx.notify();
             }
             "git-stage" => {
                 self.apply_changes(
@@ -222,6 +362,7 @@ impl Git {
                     cx,
                 );
             }
+            "git-fetch" => self.write(Operation::Fetch, cx),
             "git-pull" => self.write(Operation::Pull, cx),
             "git-push" => self.write(Operation::Push, cx),
             _ => {}
@@ -229,13 +370,10 @@ impl Git {
     }
 
     pub(super) fn submit_commit(&mut self, cx: &mut Context<Self>) {
-        if self.write_available("git-commit", cx)
+        if self.write_available("git-submit", cx)
             && let Some(draft) = &self.draft
         {
-            let message = draft.read(cx).value().to_string();
-            if !message.trim().is_empty() {
-                self.write(Operation::Commit(message), cx);
-            }
+            self.write(Operation::Commit(draft.read(cx).message()), cx);
         }
     }
 
@@ -255,24 +393,35 @@ impl Git {
     ) {
         let key = repo.common_dir.clone();
         let root = repo.root.clone();
-        let submitted_message = match &operation {
-            Operation::Commit(message) => Some(message.clone()),
-            _ => None,
+        let submitted_message = if matches!(operation, Operation::Commit(_)) {
+            self.draft.as_ref().map(|draft| draft.read(cx))
+        } else {
+            None
         };
-        let success = match operation {
-            Operation::Stage(_) => "File staged",
-            Operation::StageMany(_) => "Files staged",
-            Operation::Unstage(_) => "File unstaged",
-            Operation::UnstageMany(_) => "Files unstaged",
-            Operation::Commit(_) => "Commit created",
-            Operation::Pull => "Pull complete",
-            Operation::Push => "Push complete",
+        let (label, success) = match &operation {
+            Operation::Stage(stage) => (
+                "Staging…",
+                format!("File staged · {}", stage.path().display()),
+            ),
+            Operation::StageMany(stages) => {
+                ("Staging…", format!("Files staged · {}", stages.len()))
+            }
+            Operation::Unstage(change) => (
+                "Unstaging…",
+                format!("File unstaged · {}", change.path.display()),
+            ),
+            Operation::UnstageMany(changes) => {
+                ("Unstaging…", format!("Files unstaged · {}", changes.len()))
+            }
+            Operation::Commit(_) => ("Committing…", "Commit created".into()),
+            Operation::Fetch => ("Fetching…", "Fetch complete".into()),
+            Operation::Pull => ("Pulling…", "Pull complete".into()),
+            Operation::Push => ("Pushing…", "Push complete".into()),
         };
         let worker = match Worker::start() {
             Ok(worker) => worker,
             Err(error) => {
-                self.write_feedback = Some((true, format!("Start Git writer: {error:#}")));
-                cx.notify();
+                self.set_write_feedback(Some((true, format!("Start Git writer · {error:#}"))), cx);
                 return;
             }
         };
@@ -280,15 +429,20 @@ impl Git {
         if let Err(error) = worker.submit(async move {
             let _ = reply.send(repo.apply(operation).await);
         }) {
-            self.write_feedback = Some((true, error.to_string()));
-            cx.notify();
+            self.set_write_feedback(Some((true, error.to_string())), cx);
             return;
         }
         let (done, completion) = watch::channel(());
         cx.update_global::<Writes, _>(|writes, _| {
-            writes.busy.insert(key.clone(), completion);
+            writes.busy.insert(
+                key.clone(),
+                ActiveWrite {
+                    done: completion,
+                    label,
+                },
+            );
         });
-        self.write_feedback = None;
+        self.set_write_feedback(None, cx);
         cx.spawn(async move |view, cx| {
             let result = result.await.unwrap_or_else(|_| {
                 Err(anyhow::anyhow!(
@@ -298,6 +452,7 @@ impl Git {
             if submitted_message.is_some() && result.is_ok() {
                 let _ = view.update(cx, |view, cx| {
                     view.draft = None;
+                    view.draft_open = false;
                     cx.notify();
                 });
             }
@@ -306,7 +461,7 @@ impl Git {
                 let _ = view.update(cx, |view, _| view.change_list.next = next);
             }
             let feedback = match result {
-                Ok(()) => (false, success.into()),
+                Ok(()) => (false, success),
                 Err(error) => (true, format!("{error:#}")),
             };
             cx.update(|cx| {

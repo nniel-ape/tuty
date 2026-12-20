@@ -102,6 +102,8 @@ pub struct Repository {
     pub common_dir: PathBuf,
     pub(crate) git_dir: PathBuf,
     pub push_target: Option<PushTarget>,
+    pub fetch_remote: Option<String>,
+    pub has_remotes: bool,
 }
 
 async fn status(root: &Path) -> Result<(Head, Vec<Change>)> {
@@ -206,12 +208,17 @@ impl Repository {
             git_dir.strip_suffix(b"\n").unwrap_or(&git_dir),
         ));
         let (head, changes) = status(&root).await?;
-        let target = operations::target(&root, &head).await?;
+        let upstream = operations::upstream(&root, &head).await?;
+        let (fetch_remote, has_remotes) =
+            operations::fetch_target(&root, upstream.as_ref()).await?;
+        let target = upstream.and_then(|upstream| upstream.push_target());
         Ok(Self {
             root,
             common_dir,
             git_dir,
             push_target: target,
+            fetch_remote,
+            has_remotes,
             head,
             changes,
         })

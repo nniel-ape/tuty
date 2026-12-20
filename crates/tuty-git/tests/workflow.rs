@@ -811,3 +811,86 @@ async fn loads_history_with_more_than_eight_mebibytes_of_commit_bodies() {
     assert!(details.message.starts_with("Numbered subject 179\n\n"));
     assert!(details.message.contains("body content "));
 }
+
+#[tokio::test]
+async fn fetch_updates_tracking_from_the_only_remote_without_moving_head() {
+    use tuty_git::repository::Operation;
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("local");
+    let remote = dir.path().join("remote");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&remote).unwrap();
+    setup(&local);
+    setup(&remote);
+    fs::write(local.join("local.txt"), "keep local").unwrap();
+    fs::write(remote.join("remote.txt"), "remote content").unwrap();
+    git(&local, &["add", "--", "local.txt"]);
+    git(&remote, &["add", "--", "remote.txt"]);
+    commit(&local, "Local snapshot");
+    commit(&remote, "Remote snapshot");
+    git(
+        &local,
+        &["remote", "add", "source", remote.to_str().unwrap()],
+    );
+
+    let repo = Repository::open(&local).await.unwrap();
+    let head = repo.head.oid.clone().unwrap();
+    assert!(repo.push_target.is_none());
+    assert_eq!(repo.fetch_remote.as_deref(), Some("source"));
+    repo.apply(Operation::Fetch).await.unwrap();
+    assert_eq!(git(&local, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git(&local, &["rev-parse", "refs/remotes/source/main"]),
+        git(&remote, &["rev-parse", "HEAD"])
+    );
+    assert!(!local.join("remote.txt").exists());
+    assert_eq!(
+        fs::read_to_string(local.join("local.txt")).unwrap(),
+        "keep local"
+    );
+}
+
+#[tokio::test]
+async fn fetch_prefers_upstream_with_a_custom_tracking_ref() {
+    use tuty_git::repository::Operation;
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("local");
+    let remote = dir.path().join("remote");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&remote).unwrap();
+    setup(&local);
+    setup(&remote);
+    git(&local, &["commit", "--allow-empty", "-qm", "Local"]);
+    git(
+        &remote,
+        &["commit", "--allow-empty", "-qm", "Remote initial"],
+    );
+    for name in ["origin", "team"] {
+        git(&local, &["remote", "add", name, remote.to_str().unwrap()]);
+    }
+    git(&local, &["fetch", "--", "origin"]);
+    let old_origin = git(&local, &["rev-parse", "origin/main"]);
+    git(
+        &local,
+        &[
+            "config",
+            "remote.team.fetch",
+            "+refs/heads/*:refs/vendor/team/*",
+        ],
+    );
+    git(&local, &["config", "branch.main.remote", "team"]);
+    git(&local, &["config", "branch.main.merge", "refs/heads/main"]);
+    git(
+        &remote,
+        &["commit", "--allow-empty", "-qm", "Remote update"],
+    );
+
+    let repo = Repository::open(&local).await.unwrap();
+    assert_eq!(repo.fetch_remote.as_deref(), Some("team"));
+    repo.apply(Operation::Fetch).await.unwrap();
+    assert_eq!(
+        git(&local, &["rev-parse", "refs/vendor/team/main"]),
+        git(&remote, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(git(&local, &["rev-parse", "origin/main"]), old_origin);
+}

@@ -1,6 +1,9 @@
 //! GPUI presentation of a repository snapshot. Only visible list rows build
 //! elements. Commands and navigation go back through the owning Git entity.
-use super::{Area, Git, Request, Row};
+use super::{
+    Area, Git, Request, Row,
+    writes::{CancelCommit, SubmitCommit},
+};
 use gpui_kit::{
     assets::IconName,
     base::Selectable,
@@ -8,7 +11,7 @@ use gpui_kit::{
         ActiveTheme, Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
         diff::{Diff, DiffHoverHighlight, DiffMode},
-        input::Input,
+        input::{Input, Textarea},
         menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
         scroll::Scrollbar,
         tooltip::Tooltip,
@@ -114,6 +117,15 @@ impl Git {
                 })
             },
         );
+        let branch_name = self.repo.as_ref().and_then(|repo| repo.head.name.clone());
+        let tooltip = self
+            .repo
+            .as_ref()
+            .and_then(|repo| repo.head.upstream.as_ref())
+            .map_or_else(
+                || branch.clone(),
+                |upstream| format!("{branch} · Upstream {upstream}"),
+            );
         bar(cx)
             .bg(theme.sidebar)
             .child(
@@ -129,10 +141,22 @@ impl Git {
                 div()
                     .id("git-branch")
                     .test_support()
-                    .role(Role::Status)
+                    .role(if branch_name.is_some() {
+                        Role::Button
+                    } else {
+                        Role::Status
+                    })
                     .text_sm()
                     .truncate()
                     .aria_label(branch.clone())
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    .when_some(branch_name, |item, name| {
+                        item.cursor_pointer()
+                            .hover(|item| item.bg(theme.list_hover))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
+                            })
+                    })
                     .child(branch),
             )
             .when_some(self.repo.as_ref(), |d, repo| {
@@ -148,6 +172,28 @@ impl Git {
                 })
             })
             .child(div().flex_1())
+            .when_some(
+                self.last_refresh
+                    .filter(|_| self.width > 710. && self.pending.is_none()),
+                |header, last| {
+                    let minutes = last.elapsed().as_secs() / 60;
+                    let label = if minutes == 0 {
+                        "Updated just now".to_owned()
+                    } else {
+                        format!("Updated {minutes}m ago")
+                    };
+                    header.child(
+                        div()
+                            .id("git-last-refresh")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(label.clone())
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(label),
+                    )
+                },
+            )
             .when(self.pending.is_some() || self.navigation.is_some(), |d| {
                 d.child(
                     div()
@@ -203,14 +249,34 @@ impl Git {
             .as_ref()
             .and_then(|repo| repo.push_target.as_ref());
         bar(cx)
+            .when(self.width < 410., |row| {
+                row.h_auto().min_h(px(32.)).flex_wrap().py_1()
+            })
             .child(action("git-stage", "Stage"))
             .child(action("git-unstage", "Unstage"))
             .child(action("git-commit", "Commit…"))
-            .child(action("git-pull", "Pull"))
-            .child(action("git-push", "Push"))
-            .when_some(target, |d, target| {
+            .children(
+                [
+                    ("git-fetch", "Fetch"),
+                    ("git-pull", "Pull"),
+                    ("git-push", "Push"),
+                ]
+                .map(|(id, label)| {
+                    let hint = self.network_action_hint(id, cx);
+                    div()
+                        .id(format!("{id}-tooltip"))
+                        .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                        .child(action(id, label))
+                }),
+            )
+            .when_some(target, |row, target| {
                 let label = format!("{}/{}", target.remote, target.branch);
-                d.child(
+                let full = self
+                    .repo
+                    .as_ref()
+                    .and_then(|repo| repo.head.upstream.clone())
+                    .unwrap_or_else(|| label.clone());
+                row.child(
                     div()
                         .id("git-target")
                         .test_support()
@@ -219,34 +285,191 @@ impl Git {
                         .min_w_0()
                         .truncate()
                         .text_xs()
+                        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
                         .child(label),
                 )
             })
     }
 
     fn commit_form(&self, cx: &Context<Self>) -> Option<Div> {
+        if !self.commit_form_open() {
+            return None;
+        }
         let draft = self.draft.as_ref()?;
-        let enabled = self.available("git-commit", cx) && !draft.read(cx).value().trim().is_empty();
+        let theme = cx.theme();
+        let enabled = self.write_available("git-submit", cx);
+        let busy = self.writing(cx);
+        let length = draft.subject.read(cx).value().chars().count();
+        let files = self.repo.as_ref().map_or(0, |repo| {
+            repo.changes
+                .iter()
+                .filter(|file| file.area == Area::Index)
+                .count()
+        });
         Some(
-            bar(cx)
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .w_full()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .key_context("GitCommitForm")
+                .on_action(cx.listener(|view, _: &SubmitCommit, _, cx| view.submit_commit(cx)))
+                .on_action(
+                    cx.listener(|view, _: &CancelCommit, window, cx| {
+                        view.cancel_commit(window, cx)
+                    }),
+                )
                 .child(
                     div()
                         .id("git-message")
                         .test_support()
                         .role(Role::Group)
                         .aria_label("Commit message")
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(draft).small().disabled(self.writing(cx))),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&draft.subject)
+                                    .small()
+                                    .disabled(busy)
+                                    .aria_label("Commit subject"),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id("git-subject-length")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(format!("{length} / 72"))
+                                .text_xs()
+                                .text_color(if length > 72 {
+                                    theme.warning
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(format!("{length} / 72")),
+                        ),
                 )
                 .child(
-                    Button::new("git-submit")
-                        .xsmall()
-                        .label("Commit staged")
-                        .disabled(!enabled)
-                        .on_click(cx.listener(|view, _, _, cx| view.submit_commit(cx))),
+                    Textarea::new(&draft.description)
+                        .small()
+                        .disabled(busy)
+                        .aria_label("Commit description"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id("git-staged-count")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(if files == 1 {
+                                    "1 staged file".to_owned()
+                                } else {
+                                    format!("{files} staged files")
+                                })
+                                .flex_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(if files == 1 {
+                                    "1 staged file".to_owned()
+                                } else {
+                                    format!("{files} staged files")
+                                }),
+                        )
+                        .child(
+                            Button::new("git-cancel-commit")
+                                .ghost()
+                                .xsmall()
+                                .label("Cancel")
+                                .disabled(busy)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.cancel_commit(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("git-submit")
+                                .primary()
+                                .xsmall()
+                                .label("Commit staged ⌘↵")
+                                .disabled(!enabled)
+                                .on_click(cx.listener(|view, _, _, cx| view.submit_commit(cx))),
+                        ),
                 ),
         )
+    }
+
+    fn notice(
+        &self,
+        id: &'static str,
+        message: &str,
+        error: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let copy = message.to_owned();
+        div()
+            .id(id)
+            .test_support()
+            .role(Role::Status)
+            .aria_label(message.to_owned())
+            .flex()
+            .items_start()
+            .max_h(px(94.))
+            .flex_shrink_0()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .text_sm()
+            .text_color(if error {
+                theme.danger
+            } else {
+                theme.muted_foreground
+            })
+            .child(
+                div()
+                    .id(format!("{id}-message"))
+                    .flex_1()
+                    .min_w_0()
+                    .max_h(px(84.))
+                    .overflow_y_scroll()
+                    .child(message.to_owned()),
+            )
+            .when(error, |row| {
+                row.child(
+                    Button::new(format!("{id}-copy"))
+                        .ghost()
+                        .xsmall()
+                        .label("Copy")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                        }),
+                )
+                .child(
+                    Button::new(format!("{id}-dismiss"))
+                        .ghost()
+                        .xsmall()
+                        .label("Dismiss")
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if id == "git-result" {
+                                view.set_write_feedback(None, cx);
+                            } else {
+                                view.error = None;
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
+            .into_any_element()
     }
 
     fn file_row(&self, row: usize, cx: &Context<Self>) -> Option<AnyElement> {
@@ -1162,55 +1385,31 @@ impl Render for Git {
             .when(self.repo.is_some() && self.log.is_none(), |d| {
                 d.child(self.operations(cx)).children(self.commit_form(cx))
             })
-            .when(self.writing(cx), |d| {
-                d.child(
-                    div()
-                        .id("git-writing")
-                        .test_support()
-                        .role(Role::Status)
-                        .aria_label("Git operation in progress")
-                        .px_2()
-                        .text_xs()
-                        .child("Git operation in progress…"),
-                )
-            })
+            .when_some(
+                self.writing_label(cx).or_else(|| {
+                    self.change_list
+                        .preparing
+                        .is_some()
+                        .then_some("Preparing Stage…")
+                }),
+                |view, label| {
+                    view.child(
+                        div()
+                            .id("git-writing")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(label)
+                            .px_2()
+                            .text_xs()
+                            .child(label),
+                    )
+                },
+            )
             .when_some(self.write_feedback.as_ref(), |d, (error, message)| {
-                d.child(
-                    div()
-                        .id("git-result")
-                        .test_support()
-                        .role(Role::Status)
-                        .aria_label(message.clone())
-                        .max_h(px(94.))
-                        .flex_shrink_0()
-                        .overflow_y_scroll()
-                        .px_2()
-                        .py_1()
-                        .text_sm()
-                        .text_color(if *error {
-                            theme.danger
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .child(message.clone()),
-                )
+                d.child(self.notice("git-result", message, *error, cx))
             })
             .when_some(self.error.as_ref(), |d, error| {
-                d.child(
-                    div()
-                        .id("git-error")
-                        .test_support()
-                        .role(Role::Status)
-                        .aria_label(error.clone())
-                        .max_h(px(94.))
-                        .flex_shrink_0()
-                        .overflow_y_scroll()
-                        .px_2()
-                        .py_1()
-                        .text_sm()
-                        .text_color(theme.danger)
-                        .child(error.clone()),
-                )
+                d.child(self.notice("git-error", error, true, cx))
             })
             .child(self.content(cx))
             .when_some(self.repo.as_ref(), |d, repo| {

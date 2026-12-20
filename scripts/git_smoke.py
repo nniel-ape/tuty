@@ -215,13 +215,52 @@ def native_write_workflow(root, wire, window):
     hook = hooks / "pre-commit"
     hook.write_text("#!/bin/sh\necho 'Expected hook rejection' >&2\nexit 1\n")
     hook.chmod(0o755)
+    def commit_draft():
+        subject = command("find role:textinput within=git-message")["elements"]
+        description = command('find label:"Commit description"')["elements"]
+        return subject and subject[0]["value"] == "Native commit" and description and (
+            description[0]["value"] == "    First description line\n    Second description line")
+
     command("click id:git-commit")
     until(lambda: shown("git-message"))
     command("type delay=2 Native commit")
-    command("click id:git-submit")
+    command('click label:"Commit description"')
+    command("key space space space space")
+    command("type delay=2 First description line")
+    command("key enter space space space space")
+    command("type delay=2 Second description line")
+    until(commit_draft)
+    assert shown("git-subject-length")[0]["label"] == "13 / 72"
+    assert shown("git-staged-count")[0]["label"] == "1 staged file"
+    initial_head = git(project, "rev-parse", "HEAD")
+    command("click id:git-file-0")
+    command("key cmd-enter")
+    until(lambda: command('find label:"notes" within=project-editor')["elements"])
+    assert git(project, "rev-parse", "HEAD") == initial_head
+    # The fixture later closes Git to exercise the shell-only state.
+    opened = next(w for w in tree()["tree"]["workspaces"] if w["id"] == workspace)
+    editor_tab = opened["overlay_tab"]
+    command(f"click id:close-tab-{editor_tab}")
+    until(lambda: not shown("project-editor"))
+    command("key cmd-alt-g")
+    until(lambda: shown("git-message") and not shown("git-loading"))
+    command("click id:git-commit")
+    command("key escape")
+    until(lambda: not shown("git-message"))
+    assert git(project, "rev-parse", "HEAD") == initial_head
+    command("click id:git-commit")
+    until(commit_draft)
+    command("click id:git-cancel-commit")
+    until(lambda: not shown("git-message"))
+    command("click id:git-commit")
+    until(commit_draft)
+    command('click label:"Commit description"')
+    command("key cmd-enter")
     until(lambda: result("Expected hook rejection"))
-    assert any(e["value"] == "Native commit" for e in
-               command("find role:textinput within=git-message")["elements"])
+    assert commit_draft()
+    assert shown("git-result-copy")
+    command("click id:git-result-dismiss")
+    until(lambda: not shown("git-result"))
 
     # Exercise an accepted write while the initiating view is gone.
     gate, ready = root / "hold-commit", root / "hook-ready"
@@ -259,8 +298,7 @@ exit {exit_code}
     gate.unlink()
     until(lambda: result("Delayed hook rejection"))
     command("click id:git-commit")
-    assert until(lambda: any(e["value"] == "Native commit" for e in
-                             command("find role:textinput within=git-message")["elements"]))
+    until(commit_draft)
 
     # Use another isolated application profile against the same repository
     # to check the cross-process repository lock and completion refresh.
@@ -290,7 +328,8 @@ exit {exit_code}
         gate.unlink()
         until(lambda: result("Commit created"))
         until(lambda: not second_shown("git-file-1") and not second_shown("git-loading"))
-        assert git(project, "log", "-1", "--format=%s") == "Native commit"
+        assert git(project, "log", "-1", "--format=%B") == (
+            "Native commit\n\n    First description line\n    Second description line")
         assert git(project, "status", "--porcelain") == "?? other"
     finally:
         gate.unlink(missing_ok=True)
@@ -301,6 +340,39 @@ exit {exit_code}
     command("click id:git-push")
     until(lambda: result("Push complete"))
     assert git(project, "rev-parse", "HEAD") == git(remote, "rev-parse", "main")
+
+    peer = root / "fetch-source"
+    git(root, "clone", "-q", str(remote), str(peer))
+    git(peer, "-c", "user.name=Remote", "-c", "user.email=remote@example.test",
+        "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-qm", "Remote-only commit")
+    git(peer, "push", "-q", "origin", "main")
+    old_head = git(project, "rev-parse", "HEAD")
+    old_origin = git(project, "rev-parse", "origin/main")
+    git(project, "remote", "add", "team", str(remote))
+    git(project, "config", "remote.team.fetch", "+refs/heads/*:refs/vendor/team/*")
+    git(project, "config", "branch.main.remote", "team")
+    command("click id:refresh")
+    until(lambda: not shown("git-loading") and not shown("git-target"))
+    fetch_gate = root / "fetch"
+    fetch_waiting = root / "fetch.waiting"
+    fetch_gate.touch()
+    try:
+        until(lambda: any(not row["disabled"] for row in shown("git-fetch")))
+        command("click id:git-fetch")
+        until(lambda: fetch_waiting.exists()
+              and any("Fetching" in row["label"] for row in shown("git-writing")))
+    finally:
+        fetch_gate.unlink(missing_ok=True)
+    until(lambda: result("Fetch complete"))
+    assert git(project, "rev-parse", "HEAD") == old_head
+    assert git(project, "rev-parse", "refs/vendor/team/main") == git(peer, "rev-parse", "HEAD")
+    assert git(project, "rev-parse", "origin/main") == old_origin
+    assert shown("git-last-refresh")
+    until(lambda: not shown("git-result"))
+    fetch_waiting.unlink(missing_ok=True)
+    git(project, "config", "branch.main.remote", "origin")
+    command("click id:refresh")
+    until(lambda: not shown("git-loading") and shown("git-target"))
 
     (root / "fetch").touch()
     command("click id:git-pull")

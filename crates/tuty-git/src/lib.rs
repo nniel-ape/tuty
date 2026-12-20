@@ -123,9 +123,12 @@ pub struct Git {
     pending: Option<(Request, Task<()>)>,
     navigation: Option<Task<()>>,
     repo: Option<Arc<Repository>>,
-    draft: Option<Entity<InputState>>,
+    draft: Option<writes::CommitDraft>,
+    draft_open: bool,
     change_list: changes::ChangeList,
     write_feedback: Option<(bool, String)>,
+    feedback_expiry: Option<Task<()>>,
+    last_refresh: Option<std::time::Instant>,
     seen_write: u64,
     shown: bool,
     lazygit: Option<String>,
@@ -178,6 +181,11 @@ impl Extension for Git {
             id: "git-commit",
             title: "Commit staged changes",
             shortcut: "cmd-alt-shift-c",
+        },
+        Command {
+            id: "git-fetch",
+            title: "Fetch from remote",
+            shortcut: "cmd-alt-shift-f",
         },
         Command {
             id: "git-pull",
@@ -255,8 +263,11 @@ impl Extension for Git {
             navigation: None,
             repo: None,
             draft: None,
+            draft_open: false,
             change_list: changes::ChangeList::new(window, cx),
             write_feedback: None,
+            feedback_expiry: None,
+            last_refresh: None,
             seen_write: 0,
             shown: true,
             lazygit: None,
@@ -305,7 +316,7 @@ impl Extension for Git {
         match command {
             "refresh" | "files" | "history" => true,
             "lazygit" => self.repo.is_some(),
-            "git-stage" | "git-unstage" | "git-commit" | "git-pull" | "git-push" => {
+            "git-stage" | "git-unstage" | "git-commit" | "git-fetch" | "git-pull" | "git-push" => {
                 self.write_available(command, cx)
             }
             "next" | "previous" | "mode" => self.diff.is_some(),
@@ -364,7 +375,7 @@ impl Extension for Git {
             return;
         }
         match id {
-            "git-stage" | "git-unstage" | "git-commit" | "git-pull" | "git-push" => {
+            "git-stage" | "git-unstage" | "git-commit" | "git-fetch" | "git-pull" | "git-push" => {
                 self.write_command(id, window, cx);
             }
             "history" => {
@@ -614,6 +625,7 @@ impl Git {
                     return;
                 }
                 view.lazygit = lazygit;
+                view.last_refresh = Some(std::time::Instant::now());
                 if let Some(history) = history {
                     let count_limit = limit.unwrap_or(200);
                     let active = view
@@ -699,8 +711,10 @@ impl Git {
                 if target.is_none()
                     && let Some(request) = requested
                 {
-                    view.write_feedback =
-                        Some((false, format!("No changes for {}", request.path.display())));
+                    view.set_write_feedback(
+                        Some((false, format!("No changes for {}", request.path.display()))),
+                        cx,
+                    );
                 }
             },
             cx,

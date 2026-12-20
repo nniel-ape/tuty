@@ -18,6 +18,12 @@ pub struct Stage {
     pub(super) versions: HashMap<PathBuf, WorktreeVersion>,
 }
 
+impl Stage {
+    pub(crate) fn path(&self) -> &Path {
+        &self.change.path
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WorktreeVersion {
     Missing,

@@ -404,8 +404,7 @@ impl Git {
         let (mut reviewed, unread) = match self.snapshots(&targets) {
             Ok(snapshots) => snapshots,
             Err(error) => {
-                self.write_feedback = Some((true, error.to_string()));
-                cx.notify();
+                self.set_write_feedback(Some((true, error.to_string())), cx);
                 return;
             }
         };
@@ -424,8 +423,7 @@ impl Git {
         let worker = match Worker::start() {
             Ok(worker) => worker,
             Err(error) => {
-                self.write_feedback = Some((true, format!("{error:#}")));
-                cx.notify();
+                self.set_write_feedback(Some((true, format!("{error:#}"))), cx);
                 return;
             }
         };
@@ -469,7 +467,7 @@ impl Git {
                     return;
                 }
                 if view.repo.as_ref().is_none_or(|current| current.root != repo.root || current.git_dir != repo.git_dir) {
-                    view.write_feedback = Some((true, "The repository changed while preparing Stage. Review the refreshed changes.".into()));
+                    view.set_write_feedback(Some((true, "The repository changed while preparing Stage. Review the refreshed changes.".into())), cx);
                     return;
                 }
                 match result {
@@ -481,7 +479,7 @@ impl Git {
                         };
                         view.write_on(repo, operation, next, cx);
                     }
-                    Err(error) => view.write_feedback = Some((true, format!("{error:#}"))),
+                    Err(error) => view.set_write_feedback(Some((true, format!("{error:#}"))), cx),
                 }
             });
         }));
