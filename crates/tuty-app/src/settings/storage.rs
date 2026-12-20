@@ -40,30 +40,65 @@ fn parse(source: &str) -> Result<Appearance> {
 
 // Merge only explicitly edited keys, including edits from other GUI processes.
 #[derive(Default)]
-pub(super) struct Edit(std::collections::BTreeMap<(String, String), toml::Value>);
+pub(super) struct Edit(std::collections::BTreeMap<Vec<String>, toml::Value>);
 impl Edit {
     fn table(value: &Appearance) -> toml::Table {
-        toml::Table::try_from(value).expect("settings consist of serializable scalar sections")
+        toml::Table::try_from(value).expect("settings consist of serializable sections")
     }
+
     pub(super) fn between(previous: &Appearance, next: &Appearance, reset: bool) -> Self {
-        let old = Self::table(previous);
         let mut edit = Self::default();
-        for (section, fields) in Self::table(next) {
-            for (key, value) in fields.as_table().expect("settings section") {
-                if reset || &old[&section][key] != value {
-                    edit.0.insert((section.clone(), key.clone()), value.clone());
-                }
-            }
-        }
+        edit.collect(
+            &mut Vec::new(),
+            &Self::table(previous),
+            &Self::table(next),
+            reset,
+        );
         edit
     }
+
+    pub(super) fn reset_extension_bar(next: &Appearance) -> Self {
+        let table = Self::table(next);
+        let section = table["extension_bar"]
+            .as_table()
+            .expect("extension bar settings section");
+        let mut edit = Self::default();
+        edit.collect(&mut vec!["extension_bar".into()], section, section, true);
+        edit
+    }
+
+    fn collect(
+        &mut self,
+        path: &mut Vec<String>,
+        previous: &toml::Table,
+        next: &toml::Table,
+        reset: bool,
+    ) {
+        for (key, value) in next {
+            path.push(key.clone());
+            let before = &previous[key];
+            if let (Some(before), Some(after)) = (before.as_table(), value.as_table()) {
+                self.collect(path, before, after, reset);
+            } else if reset || before != value {
+                self.0.insert(path.clone(), value.clone());
+            }
+            path.pop();
+        }
+    }
+
     fn merge(&mut self, next: Self) {
         self.0.extend(next.0);
     }
+
     fn apply(&self, appearance: Appearance) -> toml::Table {
         let mut table = Self::table(&appearance);
-        for ((section, key), value) in &self.0 {
-            table[section][key] = value.clone();
+        for (path, value) in &self.0 {
+            let (key, sections) = path.split_last().expect("settings edit has a field");
+            let mut section = &mut table;
+            for part in sections {
+                section = section[part].as_table_mut().expect("settings section");
+            }
+            section.insert(key.clone(), value.clone());
         }
         table
     }
@@ -211,6 +246,23 @@ mod tests {
             std::fs::write(&path, format!("[general]\nconfirm_terminate = {value}")).unwrap();
             assert_eq!(super::requires_confirmation(&path), expected);
         }
+    }
+
+    #[test]
+    fn extension_item_edits_merge_independently() {
+        use super::super::extension_bar::{ItemDisplay, ItemLocation};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.toml");
+        let original = Appearance::default();
+        let mut display = original.clone();
+        let mut location = original.clone();
+        display.extension_bar.git.display = ItemDisplay::Text;
+        location.extension_bar.git.location = ItemLocation::TitleBar;
+        save(&path, &Edit::between(&original, &display, false)).unwrap();
+        save(&path, &Edit::between(&original, &location, false)).unwrap();
+        let saved = load(&path).unwrap().extension_bar.git;
+        assert_eq!(saved.display, ItemDisplay::Text);
+        assert_eq!(saved.location, ItemLocation::TitleBar);
     }
 
     #[test]

@@ -8,33 +8,28 @@ use gpui_kit::{
     *,
 };
 use std::{collections::HashMap, time::Duration};
-use tuty_protocol::{LayoutAction, Request, Tab, TabId, Tree, Workspace, WorkspaceId};
+use tuty_protocol::{LayoutAction, Request, Tab, TabId, Tree, WorkspaceId};
 
 #[derive(Default)]
 pub(super) struct History {
     workspaces: Vec<WorkspaceId>,
-    tabs: HashMap<(WorkspaceId, bool), Vec<TabId>>,
+    tabs: HashMap<WorkspaceId, Vec<TabId>>,
 }
 
 impl History {
     pub(super) fn observe(&mut self, tree: &Tree) {
         self.workspaces.retain(|&id| tree.workspace(id).is_some());
-        self.tabs.retain(|&(id, overlay), history| {
+        self.tabs.retain(|&id, history| {
             let Some(workspace) = tree.workspace(id) else {
                 return false;
             };
-            history.retain(|id| tabs(workspace, overlay).iter().any(|tab| tab.id == *id));
+            history.retain(|id| workspace.tabs.iter().any(|tab| tab.id == *id));
             !history.is_empty()
         });
         if let Some(workspace) = tree.active_workspace() {
             remember(&mut self.workspaces, workspace.id);
             if let Some(tab) = workspace.visible_tab() {
-                remember(
-                    self.tabs
-                        .entry((workspace.id, workspace.overlay_visible))
-                        .or_default(),
-                    tab.id,
-                );
+                remember(self.tabs.entry(workspace.id).or_default(), tab.id);
             }
         }
     }
@@ -48,17 +43,11 @@ impl History {
             ),
             Mode::Tabs => {
                 let workspace = tree.workspace(origin.workspace?)?;
-                let history = self
-                    .tabs
-                    .get(&(workspace.id, origin.overlay))
-                    .map_or(&[][..], Vec::as_slice);
+                let history = self.tabs.get(&workspace.id).map_or(&[][..], Vec::as_slice);
                 Some(
-                    in_visit_order(
-                        history,
-                        tabs(workspace, origin.overlay).iter().map(|tab| tab.id),
-                    )
-                    .map(Target::Tab)
-                    .collect(),
+                    in_visit_order(history, workspace.tabs.iter().map(|tab| tab.id))
+                        .map(Target::Tab)
+                        .collect(),
                 )
             }
         }
@@ -82,14 +71,6 @@ fn in_visit_order<T: Copy + Eq>(
         .chain(displayed.filter(|id| !history.contains(id)))
 }
 
-fn tabs(workspace: &Workspace, overlay: bool) -> &[Tab] {
-    if overlay {
-        &workspace.overlay
-    } else {
-        &workspace.tabs
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Mode {
     Tabs,
@@ -106,9 +87,7 @@ impl Target {
     fn tab(self, tree: &Tree, origin: Origin) -> Option<&Tab> {
         let Self::Tab(id) = self else { return None };
         let workspace = tree.workspace(origin.workspace?)?;
-        tabs(workspace, origin.overlay)
-            .iter()
-            .find(|tab| tab.id == id)
+        workspace.tabs.iter().find(|tab| tab.id == id)
     }
 
     fn action(self, tree: &Tree, origin: Origin) -> Option<LayoutAction> {
@@ -316,7 +295,6 @@ impl WorkspaceView {
         let tree = &self.layout.as_ref()?.tree;
         let theme = cx.theme();
         let title = match switcher.mode {
-            Mode::Tabs if switcher.origin.overlay => "Overlay tabs",
             Mode::Tabs => "Tabs",
             Mode::Workspaces => "Workspaces",
         };
@@ -473,21 +451,19 @@ mod tests {
         AppContext, InputEvent, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext,
         VisualTestContext, base::Root, test::TestWindowExt,
     };
-    use tuty_protocol::{Layout, Tree, Workspace, WorkspaceId};
+    use tuty_protocol::{Layout, Tree, WorkspaceId};
 
     #[gpui_kit::test]
     fn canceling_the_switcher_prevents_activation_on_release(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (connection, requests) = Connection::for_test();
-        let workspaces = ["Alpha", "Beta"].map(|name| Workspace {
+        let workspaces = ["Alpha", "Beta"].map(|name| tuty_protocol::Workspace {
             id: WorkspaceId::new(),
             name: name.into(),
             root: name.into(),
             tabs: vec![],
-            overlay: vec![],
+            fullscreen_tools: vec![],
             active_tab: None,
-            overlay_tab: None,
-            overlay_visible: false,
         });
         let active = workspaces[0].id;
         let mut workspace_view = None;

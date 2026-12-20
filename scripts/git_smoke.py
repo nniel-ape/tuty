@@ -238,9 +238,7 @@ def native_write_workflow(root, wire, window):
     until(lambda: command('find label:"notes" within=project-editor')["elements"])
     assert git(project, "rev-parse", "HEAD") == initial_head
     # The fixture later closes Git to exercise the shell-only state.
-    opened = next(w for w in tree()["tree"]["workspaces"] if w["id"] == workspace)
-    editor_tab = opened["overlay_tab"]
-    command(f"click id:close-tab-{editor_tab}")
+    command("click id:close-fullscreen-tool")
     until(lambda: not shown("project-editor"))
     command("key cmd-alt-g")
     until(lambda: shown("git-message") and not shown("git-loading"))
@@ -289,9 +287,10 @@ exit {exit_code}
     submit_when_ready()
     until(ready.exists)
     active = next(w for w in tree()["tree"]["workspaces"] if w["id"] == workspace)
-    tab = next(t for t in active["overlay"] if t["id"] == active["overlay_tab"])
-    command(f"click id:close-tab-{tab['id']}")
-    until(lambda: not any(s["id"] == tab["left"] for s in tree()["surfaces"])
+    surface = next(s["id"] for s in tree()["surfaces"]
+                   if s["id"] in active["fullscreen_tools"] and s["extension"]["key"] == "git")
+    command("click id:close-fullscreen-tool")
+    until(lambda: not any(s["id"] == surface for s in tree()["surfaces"])
           and not shown("git") and shown("terminal"))
     command("key cmd-alt-g")
     until(lambda: shown("git-writing"))
@@ -961,9 +960,9 @@ def main():
         command("scroll 530 350 0 -18 line")
         screenshot("scrolled")
         assert (root / "changes.png").read_bytes() != (root / "scrolled.png").read_bytes()
-        command("key cmd-shift-j")
+        command("click id:return-to-workspace")
         until(lambda: shown("terminal"))
-        command("key cmd-shift-j")
+        command("key cmd-alt-g")
         until(lambda: shown("git-diff") and not shown("git-loading"))
         screenshot("reopened")
         bounds = shown("git-diff")[0]["bounds"]
@@ -1083,7 +1082,11 @@ def main():
         until(lambda: (root / "still-focused").exists() or shown("project-editor"))
         if shown("project-editor") or not shown("terminal"):
             regressions.append("Late Git lookup stole terminal focus")
-        layout("move", surface=extensions["git"], placement={"placement": "overlay"})
+        command("key cmd-alt-g")
+        git_surface = extensions["git"]
+        until(lambda: not shown("switching-terminal")
+              and any(row["label"] == "Focused extension pane" for row in shown(f"pane-{git_surface}")))
+        command(f"click id:fullscreen-tool-{git_surface}")
         until(lambda: shown("git-diff") and not shown("terminal") and not shown("git-loading"))
         conflict = project / "conflict.txt"
         for branch, content in [("main", "base"), ("incoming", "theirs"), ("main", "ours")]:
@@ -1131,7 +1134,7 @@ def main():
         if locations[0] != locations[1]:
             regressions.append(f"Conflict viewport reset after reveal: {locations}")
         print("Conflict line targets before and after restoring Git", locations)
-        command("key cmd-shift-j")
+        command("click id:return-to-workspace")
         until(lambda: shown("terminal"))
         assert any(s["session"] == terminal["session"]["id"] for s in tree()["surfaces"])
         print("Git and Editor kept separate surfaces and returned to the same shell.")

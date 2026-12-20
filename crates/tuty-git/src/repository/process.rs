@@ -15,6 +15,7 @@ use tokio::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Read,
+    Passive,
     Untracked,
     Write,
 }
@@ -93,6 +94,14 @@ async fn run_git(
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
+    if mode == Mode::Passive {
+        command.env("GIT_NO_LAZY_FETCH", "1").args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ]);
+    }
     if mode == Mode::Write {
         command
             .args(["-c", "credential.interactive=false", "-c", "core.askPass="])

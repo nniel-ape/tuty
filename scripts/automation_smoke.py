@@ -40,17 +40,18 @@ def main():
                     "--name", "Build", json_result=True)
         id = build["session"]["id"]
         surface = build["surface"]
-        assert "GuiUnavailable" in cli("overlay", "show", "--workspace", workspace, expect_error=True)
         until(lambda: "HEADLESS_BUILD" in cli("session", "text", id))
         # The child uses inherited socket and session targeting, without the caller's flags.
         cli("session", "type", shlex.quote(str(BIN / "tuty")) + " session status 'Running tests'", "--id", id, "--enter")
         until(lambda: cli("tree", json_result=True)["activity"].get(id, {}).get("status") == "Running tests")
         cli("session", "progress", "43", "--id", id)
         cli("session", "notify", "Tests started", "--id", id)
-        cli("terminal", "move", "overlay", "--surface", surface)
+        tabs = cli("tree", json_result=True)["tree"]["workspaces"][0]["tabs"]
+        shell_tab = next(tab["id"] for tab in tabs if tab["left"] == other["surface"])
+        cli("terminal", "move", "right", "--surface", surface, "--tab", shell_tab)
         tree = cli("tree", json_result=True)
         assert any(pane["id"] == surface and pane["session"] == id for pane in tree["surfaces"])
-        assert tree["tree"]["workspaces"][0]["overlay"][0]["left"] == surface
+        assert tree["tree"]["workspaces"][0]["tabs"][0]["right"] == surface
         assert "HEADLESS_BUILD" in cli("session", "text", id)
         assert tree["activity"][id]["progress"] == 43
         assert tree["activity"][id]["notification"] == "Tests started"

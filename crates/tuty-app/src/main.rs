@@ -1,5 +1,6 @@
 //! Native terminal client; all process and socket work belongs to the worker.
 mod connection;
+mod quick;
 mod settings;
 mod terminal;
 #[cfg(target_os = "macos")]
@@ -128,7 +129,7 @@ fn start_service(
                         .or_else(|| {
                             let home = PathBuf::from(std::env::var_os("HOME")?);
                             let support = home.join("Library/Application Support/Tuty");
-                            (absolute == support.join("local/control.sock"))
+                            (absolute == support.join("local-v2/control.sock"))
                                 .then(|| support.join("config.toml"))
                         });
                     let mut service = match tuty_workspace::Server::bind_with_config(&path, config)
@@ -199,6 +200,7 @@ fn main() -> Result<()> {
             quitting: false,
             service: Some(service),
         });
+        quick::init(settings::Startup::load().quick_shortcut(), cx);
         if background_test() {
             cx.set_prompt_builder(fallback_prompt_renderer);
         }

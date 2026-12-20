@@ -53,6 +53,17 @@ pub struct Command {
     pub shortcut: &'static str,
 }
 
+/// A compact status supplied by an extension. The host chooses how to display it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BarStatus {
+    pub text: String,
+    pub detail: String,
+    pub badge: Option<usize>,
+    pub approximate: bool,
+    pub relevant: bool,
+    pub attention: bool,
+}
+
 pub trait Extension: Render + Focusable + EventEmitter<Event> + Sized {
     const KEY: &'static str;
     const TITLE: &'static str;
@@ -66,6 +77,10 @@ pub trait Extension: Render + Focusable + EventEmitter<Event> + Sized {
     }
 
     fn visible(&mut self, _: bool, _: &mut Context<Self>) {}
+
+    fn bar_status(&self, _: &App) -> BarStatus {
+        BarStatus::default()
+    }
 
     fn draft_paths(&self) -> Vec<PathBuf> {
         vec![]

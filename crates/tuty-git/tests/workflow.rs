@@ -894,3 +894,44 @@ async fn fetch_prefers_upstream_with_a_custom_tracking_ref() {
     );
     assert_eq!(git(&local, &["rev-parse", "origin/main"]), old_origin);
 }
+
+#[tokio::test]
+async fn bar_status_counts_nested_projects_without_running_the_worktree_monitor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    setup(root);
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("tracked.txt"), "initial").unwrap();
+    git(root, &["add", "."]);
+    commit(root, "first");
+    fs::write(nested.join("tracked.txt"), "changed").unwrap();
+    fs::write(root.join("untracked.txt"), "new").unwrap();
+
+    let monitor = root.join(".git/monitor");
+    fs::write(&monitor, "#!/bin/sh\ntouch .git/ran-monitor\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&monitor, fs::Permissions::from_mode(0o700)).unwrap();
+    git(
+        root,
+        &["config", "core.fsmonitor", monitor.to_str().unwrap()],
+    );
+
+    let reader = tuty_git::BarReader::start().unwrap();
+    let status = reader.read(nested).await.unwrap();
+    assert!(status.relevant);
+    assert!(status.text.starts_with("main "));
+    assert_eq!(status.badge, Some(2));
+    assert!(!root.join(".git/ran-monitor").exists());
+
+    git(root, &["config", "core.fsmonitor", "false"]);
+    fs::remove_file(root.join("untracked.txt")).unwrap();
+    git(root, &["checkout", "--", "nested/tracked.txt"]);
+    let file = fs::File::open(root.join("nested/tracked.txt")).unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+        .unwrap();
+    assert!(git(root, &["--no-optional-locks", "status", "--porcelain"]).is_empty());
+    let summary = reader.read(root.to_path_buf()).await.unwrap();
+    assert!(summary.approximate);
+    assert!(summary.detail.contains("about 1 changed path"));
+}

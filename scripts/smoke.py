@@ -38,7 +38,7 @@ class Wire:
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.settimeout(8)
         self.socket.connect(str(path))
-        self.server = self.request("hello", {"version": 7})["value"]["server"]
+        self.server = self.request("hello", {"version": 8})["value"]["server"]
 
     def read(self, length):
         data = b""

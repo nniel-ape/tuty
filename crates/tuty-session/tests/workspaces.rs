@@ -99,14 +99,14 @@ async fn extension_is_unique_movable_and_never_restores_as_a_shell() {
         };
         let layout = action(&mut client, open.clone());
         let project = layout.tree.active_workspace().unwrap();
-        assert!(project.overlay_visible);
+        assert_eq!(project.fullscreen_tools.len(), 1);
         let tab = project.active_tab.unwrap();
-        let surface = project.focused().unwrap();
+        let surface = project.fullscreen_tools[0];
         for placement in [
             Placement::Right { tab },
             Placement::Left { tab },
             Placement::Tab,
-            Placement::Overlay,
+            Placement::Fullscreen,
         ] {
             let moved = action(&mut client, LayoutAction::Move { surface, placement });
             let row = moved
@@ -115,10 +115,18 @@ async fn extension_is_unique_movable_and_never_restores_as_a_shell() {
                 .unwrap()
                 .visible_tab()
                 .unwrap();
-            assert_eq!(row.focus, surface);
+            if placement != Placement::Fullscreen {
+                assert_eq!(row.focus, surface);
+            }
             assert_eq!(live_surface(&moved, terminal.surface), terminal.session.id);
             if matches!(placement, Placement::Right { .. }) {
                 assert_eq!(row.right, Some(surface));
+            } else if placement == Placement::Fullscreen {
+                assert_eq!(
+                    moved.tree.active_workspace().unwrap().fullscreen_tools,
+                    [surface]
+                );
+                assert_eq!(row.focus, terminal.surface);
             } else {
                 assert_eq!(row.left, surface);
             }
@@ -132,7 +140,11 @@ async fn extension_is_unique_movable_and_never_restores_as_a_shell() {
             assert_eq!(again.surfaces.len(), 2);
             assert_eq!(
                 again.tree.active_workspace().unwrap().focused(),
-                Some(surface)
+                if placement == Placement::Fullscreen {
+                    Some(terminal.surface)
+                } else {
+                    Some(surface)
+                }
             );
         }
         surface
@@ -145,19 +157,26 @@ async fn extension_is_unique_movable_and_never_restores_as_a_shell() {
         assert_eq!(info.extension.as_ref().unwrap().key, "fixture");
         assert!(info.session.is_none());
         assert!(client.request(Request::Restore { surface }).is_err());
+        let layout = action(
+            &mut client,
+            LayoutAction::Move {
+                surface,
+                placement: Placement::Tab,
+            },
+        );
         let project = layout.tree.active_workspace().unwrap();
         for action in [
             LayoutAction::Close { surface },
             LayoutAction::CloseTab {
                 workspace: project.id,
-                tab: project.overlay_tab.unwrap(),
+                tab: project.active_tab.unwrap(),
             },
         ] {
             assert!(client.request(Request::Layout(action)).is_err());
             assert!(tree(&mut client).surface(surface).is_some());
         }
         let target = layout
-            .close_target(project.id, project.overlay_tab.unwrap(), None)
+            .close_target(project.id, project.active_tab.unwrap(), None)
             .unwrap();
         client
             .request(Request::CloseTerminals {
@@ -183,17 +202,6 @@ async fn workspace_moves_preserve_identity_and_restart_restores_layout() {
         let a = workspace(&mut client, &a_root);
         let b = workspace(&mut client, &b_root);
         let build = launch(&mut client, a, Placement::Tab);
-        let shown = action(
-            &mut client,
-            LayoutAction::Overlay {
-                workspace: a,
-                visible: Some(true),
-            },
-        );
-        assert_eq!(
-            shown.tree.active_workspace().unwrap().focused(),
-            Some(build.surface)
-        );
         let tab = tree(&mut client)
             .tree
             .workspace(a)
@@ -243,17 +251,16 @@ async fn workspace_moves_preserve_identity_and_restart_restores_layout() {
                 .left,
             other.surface
         );
-        let overlay = action(
+        let detached = action(
             &mut client,
             LayoutAction::Move {
                 surface: build.surface,
-                placement: Placement::Overlay,
+                placement: Placement::Tab,
             },
         );
-        let selected = overlay.tree.active_workspace().unwrap();
-        assert!(selected.overlay_visible);
+        let selected = detached.tree.active_workspace().unwrap();
         assert_eq!(selected.focused(), Some(build.surface));
-        assert_eq!(live_surface(&overlay, build.surface), build.session.id);
+        assert_eq!(live_surface(&detached, build.surface), build.session.id);
 
         action(
             &mut client,
@@ -266,17 +273,6 @@ async fn workspace_moves_preserve_identity_and_restart_restores_layout() {
         assert_eq!(
             returned.tree.active_workspace().unwrap().focused(),
             Some(build.surface)
-        );
-        let hidden = action(
-            &mut client,
-            LayoutAction::Overlay {
-                workspace: a,
-                visible: Some(false),
-            },
-        );
-        assert_eq!(
-            hidden.tree.active_workspace().unwrap().focused(),
-            Some(other.surface)
         );
         action(
             &mut client,
@@ -527,36 +523,28 @@ async fn whole_tab_moves_preserve_split_and_detach_both_panes_on_close() {
             .active_tab
             .unwrap();
         let second = launch(&mut client, workspace, Placement::Right { tab });
-        let other = launch(&mut client, workspace, Placement::Overlay);
+        let other = launch(&mut client, workspace, Placement::Tab);
         let anchor = tree(&mut client)
             .tree
             .active_workspace()
             .unwrap()
-            .overlay_tab
+            .active_tab
             .unwrap();
         action(&mut client, LayoutAction::Resize { tab, ratio: 640 });
 
-        let move_tab = |from_overlay, to_overlay, anchor, after| LayoutAction::MoveTab {
+        let move_tab = |anchor, after| LayoutAction::MoveTab {
             workspace,
             tab,
-            from_overlay,
-            to_overlay,
             anchor,
             after,
         };
-        let moved = action(&mut client, move_tab(false, true, Some(anchor), false));
+        action(&mut client, LayoutAction::ActivateTab { workspace, tab });
+        let moved = action(&mut client, move_tab(Some(anchor), true));
         let project = moved.tree.active_workspace().unwrap();
         assert_eq!(
-            project.overlay.iter().map(|tab| tab.id).collect::<Vec<_>>(),
-            [tab, anchor]
+            project.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [anchor, tab]
         );
-        assert!(project.tabs.is_empty());
-        assert!(matches!(
-            client
-                .request(Request::EnsureMainTab { workspace })
-                .unwrap(),
-            Response::Unchanged
-        ));
         let split = project.visible_tab().unwrap();
         assert_eq!(
             (split.left, split.right, split.focus, split.ratio),
@@ -564,24 +552,21 @@ async fn whole_tab_moves_preserve_split_and_detach_both_panes_on_close() {
         );
         assert_eq!(live_surface(&moved, first.surface), first.session.id);
         assert_eq!(live_surface(&moved, second.surface), second.session.id);
-        let reordered = action(&mut client, move_tab(true, true, Some(anchor), true));
-        let project = reordered.tree.active_workspace().unwrap();
-        assert_eq!(
-            project.overlay.iter().map(|tab| tab.id).collect::<Vec<_>>(),
-            [anchor, tab]
-        );
-        assert_eq!(project.visible_tab().unwrap().id, tab);
         assert!(
             client
-                .request(Request::Layout(move_tab(false, true, None, false)))
+                .request(Request::Layout(move_tab(
+                    Some(tuty_protocol::TabId::new()),
+                    false
+                )))
                 .is_err()
         );
-
-        let returned = action(&mut client, move_tab(true, false, None, false));
+        let reordered = action(&mut client, move_tab(Some(anchor), false));
+        let project = reordered.tree.active_workspace().unwrap();
         assert_eq!(
-            returned.tree.active_workspace().unwrap().focused(),
-            Some(second.surface)
+            project.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            [tab, anchor]
         );
+        assert_eq!(project.focused(), Some(second.surface));
         let closed = action(&mut client, LayoutAction::CloseTab { workspace, tab });
         assert!(closed.surface(first.surface).is_none());
         assert!(closed.surface(second.surface).is_none());
@@ -809,9 +794,9 @@ async fn closing_rejects_replaced_sessions_and_failed_saves_without_stopping_job
     serve(&socket, move |socket| {
         let mut client = Client::connect(socket).unwrap();
         let workspace = workspace(&mut client, socket.parent().unwrap());
-        let shell = launch(&mut client, workspace, Placement::Overlay);
+        let shell = launch(&mut client, workspace, Placement::Tab);
         let before = tree(&mut client);
-        let tab = before.tree.active_workspace().unwrap().overlay_tab.unwrap();
+        let tab = before.tree.active_workspace().unwrap().active_tab.unwrap();
         let stale = before.close_target(workspace, tab, None).unwrap();
         client
             .request(Request::Terminate {
@@ -1018,4 +1003,163 @@ async fn restore_uses_saved_directory_if_recovered_helper_dies_before_info() {
     shutdown.send(()).unwrap();
     task.await.unwrap().unwrap();
     checks.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auxiliary_terminal_scopes_reuse_live_sessions_and_promote_without_restarting() {
+    use tuty_protocol::AuxiliaryKey;
+
+    let runtime = support::Runtime::new();
+    let socket = runtime.path().join("control.sock");
+    let (project, quick, promoted) = serve(&socket, move |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let project = workspace(&mut client, socket.parent().unwrap());
+        launch(&mut client, project, Placement::Tab);
+        let tab = tree(&mut client)
+            .tree
+            .active_workspace()
+            .unwrap()
+            .active_tab
+            .unwrap();
+        let mut open = |key| {
+            let Response::Launched(info) = client
+                .request(Request::OpenAuxiliary { key, cwd: None })
+                .unwrap()
+            else {
+                panic!("expected auxiliary terminal");
+            };
+            info
+        };
+        let quick = open(AuxiliaryKey::Quick);
+        let application = open(AuxiliaryKey::ApplicationScratch);
+        let workspace_key = AuxiliaryKey::WorkspaceScratch { workspace: project };
+        let project_scratch = open(workspace_key);
+        let tab_key = AuxiliaryKey::TabScratch {
+            workspace: project,
+            tab,
+        };
+        let tab_scratch = open(tab_key);
+        for (key, first) in [
+            (AuxiliaryKey::Quick, &quick),
+            (AuxiliaryKey::ApplicationScratch, &application),
+            (workspace_key, &project_scratch),
+            (tab_key, &tab_scratch),
+        ] {
+            let again = open(key);
+            assert_eq!(again.surface, first.surface);
+            assert_eq!(
+                (again.session.id, again.session.pid),
+                (first.session.id, first.session.pid)
+            );
+        }
+        assert_eq!(tree(&mut client).surfaces.len(), 5);
+        let promoted = action(
+            &mut client,
+            LayoutAction::PromoteScratch {
+                key: workspace_key,
+                surface: project_scratch.surface,
+                session: project_scratch.session.id,
+                workspace: project,
+            },
+        );
+        assert!(promoted.tree.auxiliary(workspace_key).is_none());
+        assert_eq!(
+            promoted.tree.active_workspace().unwrap().focused(),
+            Some(project_scratch.surface)
+        );
+        assert_eq!(
+            live_surface(&promoted, project_scratch.surface),
+            project_scratch.session.id
+        );
+        let closed = action(
+            &mut client,
+            LayoutAction::CloseTab {
+                workspace: project,
+                tab,
+            },
+        );
+        assert!(closed.tree.auxiliary(tab_key).is_none());
+        assert_eq!(status(&mut client, tab_scratch.session.id), Status::Running);
+        assert!(
+            client
+                .request(Request::OpenAuxiliary {
+                    key: tab_key,
+                    cwd: None
+                })
+                .is_err()
+        );
+
+        let Response::Launched(replacement) = client
+            .request(Request::OpenAuxiliary {
+                key: workspace_key,
+                cwd: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected new scratch terminal");
+        };
+        assert_ne!(replacement.session.id, project_scratch.session.id);
+        let stale_promotion = LayoutAction::PromoteScratch {
+            key: workspace_key,
+            surface: replacement.surface,
+            session: replacement.session.id,
+            workspace: project,
+        };
+        client
+            .request(Request::Terminate {
+                id: replacement.session.id,
+            })
+            .unwrap();
+        let mut other = Client::connect(socket).unwrap();
+        let Response::Launched(new) = other
+            .request(Request::OpenAuxiliary {
+                key: workspace_key,
+                cwd: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected replacement session at the same scope");
+        };
+        assert_eq!(new.surface, replacement.surface);
+        assert_ne!(new.session.id, replacement.session.id);
+        let before = tree(&mut client);
+        assert!(client.request(Request::Layout(stale_promotion)).is_err());
+        let after = tree(&mut client);
+        assert_eq!(after.tree.revision, before.tree.revision);
+        assert_eq!(after.tree.auxiliary(workspace_key), Some(new.surface));
+        assert_eq!(live_surface(&after, new.surface), new.session.id);
+
+        (project, quick, project_scratch)
+    })
+    .await;
+    serve(&socket, move |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let current = tree(&mut client);
+        assert_eq!(
+            current.tree.auxiliary(AuxiliaryKey::Quick),
+            Some(quick.surface)
+        );
+        assert_eq!(
+            current.tree.workspace(project).unwrap().focused(),
+            Some(promoted.surface)
+        );
+        assert_eq!(
+            live_surface(&current, promoted.surface),
+            promoted.session.id
+        );
+        let Response::Launched(reopened) = client
+            .request(Request::OpenAuxiliary {
+                key: AuxiliaryKey::Quick,
+                cwd: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected existing quick terminal");
+        };
+        assert_eq!(
+            (reopened.session.id, reopened.session.pid),
+            (quick.session.id, quick.session.pid)
+        );
+    })
+    .await;
 }

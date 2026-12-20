@@ -12,8 +12,42 @@ pub struct Tree {
     pub revision: u64,
     pub active: Option<WorkspaceId>,
     pub workspaces: Vec<Workspace>,
+    pub auxiliary_terminals: Vec<AuxiliaryTerminal>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Deserialize, Serialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum AuxiliaryKey {
+    Quick,
+    ApplicationScratch,
+    WorkspaceScratch { workspace: WorkspaceId },
+    TabScratch { workspace: WorkspaceId, tab: TabId },
+}
+
+impl AuxiliaryKey {
+    pub fn workspace(self) -> Option<WorkspaceId> {
+        match self {
+            Self::WorkspaceScratch { workspace } | Self::TabScratch { workspace, .. } => {
+                Some(workspace)
+            }
+            Self::Quick | Self::ApplicationScratch => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct AuxiliaryTerminal {
+    pub key: AuxiliaryKey,
+    pub surface: SurfaceId,
+}
+
 impl Tree {
+    pub fn auxiliary(&self, key: AuxiliaryKey) -> Option<SurfaceId> {
+        self.auxiliary_terminals
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.surface)
+    }
+
     pub fn workspace(&self, id: WorkspaceId) -> Option<&Workspace> {
         self.workspaces.iter().find(|workspace| workspace.id == id)
     }
@@ -27,21 +61,20 @@ pub struct Workspace {
     pub name: String,
     pub root: PathBuf,
     pub tabs: Vec<Tab>,
-    pub overlay: Vec<Tab>,
+    pub fullscreen_tools: Vec<SurfaceId>,
     pub active_tab: Option<TabId>,
-    pub overlay_tab: Option<TabId>,
-    pub overlay_visible: bool,
 }
 impl Workspace {
     pub fn tabs(&self) -> impl Iterator<Item = &Tab> {
-        self.tabs.iter().chain(&self.overlay)
+        self.tabs.iter()
+    }
+    pub fn surfaces(&self) -> impl Iterator<Item = SurfaceId> + '_ {
+        self.tabs()
+            .flat_map(Tab::surfaces)
+            .chain(self.fullscreen_tools.iter().copied())
     }
     pub fn visible_tab(&self) -> Option<&Tab> {
-        let id = if self.overlay_visible {
-            self.overlay_tab
-        } else {
-            self.active_tab
-        }?;
+        let id = self.active_tab?;
         self.tabs().find(|tab| tab.id == id)
     }
     pub fn focused(&self) -> Option<SurfaceId> {
@@ -99,11 +132,32 @@ impl Layout {
             .collect::<Option<Vec<_>>>()?;
         (!bindings.is_empty()).then_some(CloseTarget {
             workspace,
-            tab,
+            tab: Some(tab),
             pane,
             bindings,
-            overlay: project.overlay.iter().any(|item| item.id == tab),
         })
+    }
+    pub fn close_tool(&self, workspace: WorkspaceId, surface: SurfaceId) -> Option<CloseTarget> {
+        self.tree
+            .workspace(workspace)?
+            .fullscreen_tools
+            .contains(&surface)
+            .then_some(CloseTarget {
+                workspace,
+                tab: None,
+                pane: Some(surface),
+                bindings: vec![(surface, None)],
+            })
+    }
+
+    pub fn recheck_close(&self, target: &CloseTarget) -> bool {
+        let current = match target.tab {
+            Some(tab) => self.close_target(target.workspace, tab, target.pane),
+            None => target
+                .pane
+                .and_then(|id| self.close_tool(target.workspace, id)),
+        };
+        current.as_ref() == Some(target)
     }
 }
 
@@ -111,8 +165,7 @@ impl Layout {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CloseTarget {
     pub workspace: WorkspaceId,
-    pub tab: TabId,
-    pub overlay: bool,
+    pub tab: Option<TabId>,
     /// None means the entire tab, including both sides of a split.
     pub pane: Option<SurfaceId>,
     pub bindings: Vec<(SurfaceId, Option<SessionId>)>,
@@ -137,7 +190,7 @@ pub struct Extension {
 #[serde(tag = "placement", rename_all = "snake_case")]
 pub enum Placement {
     Tab,
-    Overlay,
+    Fullscreen,
     Left { tab: TabId },
     Right { tab: TabId },
 }
@@ -145,7 +198,7 @@ pub enum Placement {
 #[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LayoutAction {
-    /// Reveal this workspace's existing instance, or open it in the overlay.
+    /// Reveal this workspace's existing instance, or create it.
     OpenExtension {
         workspace: WorkspaceId,
         extension: Extension,
@@ -174,19 +227,19 @@ pub enum LayoutAction {
     Focus {
         surface: SurfaceId,
     },
-    Overlay {
-        workspace: WorkspaceId,
-        visible: Option<bool>,
-    },
     Move {
         surface: SurfaceId,
         placement: Placement,
     },
+    PromoteScratch {
+        key: AuxiliaryKey,
+        surface: SurfaceId,
+        session: SessionId,
+        workspace: WorkspaceId,
+    },
     MoveTab {
         workspace: WorkspaceId,
         tab: TabId,
-        from_overlay: bool,
-        to_overlay: bool,
         anchor: Option<TabId>,
         after: bool,
     },

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 pub const MAX_REQUEST_FRAME: usize = 16 * 1024 * 1024;
 // A 500 × 300 screen needs about 26 MB with JSON cell attributes.
 pub const MAX_RESPONSE_FRAME: usize = 32 * 1024 * 1024;
@@ -46,8 +46,8 @@ pub use automation::{
     Activity, ActivityUpdate, CommandList, Event, EventBatch, EventKind, EventTarget, UserCommand,
 };
 pub use workspace::{
-    CloseTarget, Extension, Launch, LaunchInfo, Layout, LayoutAction, Placement, SurfaceId,
-    SurfaceInfo, Tab, TabId, Tree, Workspace, WorkspaceId,
+    AuxiliaryKey, AuxiliaryTerminal, CloseTarget, Extension, Launch, LaunchInfo, Layout,
+    LayoutAction, Placement, SurfaceId, SurfaceInfo, Tab, TabId, Tree, Workspace, WorkspaceId,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -342,6 +342,10 @@ pub enum Request {
         confirmed: bool,
     },
     Launch(Launch),
+    OpenAuxiliary {
+        key: AuxiliaryKey,
+        cwd: Option<PathBuf>,
+    },
     EnsureMainTab {
         workspace: WorkspaceId,
     },
@@ -371,13 +375,8 @@ pub enum Request {
         id: String,
     },
     ReloadConfig,
-    GuiPresence,
     OpenWindow {
         session: Option<SessionId>,
-    },
-    PresentOverlay {
-        workspace: WorkspaceId,
-        visible: Option<bool>,
     },
     Terminate {
         id: SessionId,

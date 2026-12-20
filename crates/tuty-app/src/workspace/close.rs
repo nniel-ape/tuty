@@ -14,7 +14,7 @@ use tuty_protocol::{CloseTarget, Request, SessionId, Tab};
 impl WorkspaceView {
     pub(super) fn closing_tab(&self, target: &CloseTarget) -> Option<&Tab> {
         let layout = self.layout.as_ref()?;
-        let current = layout.close_target(target.workspace, target.tab, target.pane)?;
+        let current = layout.close_target(target.workspace, target.tab?, target.pane)?;
         if current != *target {
             return None;
         }
@@ -22,7 +22,7 @@ impl WorkspaceView {
             .tree
             .workspace(target.workspace)?
             .tabs()
-            .find(|t| t.id == target.tab)
+            .find(|t| Some(t.id) == target.tab)
     }
 
     pub(super) fn confirm_close(

@@ -142,7 +142,6 @@ impl Worker {
         self.activity_revision = None;
         self.commands_revision = None;
         let mut client = Client::connect(&self.socket)?;
-        client.request(Request::GuiPresence)?;
         let Response::Layout(mut layout) = client.request(Request::Tree {
             revision: None,
             activity_revision: None,
@@ -289,7 +288,7 @@ impl Worker {
             if let Some(workspace) = layout
                 .tree
                 .active_workspace()
-                .filter(|item| entered && item.tabs.is_empty() && item.overlay.is_empty())
+                .filter(|item| entered && item.tabs.is_empty())
             {
                 client.request(Request::EnsureMainTab {
                     workspace: workspace.id,

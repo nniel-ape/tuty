@@ -53,7 +53,7 @@ impl WorkspaceView {
             input: input.clone(),
             _blur: blur,
         });
-        if target.tab.is_some() && !target.overlay {
+        if target.tab.is_some() {
             self.expanded.insert(id);
         }
         self.reveal(target);
@@ -120,7 +120,7 @@ impl WorkspaceView {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let target = self.rename.as_ref()?.target;
-        if target.overlay || self.sidebar_extent(window).is_some() {
+        if self.sidebar_extent(window).is_some() {
             return None;
         }
         let label = if target.tab.is_some() {

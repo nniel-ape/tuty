@@ -1,6 +1,5 @@
-use super::{LayoutAction, Request, WorkspaceView};
+use super::{LayoutAction, WorkspaceView};
 use gpui_kit::component::ActiveTheme;
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use tuty_protocol::{TabId, WorkspaceId};
 
@@ -8,7 +7,6 @@ use tuty_protocol::{TabId, WorkspaceId};
 pub(super) struct TabDrag {
     pub workspace: WorkspaceId,
     pub tab: TabId,
-    pub overlay: bool,
 }
 
 struct DragLabel(String);
@@ -53,17 +51,16 @@ impl WorkspaceView {
                 });
                 cx.new(|_| DragLabel(title.clone()))
             });
-        if self.dragged_tab(cx).is_some_and(|drag| {
-            drag.workspace == source.workspace
-                && drag.tab != source.tab
-                && drag.overlay == source.overlay
-        }) {
+        if self
+            .dragged_tab(cx)
+            .is_some_and(|drag| drag.workspace == source.workspace && drag.tab != source.tab)
+        {
             // Paint the drop targets above the tab's button while a tab is dragged.
             let halves = div()
                 .absolute()
                 .inset_0()
                 .flex()
-                .when(!source.overlay, |this| this.flex_col())
+                .flex_col()
                 .children([false, true].map(|after| {
                     div()
                         .id(format!("drop-{}-{after}", source.tab))
@@ -72,22 +69,14 @@ impl WorkspaceView {
                         .min_h_0()
                         .drag_over::<TabDrag>(move |style, _, _, cx| {
                             let accent = cx.theme().primary;
-                            match (source.overlay, after) {
-                                (true, false) => style.border_l_2().border_color(accent),
-                                (true, true) => style.border_r_2().border_color(accent),
-                                (false, false) => style.border_t_2().border_color(accent),
-                                (false, true) => style.border_b_2().border_color(accent),
+                            if after {
+                                style.border_b_2().border_color(accent)
+                            } else {
+                                style.border_t_2().border_color(accent)
                             }
                         })
-                        .on_drop(cx.listener(move |view, drag: &TabDrag, window, cx| {
-                            view.move_tab(
-                                *drag,
-                                source.overlay,
-                                Some(source.tab),
-                                after,
-                                window,
-                                cx,
-                            );
+                        .on_drop(cx.listener(move |view, drag: &TabDrag, _, cx| {
+                            view.move_tab(*drag, Some(source.tab), after, cx);
                         }))
                 }));
             // Callers append their tab controls after this container is built.
@@ -98,64 +87,21 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn tab_transfer_target(
-        &self,
-        cx: &Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let source = self.dragged_tab(cx)?;
-        let label = if source.overlay {
-            "Move to Workspace"
-        } else {
-            "Move to Overlay"
-        };
-        Some(
-            div()
-                .id("transfer-tab")
-                .test_support()
-                .role(Role::Group)
-                .aria_label(label)
-                .flex_shrink_0()
-                .rounded_md()
-                .border_1()
-                .bg(cx.theme().list_active)
-                .border_color(cx.theme().primary)
-                .px_2()
-                .text_sm()
-                .child(label)
-                .drag_over::<TabDrag>(|style, _, _, cx| {
-                    style
-                        .bg(cx.theme().primary)
-                        .text_color(cx.theme().button_primary_foreground)
-                })
-                .on_drop(cx.listener(|view, drag: &TabDrag, window, cx| {
-                    view.move_tab(*drag, !drag.overlay, None, false, window, cx);
-                })),
-        )
-    }
-
     pub(super) fn move_tab(
         &mut self,
         source: TabDrag,
-        to_overlay: bool,
         anchor: Option<TabId>,
         after: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.tab_drag = None;
         let action = LayoutAction::MoveTab {
             workspace: source.workspace,
             tab: source.tab,
-            from_overlay: source.overlay,
-            to_overlay,
             anchor,
             after,
         };
-        if source.overlay == to_overlay {
-            self.action(action, cx);
-        } else {
-            self.navigate(Request::Layout(action), window, cx);
-        }
+        self.action(action, cx);
         cx.notify();
     }
 }

@@ -42,6 +42,7 @@ trait Hosted {
     fn view(&self) -> AnyView;
     fn focus(&self, cx: &App) -> FocusHandle;
     fn title(&self, cx: &App) -> String;
+    fn bar_status(&self, cx: &App) -> tuty_extension::BarStatus;
     fn visible(&self, visible: bool, cx: &mut App);
     fn available(&self, command: &str, cx: &App) -> bool;
     fn handle(&self, intent: Intent, window: &mut Window, cx: &mut App);
@@ -59,6 +60,9 @@ impl<T: Extension> Hosted for Entity<T> {
     }
     fn title(&self, cx: &App) -> String {
         self.read(cx).title(cx)
+    }
+    fn bar_status(&self, cx: &App) -> tuty_extension::BarStatus {
+        self.read(cx).bar_status(cx)
     }
     fn visible(&self, visible: bool, cx: &mut App) {
         self.update(cx, |v, cx| v.visible(visible, cx));
@@ -112,6 +116,9 @@ impl Instance {
     pub fn title(&self, cx: &App) -> String {
         self.content.title(cx)
     }
+    pub fn bar_status(&self, cx: &App) -> tuty_extension::BarStatus {
+        self.content.bar_status(cx)
+    }
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.content.focus(cx).focus(window, cx);
     }
@@ -136,7 +143,7 @@ fn create<T: Extension>(
         if matches!(event, Event::StatusChanged | Event::FileSaved(_)) {
             if let Some(layout) = &host.layout
                 && let Some(workspace) = layout.tree.workspaces.iter().find(|workspace| {
-                    workspace.tabs().flat_map(|tab| tab.surfaces()).any(|id| {
+                    workspace.surfaces().any(|id| {
                         host.extensions.get(&id).is_some_and(|instance| {
                             instance.view().entity_id() == source.entity_id()
                         })
@@ -163,13 +170,19 @@ fn create<T: Extension>(
         let Some(workspace) = host
             .active()
             .filter(|w| {
-                w.visible_tab().is_some_and(|t| {
-                    t.surfaces().any(|id| {
+                let tool = host.fullscreen_surface();
+                tool.into_iter()
+                    .chain(
+                        w.visible_tab()
+                            .filter(|_| tool.is_none())
+                            .into_iter()
+                            .flat_map(|tab| tab.surfaces()),
+                    )
+                    .any(|id| {
                         host.extensions.get(&id).is_some_and(|instance| {
                             instance.view().entity_id() == source.entity_id()
                         })
                     })
-                })
             })
             .map(|w| w.id)
         else {
@@ -237,11 +250,16 @@ fn create<T: Extension>(
     }
 }
 
+pub(super) struct Fullscreen {
+    pub surface: SurfaceId,
+    origin: super::Origin,
+}
+
 pub(super) struct PendingIntent {
     navigation: u64,
     workspace: WorkspaceId,
     key: &'static str,
-    intent: Intent,
+    intent: Option<Intent>,
 }
 
 impl WorkspaceView {
@@ -253,15 +271,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let instance = workspace
-            .tabs()
-            .flat_map(|tab| tab.surfaces())
-            .find_map(|id| {
-                let kind = layout.surface(id)?.extension.as_ref()?;
-                (kind.key == tuty_git::Git::KEY)
-                    .then(|| self.extensions.get(&id))
-                    .flatten()
-            });
+        let instance = workspace.surfaces().find_map(|id| {
+            let kind = layout.surface(id)?.extension.as_ref()?;
+            (kind.key == tuty_git::Git::KEY)
+                .then(|| self.extensions.get(&id))
+                .flatten()
+        });
         if let Some(instance) = instance {
             instance.content.handle(intent, window, cx);
         }
@@ -282,7 +297,21 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let visible = layout.tree.active_workspace().and_then(|w| w.visible_tab());
+        let visible: Vec<_> = layout
+            .tree
+            .active_workspace()
+            .into_iter()
+            .flat_map(|workspace| {
+                let tool = self.fullscreen.get(&workspace.id).map(|view| view.surface);
+                tool.into_iter().chain(
+                    workspace
+                        .visible_tab()
+                        .filter(|_| tool.is_none())
+                        .into_iter()
+                        .flat_map(|tab| tab.surfaces()),
+                )
+            })
+            .collect();
         self.extensions.retain(|id, instance| {
             if layout.surface(*id).is_none() {
                 if closed_here.contains(id) || !instance.content.needs_confirmation(cx) {
@@ -299,7 +328,7 @@ impl WorkspaceView {
                         .tree
                         .workspaces
                         .iter()
-                        .find(|ws| ws.tabs().any(|row| row.surfaces().any(|s| s == *id)))
+                        .find(|ws| ws.surfaces().any(|s| s == *id))
                 {
                     instance.recovery = Some(Recovery {
                         workspace: owner.id,
@@ -309,7 +338,7 @@ impl WorkspaceView {
                     });
                 }
             }
-            let shown = visible.is_some_and(|tab| tab.surfaces().any(|s| s == *id))
+            let shown = visible.contains(id)
                 || instance
                     .recovery
                     .as_ref()
@@ -320,7 +349,7 @@ impl WorkspaceView {
             }
             true
         });
-        for id in visible.into_iter().flat_map(|t| t.surfaces()) {
+        for id in visible {
             let Some(info) = layout.surface(id) else {
                 continue;
             };
@@ -356,8 +385,7 @@ impl WorkspaceView {
         }
         if let Some(workspace) = layout.tree.active_workspace() {
             let paths = workspace
-                .tabs()
-                .flat_map(|tab| tab.surfaces())
+                .surfaces()
                 .filter_map(|id| self.extensions.get(&id))
                 .flat_map(|instance| instance.content.draft_paths(cx))
                 .collect();
@@ -392,11 +420,10 @@ impl WorkspaceView {
                                     .get(&id)
                                     .is_some_and(|v| v.recovery.is_some())
                             {
-                                host.navigate(
-                                    Request::Layout(LayoutAction::OpenExtension {
-                                        workspace,
-                                        extension: extension.clone(),
-                                    }),
+                                host.reveal_extension(
+                                    workspace,
+                                    extension.clone(),
+                                    None,
                                     window,
                                     cx,
                                 );
@@ -513,7 +540,44 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invoke_extension::<T>(workspace, intent, true, window, cx);
+    }
+
+    pub(super) fn show_git(
+        &mut self,
+        workspace: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.invoke_extension::<tuty_git::Git>(workspace, None, false, window, cx);
+    }
+
+    fn invoke_extension<T: Extension>(
+        &mut self,
+        workspace: WorkspaceId,
+        intent: Option<Intent>,
+        toggle: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.navigation.is_some() || !self.connected {
+            return;
+        }
+        let invoked_from_scratch = self.scratch.surface().is_some();
+        self.hide_scratch(window, cx);
+        if toggle
+            && !invoked_from_scratch
+            && intent.is_none()
+            && self.fullscreen_surface().is_some_and(|id| {
+                self.layout
+                    .as_ref()
+                    .and_then(|layout| layout.surface(id))
+                    .and_then(|info| info.extension.as_ref())
+                    .is_some_and(|extension| extension.key == T::KEY)
+            })
+            && self.active().is_some_and(|item| item.id == workspace)
+        {
+            self.hide_fullscreen(window, cx);
             return;
         }
         if let Some(instance) = self.focused_extension(workspace, T::KEY) {
@@ -527,6 +591,24 @@ impl WorkspaceView {
             key: T::KEY.into(),
             title: T::TITLE.into(),
         };
+        self.reveal_extension(workspace, extension, intent, window, cx);
+    }
+
+    fn reveal_extension(
+        &mut self,
+        workspace: WorkspaceId,
+        extension: tuty_protocol::Extension,
+        intent: Option<Intent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = EXTENSIONS
+            .iter()
+            .find(|registration| registration.key == extension.key)
+            .map(|registration| registration.key)
+        else {
+            return;
+        };
         self.navigate(
             Request::Layout(LayoutAction::OpenExtension {
                 workspace,
@@ -536,17 +618,18 @@ impl WorkspaceView {
             cx,
         );
         if let Some(nav) = &self.navigation {
-            self.pending_intent = intent.map(|intent| PendingIntent {
+            self.pending_intent = Some(PendingIntent {
                 navigation: nav.id,
                 workspace,
-                key: T::KEY,
+                key,
                 intent,
             });
         }
     }
 
     fn focused_extension(&self, workspace: WorkspaceId, key: &str) -> Option<&Instance> {
-        let id = self.active().filter(|w| w.id == workspace)?.focused()?;
+        let item = self.active().filter(|w| w.id == workspace)?;
+        let id = self.fullscreen_surface().or_else(|| item.focused())?;
         let extension = self.layout.as_ref()?.surface(id)?.extension.as_ref()?;
         self.extensions.get(&id).filter(|_| extension.key == key)
     }
@@ -557,12 +640,149 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(pending) = self.pending_intent.take()
-            && Some(pending.navigation) == navigation
+        let Some(pending) = self
+            .pending_intent
+            .take()
+            .filter(|pending| Some(pending.navigation) == navigation)
+        else {
+            return;
+        };
+        let Some(layout) = self.layout.as_ref() else {
+            return;
+        };
+        let Some(workspace) = layout
+            .tree
+            .active_workspace()
+            .filter(|item| item.id == pending.workspace)
+        else {
+            return;
+        };
+        let fullscreen = workspace.fullscreen_tools.iter().copied().find(|&id| {
+            layout
+                .surface(id)
+                .and_then(|info| info.extension.as_ref())
+                .is_some_and(|extension| extension.key == pending.key)
+        });
+        if let Some(surface) = fullscreen {
+            let origin = self
+                .fullscreen
+                .get(&pending.workspace)
+                .map_or_else(|| self.origin(), |view| view.origin);
+            self.fullscreen
+                .insert(pending.workspace, Fullscreen { surface, origin });
+        } else {
+            self.fullscreen.remove(&pending.workspace);
+        }
+        self.refresh_presentation(window, cx);
+        if let Some(intent) = pending.intent
             && let Some(view) = self.focused_extension(pending.workspace, pending.key)
         {
-            view.content.handle(pending.intent, window, cx);
+            view.content.handle(intent, window, cx);
         }
+    }
+
+    pub(super) fn move_tool(
+        &mut self,
+        surface: SurfaceId,
+        placement: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.active().map(|workspace| workspace.id) else {
+            return;
+        };
+        let key = self
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.surface(surface))
+            .and_then(|info| info.extension.as_ref())
+            .and_then(|extension| {
+                EXTENSIONS
+                    .iter()
+                    .find(|registration| registration.key == extension.key)
+            })
+            .map(|registration| registration.key);
+        let Some(key) = key else {
+            return;
+        };
+        self.navigate(
+            Request::Layout(LayoutAction::Move { surface, placement }),
+            window,
+            cx,
+        );
+        if let Some(nav) = &self.navigation {
+            self.pending_intent = Some(PendingIntent {
+                navigation: nav.id,
+                workspace,
+                key,
+                intent: None,
+            });
+        }
+    }
+
+    pub(super) fn close_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.close_tool(self.active()?.id, self.fullscreen_surface()?))
+        {
+            self.close_with_extensions(Some(target), window, cx);
+        }
+    }
+
+    pub(super) fn fullscreen_surface(&self) -> Option<SurfaceId> {
+        self.fullscreen
+            .get(&self.active()?.id)
+            .map(|view| view.surface)
+    }
+
+    pub(super) fn fullscreen_return(&self) -> Option<(&tuty_protocol::Tab, SurfaceId)> {
+        let workspace = self.active()?;
+        let origin = self.fullscreen.get(&workspace.id)?.origin;
+        if let Some(surface) = origin.surface
+            && let Some(tab) = workspace
+                .tabs()
+                .find(|tab| tab.surfaces().any(|id| id == surface))
+        {
+            return Some((tab, surface));
+        }
+        let tab = workspace
+            .tabs()
+            .find(|tab| Some(tab.id) == origin.tab)
+            .or_else(|| workspace.visible_tab())?;
+        Some((tab, tab.focus))
+    }
+
+    pub(super) fn hide_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.active().map(|item| item.id) else {
+            return;
+        };
+        let return_surface = self.fullscreen_return().map(|(_, surface)| surface);
+        if self.fullscreen.remove(&workspace).is_none() {
+            return;
+        }
+        if let Some(surface) =
+            return_surface.filter(|&surface| self.origin().surface != Some(surface))
+        {
+            self.navigate(Request::Layout(LayoutAction::Focus { surface }), window, cx);
+        } else {
+            self.refresh_presentation(window, cx);
+        }
+    }
+
+    fn refresh_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(layout) = self.layout.clone() {
+            self.apply(
+                super::connection::Update {
+                    layout: Some(layout),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+        }
+        self.restore_focus(window, cx);
+        cx.notify();
     }
 
     pub(super) fn extension_command(
@@ -573,7 +793,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.restore_focus(window, cx);
-        if self.origin().surface == Some(surface)
+        if self.presented_focus() == Some(surface)
             && self.navigation.is_none()
             && let Some(instance) = self.extensions.get(&surface)
             && instance.content.available(id, cx)
@@ -589,7 +809,11 @@ impl WorkspaceView {
         if self.navigation.is_some() || self.confirming {
             return;
         }
-        if let Some(id) = self.origin().surface
+        if self.scratch.surface().is_some() {
+            self.hide_scratch(window, cx);
+            return;
+        }
+        if let Some(id) = self.fullscreen_surface().or_else(|| self.origin().surface)
             && let Some(view) = self.extensions.get(&id)
             && view.content.available("close", cx)
         {
@@ -613,7 +837,7 @@ impl WorkspaceView {
         {
             return;
         }
-        let Some(surface) = self.origin().surface else {
+        let Some(surface) = self.presented_focus() else {
             return;
         };
         let Some(instance) = self.extensions.get(&surface) else {
@@ -713,7 +937,12 @@ impl WorkspaceView {
             }
             return;
         };
-        if self.connected && self.closing_tab(&target).is_some() {
+        if self.connected
+            && self
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.recheck_close(&target))
+        {
             self.navigate(
                 Request::CloseTerminals {
                     target,
@@ -774,10 +1003,8 @@ mod tests {
                         focus: id,
                         ratio: 500,
                     }],
+                    fullscreen_tools: vec![],
                     active_tab: Some(tab),
-                    overlay: vec![],
-                    overlay_tab: None,
-                    overlay_visible: false,
                 }],
                 ..Tree::default()
             },

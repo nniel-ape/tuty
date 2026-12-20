@@ -27,7 +27,7 @@ tuty-workspace.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
-objc2-app-kit = { workspace = true, features = ["std", "NSApplication", "NSResponder"] }
+objc2-app-kit = { workspace = true, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
 objc2-foundation = { workspace = true, features = ["std", "NSAppleEventManager", "NSAppleEventDescriptor"] }
 
 [features]

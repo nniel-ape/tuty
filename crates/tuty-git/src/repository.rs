@@ -123,6 +123,94 @@ async fn status(root: &Path) -> Result<(Head, Vec<Change>)> {
     parse::status(&output)
 }
 
+pub(super) async fn bar_status(project: &Path) -> Result<tuty_extension::BarStatus> {
+    use std::collections::BTreeSet;
+
+    // Background status avoids reading worktree blob contents or invoking configured
+    // diff drivers. The Git view still performs a full status when the user opens it.
+    let top = run(project, ["rev-parse", "--show-toplevel"], Mode::Passive).await?;
+    let root = PathBuf::from(OsStr::from_bytes(top.strip_suffix(b"\n").unwrap_or(&top)));
+    ensure!(root.is_absolute(), "Git did not return a worktree");
+    let (branch, upstream, worktree, staged, untracked, conflicts) = tokio::join!(
+        run(
+            &root,
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+            Mode::Passive
+        ),
+        run(
+            &root,
+            ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+            Mode::Passive
+        ),
+        run(
+            &root,
+            [
+                "diff-files",
+                "--name-only",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=all"
+            ],
+            Mode::Passive
+        ),
+        run(
+            &root,
+            [
+                "diff-index",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=all",
+                "HEAD",
+                "--"
+            ],
+            Mode::Passive
+        ),
+        run(
+            &root,
+            ["ls-files", "--others", "--exclude-standard", "-z"],
+            Mode::Passive
+        ),
+        run(&root, ["ls-files", "--unmerged", "-z"], Mode::Passive),
+    );
+    let staged = match staged {
+        Ok(staged) => staged,
+        Err(_) => run(&root, ["ls-files", "--cached", "-z"], Mode::Passive).await?,
+    };
+    let worktree = worktree?;
+    let untracked = untracked?;
+    let count = [&worktree, &staged, &untracked]
+        .into_iter()
+        .flat_map(|paths| paths.split(|&byte| byte == 0))
+        .filter(|path| !path.is_empty())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let branch = branch
+        .as_deref()
+        .map_or_else(|_| "Detached HEAD".into(), String::from_utf8_lossy);
+    let branch = branch.trim_end_matches('\n');
+    let upstream = upstream.unwrap_or_default();
+    let mut counts = upstream
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter_map(|s| std::str::from_utf8(s).ok()?.parse::<usize>().ok());
+    let ahead = counts.next().unwrap_or(0);
+    let behind = counts.next().unwrap_or(0);
+    let paths = if count == 1 { "path" } else { "paths" };
+    Ok(tuty_extension::BarStatus {
+        text: format!("{branch}  ↑{ahead} ↓{behind}  ~{count}"),
+        detail: format!(
+            "{branch} · {ahead} ahead · {behind} behind · about {count} changed {paths}"
+        ),
+        badge: (count > 0).then_some(count),
+        approximate: true,
+        relevant: true,
+        attention: !conflicts?.is_empty(),
+    })
+}
+
 impl Repository {
     /// Capture the exact worktree version before showing a preview or offering Stage.
     pub async fn prepare_stage(&self, change: &Change) -> Result<Stage> {

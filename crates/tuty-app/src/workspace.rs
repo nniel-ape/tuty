@@ -1,4 +1,5 @@
 //! Native window projection of the server workspace tree.
+mod bar;
 mod close;
 mod commands;
 mod connection;
@@ -7,6 +8,7 @@ mod extensions;
 mod menus;
 mod palette;
 mod rename;
+mod scratch;
 mod sidebar;
 mod switcher;
 mod tab_drag;
@@ -22,13 +24,10 @@ use gpui_kit::{
     assets::IconName,
     component::{Icon, Sizable},
 };
-use gpui_kit::{
-    base::{InteractiveElementExt, Selectable},
-    component::menu::ContextMenuExt,
-};
+use gpui_kit::{base::InteractiveElementExt, component::menu::ContextMenuExt};
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable,
+        ActiveTheme, Disableable, WindowExt,
         button::{Button, ButtonVariants},
         input::InputState,
     },
@@ -138,7 +137,10 @@ pub(super) struct WorkspaceView {
     expanded: HashSet<WorkspaceId>,
     pending_fold: Option<Task<()>>,
     panes: HashMap<SurfaceId, Pane>,
+    bar: bar::Bar,
+    scratch: scratch::Scratch,
     extensions: HashMap<SurfaceId, extensions::Instance>,
+    fullscreen: HashMap<WorkspaceId, extensions::Fullscreen>,
     pending_intent: Option<extensions::PendingIntent>,
     confirming: bool,
     restores: HashMap<SurfaceId, ShellRestore>,
@@ -153,7 +155,6 @@ pub(super) struct WorkspaceView {
     menu: Option<menus::OpenMenu>,
     viewport: Size<Pixels>,
     sidebar_scroll: ScrollHandle,
-    overlay_scroll: ScrollHandle,
     connected: bool,
     custom: custom::Commands,
     message: String,
@@ -169,6 +170,7 @@ pub(super) struct WorkspaceView {
 impl WorkspaceView {
     pub fn new(socket: PathBuf, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let connection = Connection::start(socket.clone(), cwd);
+        Self::observe_bar_status(window, cx);
         Self::with_connection(socket, connection, window, cx)
     }
 
@@ -235,7 +237,10 @@ impl WorkspaceView {
             expanded: HashSet::new(),
             pending_fold: None,
             panes: HashMap::new(),
+            bar: bar::Bar::default(),
+            scratch: scratch::Scratch::default(),
             extensions: HashMap::new(),
+            fullscreen: HashMap::new(),
             pending_intent: None,
             confirming: false,
             restores: HashMap::new(),
@@ -250,7 +255,6 @@ impl WorkspaceView {
             menu: None,
             viewport: window.viewport_size(),
             sidebar_scroll: ScrollHandle::new(),
-            overlay_scroll: ScrollHandle::new(),
             connected: false,
             custom: custom::Commands::default(),
             message: "Connecting…".into(),
@@ -286,6 +290,7 @@ impl WorkspaceView {
     }
     fn navigate(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_fold = None;
+        self.bar.popover = None;
         self.next_navigation += 1;
         let id = self.next_navigation;
         let progress_delay = if matches!(
@@ -300,12 +305,23 @@ impl WorkspaceView {
         } else {
             Duration::from_millis(180)
         };
+        let dismiss_tool = match &request {
+            Request::Layout(
+                LayoutAction::ActivateTab { workspace, .. }
+                | LayoutAction::PromoteScratch { workspace, .. },
+            ) => Some(*workspace),
+            Request::Launch(launch) => Some(launch.workspace),
+            _ => None,
+        };
         let command = Command::Request {
             request,
             navigation: Some(id),
         };
         match self.connection.send(command) {
             Ok(()) => {
+                if let Some(workspace) = dismiss_tool {
+                    self.fullscreen.remove(&workspace);
+                }
                 // Guard the previous PTY immediately. Typical local changes take
                 // a frame or two and do not need a visible busy state.
                 self.focus.focus(window, cx);
@@ -359,6 +375,10 @@ impl WorkspaceView {
                 self.dismiss_switcher(window, cx);
             }
         }
+        let navigation_failed = update
+            .message
+            .as_ref()
+            .is_some_and(|message| !message.is_empty());
         if let Some(message) = update.message {
             self.message = message;
         }
@@ -369,12 +389,23 @@ impl WorkspaceView {
             self.configure(commands, cx);
         }
         if let Some(layout) = update.layout {
-            let previous = self.active().and_then(Workspace::focused);
+            let previous = self.presented_focus();
+            if self.active().map(|item| item.id) != layout.tree.active {
+                self.bar.popover = None;
+            }
+            self.fullscreen.retain(|id, view| {
+                layout
+                    .tree
+                    .workspace(*id)
+                    .is_some_and(|workspace| workspace.fullscreen_tools.contains(&view.surface))
+            });
             let visible = layout
                 .tree
                 .active_workspace()
+                .filter(|workspace| !self.fullscreen.contains_key(&workspace.id))
                 .and_then(Workspace::visible_tab);
             self.update_extensions(&layout, &update.closed_here, window, cx);
+            self.sync_scratch(&layout, window, cx);
             self.panes.retain(|id, pane| {
                 layout
                     .surface(*id)
@@ -392,55 +423,8 @@ impl WorkspaceView {
                 if !self.panes.contains_key(&id)
                     && let Some(session) = layout.surface(id).and_then(|surface| surface.session)
                 {
-                    let pane =
-                        cx.new(|cx| TerminalView::pane(self.socket.clone(), session, window, cx));
-                    let events =
-                        cx.subscribe_in(&pane, window, move |view, pane, event, window, cx| {
-                            match event {
-                                PaneEvent::Activated
-                                    if view
-                                        .panes
-                                        .get(&id)
-                                        .is_some_and(|p| p.visible && &p.view == pane)
-                                        && view.navigation.is_none() =>
-                                {
-                                    view.action(LayoutAction::Focus { surface: id }, cx);
-                                }
-                                PaneEvent::Open(location) => {
-                                    if let Some(workspace) = view.active()
-                                        && view
-                                            .panes
-                                            .get(&id)
-                                            .is_some_and(|p| p.visible && &p.view == pane)
-                                        && let Some(info) =
-                                            view.layout.as_ref().and_then(|l| l.surface(id))
-                                    {
-                                        let mut location = location.clone();
-                                        location
-                                            .directory
-                                            .get_or_insert_with(|| info.directory.clone());
-                                        view.open_extension::<tuty_editor::Editor>(
-                                            workspace.id,
-                                            Some(tuty_extension::Intent::Open(location)),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }
-                                PaneEvent::Activated => {}
-                                PaneEvent::StateChanged => cx.notify(),
-                            }
-                        });
-                    self.panes.insert(
-                        id,
-                        Pane {
-                            session,
-                            view: pane,
-                            _events: events,
-                            restore_dismissed: false,
-                            visible: true,
-                        },
-                    );
+                    let pane = self.make_pane(id, session, window, cx);
+                    self.panes.insert(id, pane);
                     needs_focus |= visible.is_some_and(|tab| tab.focus == id);
                 }
             }
@@ -451,9 +435,7 @@ impl WorkspaceView {
             self.layout = Some(layout);
             let current = self.origin();
             self.reconcile_switcher(window, cx);
-            if previous_origin.workspace != current.workspace
-                || previous_origin.tab != current.tab
-                || previous_origin.overlay != current.overlay
+            if previous_origin.workspace != current.workspace || previous_origin.tab != current.tab
             {
                 if let Some(id) = current.workspace {
                     self.expanded.insert(id);
@@ -469,20 +451,25 @@ impl WorkspaceView {
                 self.dismiss_menu(cx);
                 needs_focus = true;
             }
-            if self.rename.as_ref().is_some_and(|edit| {
-                !self.is_live(edit.target)
-                    || (edit.target.overlay
-                        && (!current.overlay || edit.target.workspace != current.workspace))
-            }) {
+            if self
+                .rename
+                .as_ref()
+                .is_some_and(|edit| !self.is_live(edit.target))
+            {
                 self.finish_rename(false, cx);
                 needs_focus = true;
+            }
+            let focus_changed = needs_focus || previous != self.presented_focus();
+            if focus_changed {
+                self.bar.popover = None;
             }
             if self.palette.is_none()
                 && self.switcher.is_none()
                 && self.rename.is_none()
                 && !settings::is_open(window, cx)
                 && self.navigation.is_none()
-                && (needs_focus || previous != self.active().and_then(Workspace::focused))
+                && !window.has_active_dialog(cx)
+                && focus_changed
             {
                 self.restore_focus(window, cx);
             }
@@ -496,7 +483,12 @@ impl WorkspaceView {
             self.restore_focus(window, cx);
         }
         if completed {
-            self.deliver_intent(update.navigation, window, cx);
+            self.finish_scratch_open(navigation_failed);
+            if navigation_failed {
+                self.pending_intent = None;
+            } else {
+                self.deliver_intent(update.navigation, window, cx);
+            }
         }
         if let Some((target, busy)) = update.confirm_close {
             self.confirm_close(target, &busy, window, cx);
@@ -506,11 +498,77 @@ impl WorkspaceView {
         }
     }
 
+    fn make_pane(
+        &self,
+        id: SurfaceId,
+        session: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Pane {
+        let pane = cx.new(|cx| TerminalView::pane(self.socket.clone(), session, window, cx));
+        let events = cx.subscribe_in(
+            &pane,
+            window,
+            move |view, pane, event, window, cx| match event {
+                PaneEvent::Activated
+                    if view
+                        .panes
+                        .get(&id)
+                        .is_some_and(|p| p.visible && &p.view == pane)
+                        && view.navigation.is_none() =>
+                {
+                    view.action(LayoutAction::Focus { surface: id }, cx);
+                }
+                PaneEvent::Open(location) => {
+                    if let Some(workspace) = view.active().map(|workspace| workspace.id)
+                        && (view.scratch.pane(id).is_some_and(|p| &p.view == pane)
+                            || view
+                                .panes
+                                .get(&id)
+                                .is_some_and(|p| p.visible && &p.view == pane))
+                        && let Some(info) = view.layout.as_ref().and_then(|l| l.surface(id))
+                    {
+                        let mut location = location.clone();
+                        location
+                            .directory
+                            .get_or_insert_with(|| info.directory.clone());
+                        view.open_extension::<tuty_editor::Editor>(
+                            workspace,
+                            Some(tuty_extension::Intent::Open(location)),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                PaneEvent::Activated => {}
+                PaneEvent::StateChanged => cx.notify(),
+            },
+        );
+        Pane {
+            session,
+            view: pane,
+            _events: events,
+            restore_dismissed: false,
+            visible: true,
+        }
+    }
+
+    fn presented_focus(&self) -> Option<SurfaceId> {
+        self.scratch
+            .surface()
+            .or_else(|| self.fullscreen_surface())
+            .or_else(|| self.active().and_then(Workspace::focused))
+    }
+
     pub(super) fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.switcher.is_none()
             && self.navigation.is_none()
-            && let Some(id) = self.active().and_then(Workspace::focused)
+            && let Some(id) = self.presented_focus()
         {
+            if let Some(pane) = self.scratch.pane(id) {
+                cx.focus_view(&pane.view, window);
+                return;
+            }
             if let Some(instance) = self.extensions.get(&id) {
                 instance.focus(window, cx);
                 return;
@@ -779,6 +837,24 @@ impl WorkspaceView {
                             v.action(LayoutAction::Focus { surface: id }, cx);
                         }
                     }))
+                    .child(
+                        self.hint(format!("move-tool-{id}"), "Show Fullscreen")
+                            .child(
+                                Button::new(format!("fullscreen-tool-{id}"))
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::Maximize)
+                                    .accessibility_label("Show Fullscreen")
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.perform_at(
+                                            Builtin::MoveToolToFullscreen,
+                                            target,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
                     .child(match self.extensions.get(&id) {
                         Some(instance) => instance.view().into_any_element(),
                         None => div()
@@ -854,7 +930,6 @@ impl WorkspaceView {
                 "Choose a project folder to start a shell there.",
             ),
         };
-        let overlay = workspace.is_some_and(|w| !w.overlay.is_empty());
         div()
             .size_full()
             .p_3()
@@ -889,16 +964,7 @@ impl WorkspaceView {
                         cx.listener(move |view, _, window, cx| view.perform(command, window, cx)),
                     ),
             )
-            .children(overlay.then(|| {
-                Button::new("empty-overlay")
-                    .label("Show Overlay  ⇧⌘J")
-                    .ghost()
-                    .disabled(!self.available(Builtin::ToggleOverlay, cx))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.perform(Builtin::ToggleOverlay, window, cx)
-                    }))
-            }))
-            .children((workspace.is_some() && !overlay).then(|| {
+            .children((workspace.is_some()).then(|| {
                 Button::new("close-empty")
                     .label("Close Empty Workspace")
                     .ghost()
@@ -1044,9 +1110,6 @@ impl WorkspaceView {
         } else {
             format!("{label}  {shortcut}")
         };
-        let overlay = self.active().filter(|w| !w.overlay.is_empty());
-        let shown = overlay.is_some_and(|w| w.overlay_visible);
-        let toggle = action == Builtin::ToggleOverlay && id == "show-overlay";
         let split = action == Builtin::NextPane;
         let left = self
             .active()
@@ -1059,19 +1122,9 @@ impl WorkspaceView {
                 icon_button(id)
                     .icon(Icon::new(icon))
                     .accessibility_label(label)
-                    .when(toggle, |button| button.selected(shown).aria_selected(shown))
                     .disabled(!enabled)
                     .on_click(cx.listener(move |v, _, w, cx| v.perform(action, w, cx))),
             )
-            .children((toggle && !shown && overlay.is_some()).then(|| {
-                div()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .size(px(5.))
-                    .rounded_full()
-                    .bg(cx.theme().primary)
-            }))
             .children(split.then(|| {
                 // Fill the focused half inside the Columns2 outline.
                 div()
@@ -1094,15 +1147,18 @@ impl WorkspaceView {
         let prefs = settings::current(cx);
         let opts = &prefs.interface;
         let active = self.active();
-        let overlay = active.is_some_and(|w| w.overlay_visible);
         let tab = active.and_then(Workspace::visible_tab);
         let split = tab.is_some_and(|t| t.right.is_some());
         let name = active
             .filter(|_| opts.workspace_name)
             .map(|w| w.name.clone());
-        let session = tab
-            .filter(|_| opts.session_name)
-            .map(|t| self.tab_title(t, cx));
+        let tool = self
+            .fullscreen_surface()
+            .and_then(|id| self.extensions.get(&id));
+        let session = tool.map(|view| view.title(cx)).or_else(|| {
+            tab.filter(|_| opts.session_name)
+                .map(|t| self.tab_title(t, cx))
+        });
         let full = name
             .iter()
             .chain(session.iter())
@@ -1120,7 +1176,9 @@ impl WorkspaceView {
         };
         let theme = cx.theme();
         let viewport = window.viewport_size().width;
-        let toggle = self.sidebar_allowed(window) && (opts.sidebar_toggle || sidebar.is_none());
+        let toggle = tool.is_none()
+            && self.sidebar_allowed(window)
+            && (opts.sidebar_toggle || sidebar.is_none());
         // When collapsed, leave room only for the traffic lights and the
         // toggle. Full screen has no traffic lights to clear.
         let leading = sidebar.unwrap_or_else(|| {
@@ -1155,6 +1213,19 @@ impl WorkspaceView {
             .text_size((window.rem_size() * 0.875).min(px(20.)))
             .text_color(theme.muted_foreground)
             .window_control_area(WindowControlArea::Drag)
+            .children(tool.map(|_| {
+                let name = self
+                    .fullscreen_return()
+                    .map(|(tab, _)| self.tab_title(tab, cx))
+                    .unwrap_or_else(|| "Workspace".into());
+                Button::new("return-to-workspace")
+                    .label(format!("← {name}"))
+                    .ghost()
+                    .small()
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.perform(Builtin::ReturnFromTool, window, cx)
+                    }))
+            }))
             .children(name.map(|s| {
                 div()
                     .min_w_0()
@@ -1205,7 +1276,6 @@ impl WorkspaceView {
                     cx,
                 )
             }));
-        let transferring = self.dragged_tab(cx).is_some();
         div()
             .h(px(TITLE_BAR_HEIGHT))
             .flex_shrink_0()
@@ -1222,58 +1292,62 @@ impl WorkspaceView {
                         .occlude(true),
                 ),
             )
-            .children(self.tab_transfer_target(cx))
-            .children((!transferring && viewport - leading > px(230.)).then(|| {
-                self.tool(
-                    "open-editor",
-                    IconName::FileCode,
-                    "Open Editor",
-                    Builtin::OpenEditor,
-                    cx,
-                )
+            .children(self.fullscreen_surface().map(|_| {
+                div()
+                    .flex()
+                    .items_center()
+                    .child(
+                        Button::new("tool-as-tab")
+                            .small()
+                            .ghost()
+                            .label("Move to Tab")
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.perform(Builtin::MoveToolToTab, window, cx)
+                            })),
+                    )
+                    .children(tab.filter(|tab| tab.right.is_none()).map(|_| {
+                        Button::new("tool-as-split")
+                            .small()
+                            .ghost()
+                            .label("Move to Split")
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.perform(Builtin::MoveToolToSplit, window, cx)
+                            }))
+                    }))
+                    .child(
+                        Button::new("close-fullscreen-tool")
+                            .small()
+                            .ghost()
+                            .icon(IconName::X)
+                            .accessibility_label("Close Tool")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.perform(Builtin::CloseTool, window, cx)
+                            })),
+                    )
             }))
-            .children((!transferring && viewport - leading > px(258.)).then(|| {
-                self.tool(
-                    "open-git",
-                    IconName::GitBranch,
-                    "Open Git",
-                    Builtin::OpenGit,
-                    cx,
-                )
-            }))
-            .children(
-                (opts.split && !transferring && (split || !overlay)).then(|| {
-                    let (id, label, action) = if let Some(t) = tab.filter(|_| split) {
-                        (
-                            "switch-pane",
-                            if t.focus == t.left {
-                                "Switch to Right Pane"
-                            } else {
-                                "Switch to Left Pane"
-                            },
-                            Builtin::NextPane,
-                        )
-                    } else {
-                        ("split-right", "Split Right", Builtin::SplitRight)
-                    };
-                    self.tool(id, IconName::Columns2, label, action, cx)
-                }),
-            )
-            .children((opts.overlay && !transferring).then(|| {
-                let label = if overlay {
-                    "Hide Overlay"
-                } else if active.is_some_and(|w| !w.overlay.is_empty()) {
-                    "Show Overlay"
+            .child(self.tool(
+                "toggle-scratch",
+                IconName::SquareTerminal,
+                "Scratch Terminal",
+                Builtin::ToggleScratch,
+                cx,
+            ))
+            .children(self.pinned_extension_items(viewport - leading, cx))
+            .children((opts.split).then(|| {
+                let (id, label, action) = if let Some(t) = tab.filter(|_| split) {
+                    (
+                        "switch-pane",
+                        if t.focus == t.left {
+                            "Switch to Right Pane"
+                        } else {
+                            "Switch to Left Pane"
+                        },
+                        Builtin::NextPane,
+                    )
                 } else {
-                    "New Overlay Terminal"
+                    ("split-right", "Split Right", Builtin::SplitRight)
                 };
-                self.tool(
-                    "show-overlay",
-                    IconName::Layers,
-                    label,
-                    Builtin::ToggleOverlay,
-                    cx,
-                )
+                self.tool(id, IconName::Columns2, label, action, cx)
             }))
     }
 }
@@ -1292,7 +1366,14 @@ impl Render for WorkspaceView {
         let theme = cx.theme();
         let active = self.active();
 
-        let sidebar = self.sidebar_extent(window);
+        let fullscreen = self
+            .fullscreen_surface()
+            .and_then(|id| self.extensions.get(&id));
+        let sidebar = if fullscreen.is_some() {
+            None
+        } else {
+            self.sidebar_extent(window)
+        };
         let area = div()
             .relative()
             .min_w_0()
@@ -1346,11 +1427,29 @@ impl Render for WorkspaceView {
                     .min_w_0()
                     .flex_1()
                     .relative()
-                    .children(active.map(|item| self.terminal_area(item, cx)))
+                    .children(self.fullscreen_surface().and_then(|id| {
+                        fullscreen.map(|tool| {
+                            div()
+                                .id(format!("pane-{id}"))
+                                .test_support()
+                                .role(Role::Group)
+                                .aria_label("Focused extension pane")
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .child(tool.view())
+                        })
+                    }))
+                    .children(
+                        active
+                            .filter(|_| fullscreen.is_none())
+                            .map(|item| self.terminal_area(item, cx)),
+                    )
                     .children(
                         (active.is_none() && self.connected).then(|| self.empty_area(None, cx)),
                     ),
             )
+            .children(self.scratch_panel(window, cx))
             // Block the old PTY, leaving the sidebar available for the
             // second click of a double-click on a previously inactive tab.
             .children(self.navigation.as_ref().map(|pending| {
@@ -1427,6 +1526,7 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|view, _: &OpenPalette, window, cx| {
                 view.dismiss_switcher(window, cx);
+                view.bar.popover = None;
                 if view.palette.take().is_some() {
                     view.restore_focus(window, cx);
                     cx.notify();
@@ -1439,20 +1539,27 @@ impl Render for WorkspaceView {
             .map(|root| self.bind_commands(root, cx))
             .flex_col()
             .child(self.workspace_toolbar(sidebar, window, cx))
-            .children(
-                active
-                    .filter(|item| item.overlay_visible)
-                    .map(|item| self.overlay_tabs(item, cx)),
-            )
+            .children(self.extension_bar(settings::extension_bar::BarPosition::Top, window, cx))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .id("workspace-content")
+                    .children(self.extension_bar(
+                        settings::extension_bar::BarPosition::Left,
+                        window,
+                        cx,
+                    ))
                     .children(sidebar.map(|width| self.sidebar(width, cx)))
-                    .child(area),
+                    .child(area)
+                    .children(self.extension_bar(
+                        settings::extension_bar::BarPosition::Right,
+                        window,
+                        cx,
+                    )),
             )
+            .children(self.extension_bar(settings::extension_bar::BarPosition::Bottom, window, cx))
             .children(self.drag.is_some().then(|| {
                 div()
                     .absolute()

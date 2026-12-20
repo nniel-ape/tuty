@@ -49,11 +49,6 @@ enum Operation {
         #[command(subcommand)]
         command: TerminalOperation,
     },
-    Overlay {
-        mode: OverlayMode,
-        #[arg(long)]
-        workspace: Option<WorkspaceId>,
-    },
     Session {
         #[command(subcommand)]
         command: SessionOperation,
@@ -120,15 +115,8 @@ enum Side {
     Right,
 }
 #[derive(Clone, Copy, ValueEnum)]
-enum OverlayMode {
-    Show,
-    Hide,
-    Toggle,
-}
-#[derive(Clone, Copy, ValueEnum)]
 enum Destination {
     Tab,
-    Overlay,
     Left,
     Right,
 }
@@ -141,8 +129,6 @@ enum TerminalOperation {
         workspace: Option<WorkspaceId>,
         #[arg(long)]
         name: Option<String>,
-        #[arg(long)]
-        overlay: bool,
     },
     Move {
         destination: Destination,
@@ -321,22 +307,6 @@ fn main() -> Result<()> {
             )?;
         }
         Operation::Terminal { command } => terminal(&mut client, command, json)?,
-        Operation::Overlay { mode, workspace } => {
-            let workspace = selected_workspace(&tree(&mut client)?, workspace)?.id;
-            let visible = match mode {
-                OverlayMode::Show => Some(true),
-                OverlayMode::Hide => Some(false),
-                OverlayMode::Toggle => None,
-            };
-            let Response::Layout(layout) =
-                client.request(Request::PresentOverlay { workspace, visible })?
-            else {
-                bail!("expected workspace layout");
-            };
-            if json {
-                output_json(&layout)?;
-            }
-        }
         Operation::Session { command } => session(&mut client, command, json)?,
         Operation::Commands | Operation::ReloadConfig => {
             let request = if matches!(command, Operation::ReloadConfig) {
@@ -479,7 +449,6 @@ fn terminal(client: &mut Client, command: TerminalOperation, json: bool) -> Resu
             command,
             workspace,
             name,
-            overlay,
         } => {
             let workspace = selected_workspace(&tree(client)?, workspace)?.id;
             return print_launch(
@@ -487,11 +456,7 @@ fn terminal(client: &mut Client, command: TerminalOperation, json: bool) -> Resu
                     cwd: None,
                     workspace,
                     name,
-                    placement: if overlay {
-                        Placement::Overlay
-                    } else {
-                        Placement::Tab
-                    },
+                    placement: Placement::Tab,
                     program: Some("/bin/sh".into()),
                     args: vec!["-c".into(), command],
                 }))?,
@@ -520,7 +485,6 @@ fn terminal(client: &mut Client, command: TerminalOperation, json: bool) -> Resu
             let surface = surface_id(surface)?;
             let placement = match destination {
                 Destination::Tab => Placement::Tab,
-                Destination::Overlay => Placement::Overlay,
                 side => {
                     let layout = tree(client)?;
                     let workspace = layout
@@ -664,12 +628,7 @@ fn display_tree(layout: &Layout) {
             workspace.root.display()
         );
         for tab in workspace.tabs() {
-            let group = if workspace.overlay.iter().any(|item| item.id == tab.id) {
-                "overlay"
-            } else {
-                "tab"
-            };
-            println!("    {group}  {}  {}", tab.id, tab.name);
+            println!("    tab  {}  {}", tab.id, tab.name);
             for surface in tab.surfaces().filter_map(|id| layout.surface(id)) {
                 let session = match (&surface.extension, surface.session) {
                     (Some(extension), _) => extension.title.clone(),

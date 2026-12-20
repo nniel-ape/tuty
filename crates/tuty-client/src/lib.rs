@@ -86,7 +86,7 @@ pub fn default_socket() -> Result<PathBuf> {
         return Ok(path.into());
     }
     let home = std::env::var_os("HOME").context("HOME is not set; specify --socket")?;
-    Ok(PathBuf::from(home).join("Library/Application Support/Tuty/local/control.sock"))
+    Ok(PathBuf::from(home).join("Library/Application Support/Tuty/local-v2/control.sock"))
 }
 pub fn sibling(name: &str, override_var: &str) -> Result<PathBuf> {
     if let Some(path) = std::env::var_os(override_var) {

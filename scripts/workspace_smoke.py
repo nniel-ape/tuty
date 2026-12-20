@@ -179,55 +179,23 @@ def main():
             window.command(f"down {x} {y}")
             window.command(f"move {x + 12} {y}")
 
-        def transfer(tab):
-            start_tab_drag(tab)
-            until(lambda: shown("transfer-tab"))
-            window.command("move id:transfer-tab")
-            window.command("up id:transfer-tab")
-            until(lambda: not shown("switching-terminal"))
-
-        start_tab_drag(tab_a)
-        until(lambda: shown("transfer-tab"))
-        window.command("key escape")
-        until(lambda: not shown("transfer-tab"))
-        window.command("up 500 300")
-        assert workspace(a)["active_tab"] == tab_a
-        transfer(tab_a)
-        moved = until(lambda: next((tab for tab in workspace(a)["overlay"] if tab["id"] == tab_a), None))
-        assert (moved["left"], moved["right"], moved["ratio"]) == (split["left"], split["right"], resized)
-        assert not shown(f"workspace-{a}")
-        assert until(lambda: pane(surface))[0]["bounds"]["x"] < 10
-        window.command("key cmd-alt-up")
-        mark("split-overlay-left", "Alpha", session)
-        transfer(tab_a)
-        until(lambda: workspace(a)["active_tab"] == tab_a and not workspace(a)["overlay_visible"])
-        checked.append("dragging a split to the overlay and back preserves the tab, panes and shell")
-
-        def reorder_before(tab, anchor, overlay):
+        def reorder_before(tab, anchor):
             start_tab_drag(tab)
             bounds = until(lambda: shown(f"tab-{anchor}"))[0]["bounds"]
-            x = round(bounds["x"] + bounds["width"] * (.25 if overlay else .5))
-            y = round(bounds["y"] + bounds["height"] * (.5 if overlay else .25))
+            x = round(bounds["x"] + bounds["width"] * .5)
+            y = round(bounds["y"] + bounds["height"] * .25)
             window.command(f"move {x} {y}")
             window.command(f"up {x} {y}")
 
         window.command("key cmd-t")
         main_extra = until(lambda: next((tab for tab in workspace(a)["tabs"] if tab["id"] != tab_a), None))
-        reorder_before(main_extra["id"], tab_a, False)
+        reorder_before(main_extra["id"], tab_a)
         until(lambda: workspace(a)["tabs"][0]["id"] == main_extra["id"])
+        assert [(tab["left"], tab["right"], tab["ratio"]) for tab in workspace(a)["tabs"]
+                if tab["id"] == tab_a] == [(split["left"], split["right"], resized)]
         layout("close_tab", workspace=a, tab=main_extra["id"])
         until(lambda: pane(surface))
-        transfer(tab_a)
-        until(lambda: shown("new-overlay-tab"))
-        window.command("click id:new-overlay-tab")
-        extra = until(lambda: next((tab for tab in workspace(a)["overlay"] if tab["id"] != tab_a), None))
-        reorder_before(extra["id"], tab_a, True)
-        until(lambda: workspace(a)["overlay"][0]["id"] == extra["id"])
-        window.command(f"click id:close-tab-{extra['id']}")
-        until(lambda: len(workspace(a)["overlay"]) == 1)
-        transfer(tab_a)
-        until(lambda: not workspace(a)["overlay_visible"])
-        checked.append("drag reorders both tab strips and the overlay close button selects its remaining tab")
+        checked.append("sidebar reorders a split without changing its layout")
 
         window.command("key cmd-shift-p")
         until(lambda: palette())
@@ -238,19 +206,9 @@ def main():
         mark("duplicate-beta", "Beta", second["session"]["id"])
         checked.append("keyboard selection between duplicate tab names")
 
-        # Return, move the original surface to the overlay, and cancel a palette
-        # search from there. The next shell command must reach the same surface.
         layout("focus", surface=surface)
         until(lambda: pane(surface))
-        def dispatch(title, action):
-            window.command("key cmd-shift-p")
-            until(lambda: palette())
-            window.command("type delay=2 " + title)
-            until(lambda: palette(title))
-            window.command("key enter")
-            until(action)
-        dispatch("Move terminal to overlay", lambda: workspace(a)["overlay_visible"])
-        until(lambda: shown("new-overlay-tab"))
+
         def terminal_size(name):
             path = root / name
             window.type("stty size > " + shlex.quote(str(path)))
@@ -316,26 +274,29 @@ def main():
         changed_geometry = terminal_size("changed-size")
         assert changed_geometry[0] < initial_geometry[0], (initial_geometry, changed_geometry)
         window.command("screenshot " + str(root / "terminal-light.png"))
-        checked.append("appearance updates a live PTY and Escape restores overlay focus")
+        checked.append("appearance updates a live PTY and Escape restores terminal focus")
 
         window.command("key cmd-shift-p")
         window.command("type SHOULD_NOT_REACH_THE_SHELL")
         window.command("key escape")
-        mark("overlay-continued", "Alpha", session)
-        assert workspace(a)["overlay"][0]["focus"] == surface
-        window.command("screenshot " + str(root / "overlay.png"))
-        checked.append("overlay move and canceled palette preserves terminal focus")
+        mark("palette-continued", "Alpha", session)
+        assert workspace(a)["tabs"][0]["focus"] == surface
+        window.command("screenshot " + str(root / "workspace.png"))
+        checked.append("canceling the palette preserves terminal focus")
 
-        overlay_tab = workspace(a)["overlay_tab"]
-        window.command("click id:new-overlay-tab")
-        overlay_extra = until(lambda: next((tab for tab in workspace(a)["overlay"] if tab["id"] != overlay_tab), None))
-        overlay_session = next(item["session"] for item in tree()["surfaces"] if item["id"] == overlay_extra["left"])
-        mark("before-overlay-tab-switch", "Alpha", overlay_session)
+        original_tab = workspace(a)["active_tab"]
+        tabs_before = {tab["id"] for tab in workspace(a)["tabs"]}
+        window.command("key cmd-t")
+        extra_tab = until(lambda: next((tab for tab in workspace(a)["tabs"]
+                                       if tab["id"] not in tabs_before
+                                       and tab["id"] == workspace(a)["active_tab"]), None))
+        extra_session = next(item["session"] for item in tree()["surfaces"] if item["id"] == extra_tab["left"])
+        mark("before-switch-from-new-tab", "Alpha", extra_session)
         window.command("key ctrl-tab")
-        until(lambda: switch_selected("tab", overlay_tab))
+        until(lambda: switch_selected("tab", original_tab))
         release_control()
-        mark("overlay-tab-switched", "Alpha", session)
-        layout("close_tab", workspace=a, tab=overlay_extra["id"])
+        mark("tab-switched", "Alpha", session)
+        layout("close_tab", workspace=a, tab=extra_tab["id"])
 
         window.command("key ctrl-cmd-tab")
         until(lambda: switch_selected("workspace", b))
@@ -348,13 +309,13 @@ def main():
         until(lambda: switch_selected("workspace", a))
         release_control()
         mark("workspace-returned", "Alpha", session)
-        assert workspace(a)["overlay_visible"] and workspace(a)["overlay_tab"] == overlay_tab
-        assert workspace(a)["overlay"][0]["focus"] == surface
+        assert workspace(a)["active_tab"] == original_tab
+        assert workspace(a)["tabs"][0]["focus"] == surface
 
         extra_projects = [project(f"Project {index}") for index in range(9)]
         layout("activate_workspace", workspace=a)
-        layout("rename_tab", tab=overlay_tab, name="Overlay switcher test")
-        until(lambda: any(row["label"] == "Overlay switcher test" for row in shown(f"tab-{overlay_tab}")))
+        layout("rename_tab", tab=original_tab, name="Workspace switcher test")
+        until(lambda: any(row["label"] == "Workspace switcher test" for row in shown(f"tab-{original_tab}")))
         mark("before-workspace-wrap", "Alpha", session)
         window.command("key ctrl-cmd-shift-tab")
         until(lambda: any(switch_selected("workspace", id) for id in extra_projects))
@@ -365,12 +326,10 @@ def main():
             for tab in workspace(id)["tabs"]:
                 layout("close_tab", workspace=id, tab=tab["id"])
             layout("close_workspace", workspace=id)
-        checked.append("workspace switcher wraps and restores the previous overlay and live focused pane")
+        checked.append("workspace switcher wraps and restores the previous live focused pane")
 
-        dispatch("Move terminal to right pane", lambda: (
-            not workspace(a)["overlay_visible"] and workspace(a)["tabs"][0]["right"] == surface
-        ))
-        until(lambda: pane(surface))
+        layout("move", surface=surface, placement={"placement": "right", "tab": original_tab})
+        until(lambda: workspace(a)["tabs"][0]["right"] == surface and pane(surface))
         mark("right-pane", "Alpha", session)
         window.command("screenshot " + str(root / "split.png"))
         window.close(force=True)

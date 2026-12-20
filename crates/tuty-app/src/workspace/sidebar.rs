@@ -1,4 +1,4 @@
-//! Sidebar rows and the overlay strip share tab identity, actions and feedback.
+//! Workspace and tab navigation.
 use super::{
     Builtin, Divider, DividerDrag, LayoutAction, Origin, Request, TabDrag, WorkspaceView,
     menus::MenuFor,
@@ -18,8 +18,7 @@ use tuty_protocol::{Activity, Tab, Workspace, WorkspaceId};
 
 impl WorkspaceView {
     pub(super) fn sidebar_allowed(&self, window: &Window) -> bool {
-        !self.active().is_some_and(|item| item.overlay_visible)
-            && window.viewport_size().width >= px(350.)
+        window.viewport_size().width >= px(350.)
     }
 
     /// The title bar and workspace must project the same width, including
@@ -57,26 +56,16 @@ impl WorkspaceView {
         for workspace in &layout.tree.workspaces {
             let expanded = self.expanded.contains(&workspace.id);
             if Some(workspace.id) == target.workspace {
-                if target.overlay {
-                    if let Some(i) = workspace
-                        .overlay
+                if expanded
+                    && let Some(i) = workspace
+                        .tabs
                         .iter()
                         .position(|tab| Some(tab.id) == target.tab)
-                    {
-                        self.overlay_scroll.scroll_to_item(i);
-                    }
-                } else {
-                    if expanded
-                        && let Some(i) = workspace
-                            .tabs
-                            .iter()
-                            .position(|tab| Some(tab.id) == target.tab)
-                        && (i != 0 || self.sidebar_scroll.top_item() <= index)
-                    {
-                        index += i + 1;
-                    }
-                    self.sidebar_scroll.scroll_to_item(index);
+                    && (i != 0 || self.sidebar_scroll.top_item() <= index)
+                {
+                    index += i + 1;
                 }
+                self.sidebar_scroll.scroll_to_item(index);
                 return;
             }
             index += 1 + if expanded { workspace.tabs.len() } else { 0 };
@@ -96,11 +85,8 @@ impl WorkspaceView {
                         let source = TabDrag {
                             workspace: workspace.id,
                             tab: tab.id,
-                            overlay: false,
                         };
-                        let selected = active
-                            && !workspace.overlay_visible
-                            && workspace.active_tab == Some(tab.id);
+                        let selected = active && workspace.active_tab == Some(tab.id);
                         rows.push(self.tab_row(source, tab, selected, cx));
                     }
                 }
@@ -231,7 +217,7 @@ impl WorkspaceView {
             .rename
             .as_ref()
             .is_some_and(|edit| edit.target == target);
-        let selected = active && (!expanded || item.active_tab.is_none() || item.overlay_visible);
+        let selected = active && (!expanded || item.active_tab.is_none());
         let fold = if expanded {
             "Collapse Workspace"
         } else {
@@ -239,9 +225,9 @@ impl WorkspaceView {
         };
         let group = format!("workspace-row-{workspace}");
         let hidden_notifications = item
-            .overlay
+            .tabs
             .iter()
-            .chain(item.tabs.iter().filter(|_| !expanded))
+            .filter(|_| !expanded)
             .flat_map(Tab::surfaces)
             .filter_map(|s| self.activity(s))
             .filter(|a| a.notification.is_some())
@@ -494,15 +480,9 @@ impl WorkspaceView {
         let prefs = settings::current(cx);
         let style = &prefs.appearance;
         let target = self.tab_origin(source, tab.focus);
-        let overlay = source.overlay;
-        let max_width = (self.viewport.width - px(104.)).clamp(px(96.), px(240.));
         let id = tab.id;
         let title = self.tab_title(tab, cx);
-        let height = if overlay {
-            px(28.)
-        } else {
-            px(f32::from(style.row_height.max(style.sidebar_size + 6)))
-        };
+        let height = px(f32::from(style.row_height.max(style.sidebar_size + 6)));
         if self
             .rename
             .as_ref()
@@ -510,8 +490,8 @@ impl WorkspaceView {
         {
             return div()
                 .min_w_0()
-                .when(overlay, |d| d.w(max_width.min(px(180.))).flex_shrink_0())
-                .when(!overlay, |d| d.ml(px(19.)).my_0p5())
+                .ml(px(19.))
+                .my_0p5()
                 .child(
                     div()
                         .h(height)
@@ -519,18 +499,14 @@ impl WorkspaceView {
                         .items_center()
                         .child(self.rename_field(cx)),
                 )
-                .when(!overlay && prefs.interface.activity, |d| {
+                .when(prefs.interface.activity, |d| {
                     d.children(self.tab_activity(tab, cx))
                 })
                 .into_any_element();
         }
         let group = format!("tab-row-{id}");
-        let hint = self.tab_hint(&title, tab, overlay && prefs.interface.activity);
+        let hint = self.tab_hint(&title, tab, false);
         let menu = self.menu_row().is_some_and(|target| target.tab == Some(id));
-        let has_notice = prefs.interface.activity
-            && tab
-                .surfaces()
-                .any(|id| self.activity(id).is_some_and(|a| a.notification.is_some()));
         let exited = self
             .panes
             .get(&tab.focus)
@@ -554,8 +530,8 @@ impl WorkspaceView {
         };
         let row =
             self.tab_drag_source(source, title.clone(), cx)
-                .when(overlay, |d| d.max_w(max_width).flex_shrink_0())
-                .when(!overlay, |d| d.ml(px(19.)).my_0p5())
+                .ml(px(19.))
+                .my_0p5()
                 .group(group.clone())
                 .rounded_md()
                 .when(selected, |d| d.bg(theme.sidebar_accent))
@@ -581,7 +557,7 @@ impl WorkspaceView {
                         .child(
                             self.hint(format!("tab-{id}"), hint)
                                 .test_support()
-                                .role(if overlay { Role::Tab } else { Role::TreeItem })
+                                .role(Role::TreeItem)
                                 .aria_selected(selected)
                                 .aria_label(title.clone())
                                 .cursor_pointer()
@@ -590,7 +566,7 @@ impl WorkspaceView {
                                 .flex()
                                 .gap(px(6.))
                                 .items_center()
-                                .when(!overlay, |d| d.flex_1())
+                                .flex_1()
                                 .children((prefs.interface.session_icons || exited).then(|| {
                                     Icon::new(icon)
                                         .with_size(px(14.))
@@ -609,11 +585,6 @@ impl WorkspaceView {
                                         .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
                                         .child(title),
                                 )
-                                .children((overlay && has_notice).then(|| {
-                                    Icon::new(IconName::BellDot)
-                                        .with_size(px(12.))
-                                        .text_color(theme.primary)
-                                }))
                                 .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                                 .on_click(cx.listener(move |view, e: &ClickEvent, window, cx| {
                                     if e.click_count() == 2 {
@@ -625,9 +596,8 @@ impl WorkspaceView {
                         )
                         .child(
                             self.hint(format!("hint-close-{id}"), action)
-                                .when(!overlay, |d| {
-                                    d.invisible().group_hover(group, |d| d.visible())
-                                })
+                                .invisible()
+                                .group_hover(group, |d| d.visible())
                                 .flex_shrink_0()
                                 .child(
                                     super::icon_button(format!("close-tab-{id}"))
@@ -641,7 +611,7 @@ impl WorkspaceView {
                                 ),
                         ),
                 )
-                .children((!overlay && prefs.interface.activity).then(|| {
+                .children((prefs.interface.activity).then(|| {
                     div()
                         .id(format!("tab-info-{id}"))
                         .cursor_pointer()
@@ -655,8 +625,10 @@ impl WorkspaceView {
                         .absolute()
                         .rounded_full()
                         .bg(theme.primary)
-                        .when(overlay, |d| d.bottom_0().left_2().right_2().h(px(2.)))
-                        .when(!overlay, |d| d.left_0().top_1().bottom_1().w(px(2.)))
+                        .left_0()
+                        .top_1()
+                        .bottom_1()
+                        .w(px(2.))
                 }))
                 .context_menu(self.menu_for(MenuFor::Tab, target, cx))
                 .occlude(true);
@@ -680,81 +652,6 @@ impl WorkspaceView {
             window,
             cx,
         );
-    }
-
-    pub(super) fn overlay_tabs(
-        &self,
-        item: &Workspace,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        div()
-            .flex()
-            .w_full()
-            .min_w_0()
-            .h(px(40.))
-            .flex_shrink_0()
-            .items_center()
-            .gap_1()
-            .px(px(8.))
-            .bg(theme.sidebar)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .id("overlay-tabs")
-                    .test_support()
-                    .role(Role::TabList)
-                    .aria_label("Overlay tabs")
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.overlay_scroll)
-                    .children(item.overlay.iter().map(|tab| {
-                        self.tab_row(
-                            TabDrag {
-                                workspace: item.id,
-                                tab: tab.id,
-                                overlay: true,
-                            },
-                            tab,
-                            item.overlay_tab == Some(tab.id),
-                            cx,
-                        )
-                    }))
-                    .horizontal_scrollbar(&self.overlay_scroll)
-                    .context_menu(self.menu_for(MenuFor::OverlayTabs, self.origin(), cx))
-                    .occlude(true),
-            )
-            .children((item.overlay.len() > 1).then(|| {
-                self.hint("hint-overlay-list", "All Overlay Tabs").child(
-                    super::icon_button("overlay-list")
-                        .icon(IconName::List)
-                        .accessibility_label("All Overlay Tabs")
-                        .dropdown_menu_with_anchor(
-                            Anchor::TopRight,
-                            self.menu_for(MenuFor::OverlayTabs, self.origin(), cx),
-                        ),
-                )
-            }))
-            .child(self.tool(
-                "new-overlay-tab",
-                IconName::Plus,
-                "New Overlay Terminal",
-                Builtin::NewOverlay,
-                cx,
-            ))
-            .child(div().w(px(1.)).h(px(16.)).bg(theme.border))
-            .child(self.tool(
-                "hide-overlay",
-                IconName::ChevronDown,
-                "Return to Workspace",
-                Builtin::ToggleOverlay,
-                cx,
-            ))
     }
 }
 

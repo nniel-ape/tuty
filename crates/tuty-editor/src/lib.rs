@@ -352,6 +352,22 @@ impl Extension for Editor {
         }
     }
 
+    fn bar_status(&self, cx: &App) -> tuty_extension::BarStatus {
+        let dirty = self.needs_confirmation(cx);
+        tuty_extension::BarStatus {
+            text: "Editor".into(),
+            detail: if dirty {
+                "Unsaved changes"
+            } else {
+                "No unsaved changes"
+            }
+            .into(),
+            relevant: true,
+            attention: dirty,
+            ..Default::default()
+        }
+    }
+
     fn draft_paths(&self) -> Vec<PathBuf> {
         self.documents
             .iter()

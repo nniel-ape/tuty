@@ -15,7 +15,6 @@ pub(super) enum MenuFor {
     Tab,
     Pane,
     New,
-    OverlayTabs,
     Window,
 }
 
@@ -153,57 +152,26 @@ impl WorkspaceView {
                     })
             };
             let new_tab = || item(Builtin::NewTab, "New Terminal Tab");
-            let new_overlay = || item(Builtin::NewOverlay, "New Overlay Terminal");
             let split = || item(Builtin::SplitRight, "Split Right");
             let balance = || item(Builtin::BalanceSplit, "Balance Panes");
             match kind {
-                MenuFor::OverlayTabs => {
-                    let Some(workspace) = workspace else {
-                        return menu;
-                    };
-                    let mut menu =
-                        menu.max_w((window.viewport_size().width - px(16.)).min(px(420.)));
-                    for tab in &workspace.overlay {
-                        let owner = owner.clone();
-                        let source = super::TabDrag {
-                            workspace: workspace.id,
-                            tab: tab.id,
-                            overlay: true,
-                        };
-                        menu = menu.item(
-                            Item::new(view.tab_title(tab, cx))
-                                .checked(workspace.overlay_tab == Some(tab.id))
-                                .on_click(move |_, w, cx| {
-                                    let _ = owner
-                                        .update(cx, |view, cx| view.activate_tab(source, w, cx));
-                                }),
-                        );
-                    }
-                    menu.separator()
-                        .item(new_overlay())
-                        .item(item(Builtin::ToggleOverlay, "Hide Overlay"))
-                }
                 MenuFor::New => menu
                     .item(new_tab())
-                    .item(new_overlay())
                     .when(view.available_at(Builtin::SplitRight, target, cx), |menu| {
                         menu.item(split())
                     }),
                 MenuFor::Window => menu
                     .item(item(Builtin::OpenProject, "Open Project…"))
                     .item(new_tab())
-                    .item(new_overlay())
                     .separator()
-                    .when(!target.overlay, |menu| {
-                        menu.item(item(
-                            Builtin::ToggleSidebar,
-                            if view.sidebar_hidden {
-                                "Show Sidebar"
-                            } else {
-                                "Hide Sidebar"
-                            },
-                        ))
-                    })
+                    .item(item(
+                        Builtin::ToggleSidebar,
+                        if view.sidebar_hidden {
+                            "Show Sidebar"
+                        } else {
+                            "Hide Sidebar"
+                        },
+                    ))
                     .item(
                         Item::new("Command Palette")
                             .icon(IconName::Command)
@@ -232,7 +200,6 @@ impl WorkspaceView {
                     });
                     let menu = menu
                         .item(new_tab())
-                        .item(new_overlay())
                         .separator()
                         .item(item(Builtin::RenameWorkspace, "Rename Workspace…"))
                         .item(copy_name(workspace.name.clone()));
@@ -251,15 +218,8 @@ impl WorkspaceView {
                         .item(copy_name(view.tab_title(tab, cx)));
                     let menu = location(menu)
                         .separator()
-                        .when(!target.overlay && tab.right.is_none(), |menu| {
-                            menu.item(split())
-                        })
-                        .when(tab.right.is_some(), |menu| menu.item(balance()))
-                        .item(if target.overlay {
-                            item(Builtin::MoveTabToWorkspace, "Move Tab to Workspace")
-                        } else {
-                            item(Builtin::MoveTabToOverlay, "Move Tab to Overlay")
-                        });
+                        .when(tab.right.is_none(), |menu| menu.item(split()))
+                        .when(tab.right.is_some(), |menu| menu.item(balance()));
                     let mut menu = menu;
                     for surface in tab.surfaces() {
                         let Some(layout) = &view.layout else { continue };
@@ -308,14 +268,11 @@ impl WorkspaceView {
                             "Switch to Left Pane"
                         };
                         menu.item(item(Builtin::NextPane, label)).item(balance())
-                    } else if !target.overlay {
-                        menu.item(split())
                     } else {
-                        menu
+                        menu.item(split())
                     };
                     for (cmd, label) in [
                         (Builtin::MoveToTab, "Move Terminal to New Tab"),
-                        (Builtin::MoveToOverlay, "Move Terminal to Overlay"),
                         (Builtin::MoveLeft, "Move Terminal to Left Pane"),
                         (Builtin::MoveRight, "Move Terminal to Right Pane"),
                     ] {

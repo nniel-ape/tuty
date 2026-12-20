@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Exercise the Extension Bar and Git popover in an isolated macOS profile."""
+from pathlib import Path
+import subprocess
+import tempfile
+import tomllib
+
+from smoke import AppProcess, Window, Wire, until
+
+
+def main():
+    root = Path(tempfile.mkdtemp(prefix="tuty-extension-bar-", dir="/tmp"))
+    print(f"Extension Bar artifacts: {root}", flush=True)
+    project = root / "Project"
+    project.mkdir()
+    subprocess.run(["git", "-C", project, "init", "-q", "--initial-branch=bar-fixture"],
+                   check=True, timeout=5)
+    (project / "notes.txt").write_text("Notes\n")
+    socket = root / "control.sock"
+    server = AppProcess(socket)
+    window = wire = None
+    try:
+        wire = Wire(socket)
+        workspace = wire.request("layout", {
+            "action": "create_workspace", "root": str(project),
+        })["value"]["tree"]["active"]
+        terminal = wire.request("launch", {
+            "workspace": workspace, "placement": {"placement": "tab"},
+            "name": "Shell", "program": "/bin/sh", "args": [],
+        })["value"]
+        window = Window(root, None)
+        command = window.command
+
+        def shown(id):
+            return command("find id:" + id)["elements"]
+
+        def first(id):
+            return until(lambda: shown(id))[0]
+
+        def size(name):
+            path = project / name
+            window.type("stty size > " + name)
+            return until(lambda: path.read_text().strip() if path.exists() else None)
+
+        until(lambda: any(element["focused"] and element["label"] == "Terminal ready"
+                          for element in shown("terminal")))
+        before = size("before-popover")
+        until(lambda: any("bar-fixture" in item["label"] for item in shown("extension-bar-git")))
+        assert first("extension-bar")["bounds"]["y"] > 600
+        command("click id:extension-bar-git")
+        assert first("git-bar-status")["bounds"]["y"] < first("extension-bar")["bounds"]["y"]
+        command("key escape")
+        until(lambda: not shown("git-bar-status"))
+        until(lambda: any(element["focused"] for element in shown("terminal")))
+        assert size("after-popover") == before
+
+        other = wire.request("launch", {
+            "workspace": workspace, "placement": {"placement": "tab"},
+            "name": "Other shell", "program": "/bin/sh", "args": [],
+        })["value"]
+        first("pane-" + other["surface"])
+        command("click id:extension-bar-git")
+        first("git-bar-status")
+        wire.request("layout", {"action": "focus", "surface": terminal["surface"]})
+        until(lambda: not shown("git-bar-status")
+              and any(element["focused"] for element in shown("terminal")))
+        window.type('printf "%s" "$TUTY_SESSION_ID" > focused-after-navigation')
+        mark = project / "focused-after-navigation"
+        assert until(lambda: mark.read_text() if mark.exists() else None) == terminal["session"]["id"]
+
+        command("key cmd-alt-g")
+        first("return-to-workspace")
+        command("click id:extension-bar-git")
+        first("git-bar-status")
+        command("click id:open-git-from-bar")
+        until(lambda: not shown("git-bar-status"))
+        assert first("return-to-workspace")
+        assert shown("git") and not shown("terminal")
+        command("key cmd-alt-g")
+        until(lambda: not shown("return-to-workspace"))
+
+        command("click id:extension-bar-editor")
+        until(lambda: shown("project-editor"))
+        assert first("extension-bar")["bounds"]["y"] > 600
+        command("key cmd-alt-e")
+        until(lambda: not shown("project-editor"))
+
+        command("key cmd-,")
+        command('click id:"Extension Bar"')
+        first("drag-extension-editor")
+        command('drag id:drag-extension-editor id:extension-settings-git duration=320')
+        settings = root / "settings.toml"
+
+        def editor_order():
+            if settings.exists():
+                return tomllib.loads(settings.read_text()).get("extension_bar", {}).get("order")
+
+        until(lambda: editor_order() == ["editor", "git"])
+        for side in ("Top", "Left", "Right"):
+            command(f"click id:extension-bar-position-{side}")
+            until(lambda: (bounds := first("extension-bar")["bounds"]) and
+                  (bounds["y"] < 100 if side == "Top" else
+                   bounds["width"] < 60 and (bounds["x"] < 10 if side == "Left" else bounds["x"] > 900)))
+        command("click id:extension-bar-position-Hidden")
+        until(lambda: not shown("extension-bar"))
+        command('click id:"editor-Title Bar"')
+        command('click id:"git-Title Bar"')
+        command("key escape")
+        until(lambda: not shown("appearance-settings"))
+        assert first("extension-bar-editor")["bounds"]["y"] < 32
+        assert not shown("extension-bar")
+        command("resize 420 450")
+        command("click id:pinned-extension-overflow")
+        first("overflow-git")
+        command("click id:overflow-git")
+        first("git-bar-status")
+        assert not shown("return-to-workspace")
+        command("key escape")
+        until(lambda: not shown("git-bar-status"))
+        command("resize 1000 700")
+        command("key cmd-,")
+        command('click id:"Extension Bar"')
+        until(lambda: tomllib.loads(settings.read_text())["extension_bar"]["position"] == "hidden")
+        original = settings.read_text()
+        # Simulate another settings writer changing a field that is already at its default in this window.
+        head, git_storage = original.split("[extension_bar.git]", 1)
+        assert 'display = "status"' in git_storage and "padding = 8" in original
+        settings.write_text((head + "[extension_bar.git]" +
+                             git_storage.replace('display = "status"', 'display = "text"', 1))
+                            .replace("padding = 8", "padding = 17", 1))
+        command("click id:reset-extension-bar")
+        until(lambda: tomllib.loads(settings.read_text())["extension_bar"]["position"] == "bottom")
+        saved = tomllib.loads(settings.read_text())
+        assert saved["extension_bar"]["git"]["display"] == "status"
+        assert saved["terminal"]["padding"] == 17
+        command("key escape")
+        assert first("extension-bar")["bounds"]["y"] > 600
+        assert first("extension-bar-editor")["bounds"]["y"] > 600
+        live = wire.request("list")["value"]
+        assert any(info["id"] == terminal["session"]["id"]
+                   and info["pid"] == terminal["session"]["pid"] for info in live)
+        print("Bar status, popover focus and PTY size, all positions, pinning and overflow passed.")
+    finally:
+        if window:
+            window.disconnect()
+        if wire:
+            wire.close()
+        server.terminate()
+
+
+if __name__ == "__main__":
+    main()

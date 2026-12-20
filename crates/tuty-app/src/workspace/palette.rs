@@ -130,7 +130,7 @@ impl WorkspaceView {
                 );
             }
         }
-        if let Some(surface) = palette.origin.surface
+        if let Some(surface) = self.presented_focus()
             && let Some(instance) = self.extensions.get(&surface)
             && let Some(icon) = self.extension_icon(surface)
         {
@@ -187,26 +187,22 @@ impl WorkspaceView {
                         workspace: workspace.id,
                     }),
                 );
-                for (tabs, kind, icon) in [
-                    (&workspace.tabs, "Tab", IconName::SquareTerminal),
-                    (&workspace.overlay, "Overlay tab", IconName::Layers),
-                ] {
-                    for (n, tab) in tabs.iter().enumerate() {
-                        add(
-                            &self.tab_title(tab, cx),
-                            format!("{kind} {}  ·  {}", n + 1, workspace.name),
-                            Some(&path),
-                            if tab.right.is_some() {
-                                IconName::Columns2
-                            } else {
-                                self.extension_icon(tab.focus).unwrap_or(icon)
-                            },
-                            Target::Navigate(LayoutAction::ActivateTab {
-                                workspace: workspace.id,
-                                tab: tab.id,
-                            }),
-                        );
-                    }
+                for (n, tab) in workspace.tabs.iter().enumerate() {
+                    add(
+                        &self.tab_title(tab, cx),
+                        format!("Tab {}  ·  {}", n + 1, workspace.name),
+                        Some(&path),
+                        if tab.right.is_some() {
+                            IconName::Columns2
+                        } else {
+                            self.extension_icon(tab.focus)
+                                .unwrap_or(IconName::SquareTerminal)
+                        },
+                        Target::Navigate(LayoutAction::ActivateTab {
+                            workspace: workspace.id,
+                            tab: tab.id,
+                        }),
+                    );
                 }
             }
         }
@@ -545,7 +541,6 @@ mod tests {
         let palette = Palette {
             origin: Origin {
                 workspace: Some(workspace),
-                overlay: false,
                 session: None,
                 surface: None,
                 tab: None,

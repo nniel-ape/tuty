@@ -243,7 +243,6 @@ def main():
         checks.append("cold and cached tab switches hold the terminal bounds steady")
         ui.type(r"stty -echo; printf '\033[2J\033[H\033[32mPASS\033[0m  Build succeeded\n      42 checks in 1.7s\n\n'")
         ui.hover("split-right", "⌘D")
-        ui.hover("show-overlay", "⇧⌘J")
         ui.hover(f"tab-{second}", long_name)
         ui.shot("title-hint")
         assert "65%" in ui.by_id(f"activity-{other}")[0]["label"]
@@ -310,7 +309,7 @@ def main():
 
         ui.click("new-tab")
         until(lambda: "Split Right" in ui.menu())
-        assert {"New Terminal Tab", "New Overlay Terminal"} <= ui.menu().keys()
+        assert "New Terminal Tab" in ui.menu()
         ui.shot("new-terminal-menu")
         ui.choose("Split Right")
         right = until(lambda: first()["right"])
@@ -422,24 +421,14 @@ def main():
         ui.check_input(right, session(right), "after-palette")
         checks.append("crowded sidebar and palette scroll the active result into view without changing focus")
 
-        for index in range(5):
-            launch(f"Tool window {index:02} · project panel", "overlay")
-        overlays = workspace(alpha)["overlay"]
-        until(lambda: ui.ready(overlays[-1]["left"]))
-        assert not ui.by_id("toggle-sidebar")
-        ui.command("resize 322 390")
-        ui.frame()
-        current = ui.by_id("tab-" + overlays[-1]["id"])[0]
-        assert current["visible"] and current["selected"]
-        ui.click("overlay-list")
-        until(lambda: len(ui.menu()) == len(overlays) + 2)
-        ui.shot("overlay-list")
-        ui.choose(overlays[0]["name"])
-        until(lambda: ui.ready(overlays[0]["left"]))
-        ui.click("hide-overlay")
+        ui.command("key cmd-alt-e")
+        until(lambda: ui.by_id("return-to-workspace") and ui.by_id("project-editor"))
+        ui.command("resize 420 390")
+        ui.shot("fullscreen-editor")
+        ui.click("return-to-workspace")
         ui.command("resize 1000 700")
-        ui.check_input(right, session(right), "after-overlay")
-        checks.append("narrow overlay strip, tab picker and return to the same split")
+        ui.check_input(right, session(right), "after-editor")
+        checks.append("fullscreen editor returns to the same split")
 
         ui.click(f"tab-{build}", "right")
         ui.choose("Dismiss Left Notification")

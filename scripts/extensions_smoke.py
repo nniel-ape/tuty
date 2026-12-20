@@ -77,6 +77,29 @@ def main():
             command(f"screenshot {root / name}.png")
 
         until(lambda: shown("terminal"))
+        # Another client can close a clean fullscreen tool even with the workspace GUI idle.
+        command("key cmd-alt-g")
+        until(lambda: shown("return-to-workspace"))
+        git_surface = next(s["id"] for s in tree()["surfaces"]
+                           if (s.get("extension") or {}).get("key") == "git")
+        response = wire.request("close_terminals", {"confirmed": False, "target": {
+            "workspace": workspace_id, "tab": None, "pane": git_surface,
+            "bindings": [[git_surface, None]],
+        }})
+        assert response["result"] == "layout"
+        until(lambda: any(element["focused"] and element["label"] == "Terminal ready"
+                          for element in shown("terminal")))
+        window.type("touch focused-after-external-close")
+        until(lambda: (project / "focused-after-external-close").exists())
+        (project / "focused-after-external-close").unlink()
+
+        # Closing the visible tool must be offered independently of the hidden split.
+        split = wire.request("launch", dict(
+            workspace=workspace_id, placement={"placement": "right", "tab": main_tab},
+            name="Background shell", program="/bin/sh", args=[],
+        ))["value"]
+        layout("focus", surface=terminal["surface"])
+        until(lambda: shown("split-divider"))
         command("key cmd-p")
         until(lambda: shown("project-editor") and command("find role:textinput within=project-editor")["elements"])
         command("type delay=2 example.rs")
@@ -84,7 +107,20 @@ def main():
         command("key enter")
         until(lambda: any(e["focused"] and "println!" in (e["value"] or "") for e in inputs()))
         editor = next(s["id"] for s in tree()["surfaces"] if s.get("extension"))
-        assert workspace()["overlay_visible"]
+        assert editor in workspace()["fullscreen_tools"]
+        for title in ("Close tab", "Close pane"):
+            command("key cmd-shift-p")
+            command("type delay=2 " + title)
+            command("frame 3")
+            choices = command("find role:listboxoption within=command-palette")["elements"]
+            assert not any(row["label"].lower() == title.lower() for row in choices), choices
+            command("key escape")
+        sessions = {s["id"]: s for s in wire.request("list")["value"]}
+        for launch in (terminal, split):
+            session = launch["session"]
+            assert sessions[session["id"]]["pid"] == session["pid"]
+            assert sessions[session["id"]]["status"]["state"] == "running"
+        layout("close", surface=split["surface"])
         screenshot("editor")
         previous = source.read_text()
         replacement = project / "external"
@@ -121,18 +157,29 @@ def main():
         until(lambda: shown("project-editor")[0]["bounds"]["x"] < 300)
         move({"placement": "tab"})
         until(lambda: not shown("split-divider"))
-        move({"placement": "overlay"})
-        until(lambda: shown("new-overlay-tab"))
+        command(f"click id:fullscreen-tool-{editor}")
+        until(lambda: shown("return-to-workspace") and editor in workspace()["fullscreen_tools"])
+        second_project = root / "Second Project"
+        second_project.mkdir()
+        second_workspace = layout("create_workspace", root=str(second_project))["tree"]["active"]
+        until(lambda: shown("terminal") and not shown("project-editor"))
+        layout("activate_workspace", workspace=workspace_id)
+        until(lambda: shown("return-to-workspace")
+              and any(e["focused"] and "draft" in (e["value"] or "") for e in inputs()))
+        second = next(item for item in tree()["tree"]["workspaces"] if item["id"] == second_workspace)
+        for tab in second["tabs"]:
+            layout("close_tab", workspace=second_workspace, tab=tab["id"])
+        layout("close_workspace", workspace=second_workspace)
         command("type delay=2 g")
         command("key cmd-s")
         until(lambda: source.read_text() == original + "// drag")
         print("Moving a dirty editor preserved the selection and saved the expected bytes.")
-        command("key cmd-shift-j")
+        command("click id:return-to-workspace")
         until(lambda: shown("terminal") and not shown("switching-terminal"))
         window.type("echo ready > returned")
         until(lambda: (project / "returned").exists())
         assert next(s for s in tree()["surfaces"] if s["id"] == terminal["surface"])["session"] == terminal["session"]["id"]
-        print("Original terminal received input after hiding the overlay.")
+        print("Original terminal received input after returning from fullscreen.")
 
         window.type(r"printf '\033[2J\033[Hexample.rs:2:5\n' > /dev/tty && touch link-ready")
         until(lambda: (project / "link-ready").exists())
@@ -140,7 +187,7 @@ def main():
         x, y = round(bounds["x"] + 38), round(bounds["y"] + 16)
         command("wait 150")  # Let the attached window consume the final PTY snapshot.
         command(f"click {x} {y} mods=cmd")
-        until(lambda: workspace()["overlay_visible"] and any(e["focused"] for e in inputs()))
+        until(lambda: shown("return-to-workspace") and any(e["focused"] for e in inputs()))
         command("type delay=2 /*jump*/")
         command("key cmd-s")
         until(lambda: source.read_text().splitlines()[1].startswith("    /*jump*/println!"))
@@ -205,7 +252,7 @@ def main():
         until(lambda: any("retained draft" in e["value"] for e in inputs()))
         # Another GUI can close the same view without knowing about this window's edits.
         closed = wire.request("close_terminals", {"confirmed": False, "target": {
-            "workspace": workspace_id, "tab": workspace()["overlay_tab"], "overlay": True,
+            "workspace": workspace_id, "tab": None,
             "pane": editor, "bindings": [[editor, None]],
         }})
         assert closed["result"] == "layout"
@@ -226,7 +273,7 @@ def main():
         for directory in ("a", "b"):
             (project / directory).mkdir()
             (project / directory / "note.rs").write_text(f"// note from {directory}\n")
-        command("key cmd-shift-j")
+        command("click id:return-to-workspace")
         until(lambda: shown("terminal") and not shown("switching-terminal"))
         window.type(r"cd a && printf '\033[2J\033[Hnote.rs:1:1\n' > /dev/tty && touch written")
         until(lambda: (project / "a/written").exists())

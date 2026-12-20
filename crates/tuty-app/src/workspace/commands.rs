@@ -69,26 +69,29 @@ commands! {
     SearchProject => Search, "Search project", "cmd-shift-f", "⇧⌘F";
     RenameWorkspace => Pencil, "Rename workspace";
     CloseProject => X, "Close empty workspace";
+    QuickTerminal => SquareTerminal, "Quick Terminal";
+    TerminateScratch => CircleStop, "Terminate Scratch Terminal";
+    ToggleScratch => SquareTerminal, "Scratch Terminal", "cmd-shift-j", "⇧⌘J";
     NewTab => SquareTerminal, "New terminal tab", "cmd-t", "⌘T";
-    NewOverlay => Layers, "New overlay terminal";
     SplitRight => Columns2, "Split right", "cmd-d", "⌘D";
     BalanceSplit => Columns2, "Balance panes";
-    ToggleOverlay => Layers, "Toggle workspace overlay", "cmd-shift-j", "⇧⌘J";
     NextWorkspace => ArrowDown, "Next workspace", "cmd-alt-down", "⌥⌘↓";
     PreviousWorkspace => ArrowUp, "Previous workspace";
     NextTab => ArrowRight, "Next tab", "cmd-alt-right", "⌥⌘→";
     PreviousTab => ArrowLeft, "Previous tab", "cmd-alt-left", "⌥⌘←";
     NextPane => ArrowLeftRight, "Switch split pane", "cmd-alt-up", "⌥⌘↑";
+    ReturnFromTool => ArrowLeft, "Return to workspace";
+    MoveToolToFullscreen => Maximize, "Show tool fullscreen";
+    MoveToolToTab => SquareTerminal, "Move tool to tab";
+    MoveToolToSplit => Columns2, "Move tool to split";
+    CloseTool => X, "Close fullscreen tool";
     MoveToTab => SquareTerminal, "Move terminal to new tab";
-    MoveToOverlay => Layers, "Move terminal to overlay";
     MoveLeft => ArrowLeft, "Move terminal to left pane";
     MoveRight => ArrowRight, "Move terminal to right pane";
     RenameTab => Pencil, "Rename tab";
     UseTerminalTitle => Terminal, "Use terminal title";
     ClosePane => X, "Close pane";
     CloseTab => X, "Close tab";
-    MoveTabToOverlay => Layers, "Move tab to overlay";
-    MoveTabToWorkspace => PanelLeft, "Move tab to workspace";
     RestartShell => RefreshCw, "Restart shell";
     Terminate => CircleStop, "Terminate session";
     Reconnect => RefreshCw, "Reconnect";
@@ -117,11 +120,11 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::action("Open Project…", OpenProject),
                 Item::action("Open Editor", OpenEditor),
                 Item::action("Open Git", OpenGit),
+                Item::action("Quick Terminal", QuickTerminal),
                 Item::action("Find File…", FindFile),
                 Item::action("Search Project…", SearchProject),
                 Item::separator(),
                 Item::action("New Terminal Tab", NewTab),
-                Item::action("New Overlay Terminal", NewOverlay),
                 Item::separator(),
                 Item::action("Rename Workspace…", RenameWorkspace),
                 Item::action("Rename Tab…", RenameTab),
@@ -149,16 +152,12 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
             Menu::new("View").items([
                 Item::action("Command Palette", OpenPalette),
                 Item::action("Toggle Sidebar", ToggleSidebar),
-                Item::action("Toggle Workspace Overlay", ToggleOverlay),
                 Item::separator(),
                 Item::action("Split Right", SplitRight),
                 Item::action("Balance Panes", BalanceSplit),
                 Item::separator(),
-                Item::action("Move Tab to Overlay", MoveTabToOverlay),
-                Item::action("Move Tab to Workspace", MoveTabToWorkspace),
                 Item::submenu(Menu::new("Move Pane").items([
                     Item::action("New Tab", MoveToTab),
-                    Item::action("Overlay", MoveToOverlay),
                     Item::action("Left Pane", MoveLeft),
                     Item::action("Right Pane", MoveRight),
                 ])),
@@ -189,7 +188,6 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
 pub(super) struct Origin {
     pub workspace: Option<WorkspaceId>,
     pub tab: Option<TabId>,
-    pub overlay: bool,
     pub surface: Option<SurfaceId>,
     pub session: Option<SessionId>,
 }
@@ -206,7 +204,6 @@ impl Origin {
         Some(TabDrag {
             workspace: self.workspace?,
             tab: self.tab?,
-            overlay: self.overlay,
         })
     }
 }
@@ -216,7 +213,6 @@ impl WorkspaceView {
         Origin {
             workspace: Some(source.workspace),
             tab: Some(source.tab),
-            overlay: source.overlay,
             surface: Some(surface),
             session: self
                 .layout
@@ -236,7 +232,6 @@ impl WorkspaceView {
             TabDrag {
                 workspace: item.id,
                 tab: tab.id,
-                overlay: item.overlay_visible,
             },
             tab.focus,
         )
@@ -248,12 +243,7 @@ impl WorkspaceView {
 
     pub(super) fn tab_at(&self, target: Origin) -> Option<&Tab> {
         let item = self.workspace_at(target)?;
-        let tabs = if target.overlay {
-            &item.overlay
-        } else {
-            &item.tabs
-        };
-        tabs.iter().find(|t| Some(t.id) == target.tab)
+        item.tabs.iter().find(|t| Some(t.id) == target.tab)
     }
 
     pub(super) fn is_live(&self, target: Origin) -> bool {
@@ -281,11 +271,11 @@ impl WorkspaceView {
 
     pub(super) fn available_at(&self, command: Builtin, target: Origin, cx: &App) -> bool {
         use Builtin::*;
-        if matches!(command, Reconnect | Settings) {
+        if matches!(command, Reconnect | Settings | QuickTerminal) {
             return true;
         }
         if command == ToggleSidebar {
-            return !target.overlay;
+            return true;
         }
         if !self.connected || self.navigation.as_ref().is_some_and(|n| n.show_progress) {
             return false;
@@ -293,50 +283,68 @@ impl WorkspaceView {
         if command == OpenProject {
             return true;
         }
+        if command == ToggleScratch {
+            return self.scratch_available(cx);
+        }
+        if command == TerminateScratch {
+            return self.scratch_is_running(cx);
+        }
         let Some(workspace) = self.workspace_at(target) else {
             return false;
         };
+        let fullscreen = self
+            .active()
+            .is_some_and(|active| active.id == workspace.id)
+            && self.fullscreen_surface().is_some();
+        if (fullscreen || self.scratch.surface().is_some())
+            && matches!(
+                command,
+                SplitRight
+                    | NextPane
+                    | BalanceSplit
+                    | RenameTab
+                    | UseTerminalTitle
+                    | CloseTab
+                    | ClosePane
+                    | MoveToTab
+                    | MoveLeft
+                    | MoveRight
+                    | RestartShell
+                    | Terminate
+            )
+        {
+            return false;
+        }
         let tab = self.tab_at(target);
         match command {
-            CloseProject => workspace.tabs.is_empty() && workspace.overlay.is_empty(),
-            SplitRight => !target.overlay && tab.is_some_and(|tab| tab.right.is_none()),
+            ReturnFromTool | MoveToolToTab | CloseTool => fullscreen,
+            MoveToolToSplit => fullscreen && tab.is_some_and(|tab| tab.right.is_none()),
+            MoveToolToFullscreen => {
+                self.fullscreen_surface().is_none()
+                    && tab.is_some()
+                    && target
+                        .surface
+                        .is_some_and(|id| self.extension_icon(id).is_some())
+            }
+            CloseProject => workspace.tabs.is_empty() && workspace.fullscreen_tools.is_empty(),
+            SplitRight => tab.is_some_and(|tab| tab.right.is_none()),
             PreviousWorkspace | NextWorkspace => self
                 .layout
                 .as_ref()
                 .is_some_and(|layout| layout.tree.workspaces.len() > 1),
-            PreviousTab | NextTab => {
-                if target.overlay {
-                    workspace.overlay.len() > 1
-                } else {
-                    workspace.tabs.len() > 1
-                }
+            PreviousTab | NextTab => workspace.tabs.len() > 1,
+            NextPane | BalanceSplit | ClosePane | MoveToTab => {
+                tab.is_some_and(|tab| tab.right.is_some())
             }
-            NextPane | BalanceSplit | ClosePane => tab.is_some_and(|tab| tab.right.is_some()),
-            MoveToOverlay | MoveTabToOverlay => !target.overlay && tab.is_some(),
-            MoveTabToWorkspace => target.overlay && tab.is_some(),
-            MoveToTab => tab.is_some_and(|tab| target.overlay || tab.right.is_some()),
-            MoveLeft | MoveRight => {
-                let Some(main) = workspace
-                    .tabs
-                    .iter()
-                    .find(|t| Some(t.id) == workspace.active_tab)
-                else {
-                    return false;
-                };
-                if target.overlay {
-                    tab.is_some() && main.right.is_none()
-                } else {
-                    tab.is_some_and(|t| {
-                        t.right.is_some()
-                            && target.surface
-                                != if command == MoveLeft {
-                                    Some(t.left)
-                                } else {
-                                    t.right
-                                }
-                    })
-                }
-            }
+            MoveLeft | MoveRight => tab.is_some_and(|tab| {
+                tab.right.is_some()
+                    && target.surface
+                        != if command == MoveLeft {
+                            Some(tab.left)
+                        } else {
+                            tab.right
+                        }
+            }),
             UseTerminalTitle => tab.is_some_and(|tab| {
                 !tab.automatic_title && self.extension_icon(tab.focus).is_none()
             }),
@@ -397,6 +405,9 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
+            QuickTerminal => return crate::quick::toggle(cx),
+            ToggleScratch => return self.toggle_scratch(window, cx),
+            TerminateScratch => return self.terminate_scratch(window, cx),
             OpenProject => return self.pick_directory(window, cx),
             Settings => {
                 self.restore_focus(window, cx);
@@ -418,6 +429,24 @@ impl WorkspaceView {
         let id = workspace.id;
         let tab = self.tab_at(target);
         let action = match command {
+            ReturnFromTool => return self.hide_fullscreen(window, cx),
+            CloseTool => return self.close_fullscreen(window, cx),
+            MoveToolToFullscreen | MoveToolToTab | MoveToolToSplit => {
+                let (surface, placement) = match command {
+                    MoveToolToFullscreen => (target.surface, Placement::Fullscreen),
+                    MoveToolToSplit => (
+                        self.fullscreen_surface(),
+                        Placement::Right {
+                            tab: tab.expect("split action requires a tab").id,
+                        },
+                    ),
+                    _ => (self.fullscreen_surface(), Placement::Tab),
+                };
+                if let Some(surface) = surface {
+                    self.move_tool(surface, placement, window, cx);
+                }
+                return;
+            }
             OpenGit => return self.open_extension::<tuty_git::Git>(id, None, window, cx),
             OpenEditor | FindFile | SearchProject => {
                 let intent = match command {
@@ -428,20 +457,12 @@ impl WorkspaceView {
                 return self.open_extension::<tuty_editor::Editor>(id, intent, window, cx);
             }
             NewTab => return self.launch_in(id, Placement::Tab, window, cx),
-            NewOverlay => return self.launch_in(id, Placement::Overlay, window, cx),
             SplitRight => {
                 if let Some(tab) = tab {
                     self.launch_in(id, Placement::Right { tab: tab.id }, window, cx);
                 }
                 return;
             }
-            ToggleOverlay if workspace.overlay.is_empty() => {
-                return self.launch_in(id, Placement::Overlay, window, cx);
-            }
-            ToggleOverlay => LayoutAction::Overlay {
-                workspace: id,
-                visible: None,
-            },
             CloseProject => LayoutAction::CloseWorkspace { workspace: id },
             NextWorkspace | PreviousWorkspace => {
                 let Some(layout) = &self.layout else { return };
@@ -457,11 +478,7 @@ impl WorkspaceView {
                 }
             }
             NextTab | PreviousTab => {
-                let items = if target.overlay {
-                    &workspace.overlay
-                } else {
-                    &workspace.tabs
-                };
+                let items = &workspace.tabs;
                 let Some(next) =
                     adjacent(items, |t| Some(t.id) == target.tab, command == PreviousTab)
                 else {
@@ -530,25 +547,14 @@ impl WorkspaceView {
                 }
                 return;
             }
-            MoveTabToOverlay | MoveTabToWorkspace => {
-                if let Some(source) = target.source() {
-                    self.move_tab(source, command == MoveTabToOverlay, None, false, window, cx);
-                }
-                return;
-            }
-            MoveToTab | MoveToOverlay | MoveLeft | MoveRight => {
+            MoveToTab | MoveLeft | MoveRight => {
                 let Some(surface) = target.surface else {
                     return;
                 };
                 let placement = match command {
                     MoveToTab => Placement::Tab,
-                    MoveToOverlay => Placement::Overlay,
                     _ => {
-                        let Some(tab) = (if target.overlay {
-                            workspace.active_tab
-                        } else {
-                            target.tab
-                        }) else {
+                        let Some(tab) = target.tab else {
                             return;
                         };
                         if command == MoveLeft {

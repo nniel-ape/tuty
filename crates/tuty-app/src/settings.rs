@@ -1,5 +1,6 @@
 //! User-wide presentation settings and their dialog.
 use crate::terminal::colors::TerminalColors;
+pub(crate) mod extension_bar;
 mod storage;
 mod themes;
 use gpui_kit::{assets::IconName, component::switch::Switch};
@@ -41,6 +42,7 @@ pub(crate) struct Appearance {
     pub appearance: Style,
     pub terminal: Terminal,
     pub interface: Interface,
+    pub extension_bar: extension_bar::ExtensionBar,
 }
 
 macro_rules! preferences {
@@ -76,7 +78,17 @@ preferences!(Style {
     bold: bool = true,
     inactive_mute: u16 = 20,
 });
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ScratchScope {
+    Application,
+    Workspace,
+    Tab,
+}
+
 preferences!(Terminal {
+    quick_shortcut: crate::quick::Shortcut = crate::quick::Shortcut::default(),
+    scratch_scope: ScratchScope = ScratchScope::Workspace,
     terminal_font: String = TERMINAL_FONT.into(),
     terminal_size: u16 = 14,
     theme: String = "Inherit".into(),
@@ -98,7 +110,6 @@ preferences!(Interface {
     workspace_name: bool = true,
     session_name: bool = true,
     split: bool = true,
-    overlay: bool = true,
     new_workspace: bool = true,
     new_tab: bool = true,
     workspace_icons: bool = true,
@@ -106,6 +117,21 @@ preferences!(Interface {
     activity: bool = true,
     palette: bool = true,
 });
+
+pub(crate) fn edit_extension_bar(
+    window: &mut Window,
+    cx: &mut App,
+    edit: impl FnOnce(&mut extension_bar::ExtensionBar),
+) {
+    let store = cx.global::<Settings>().0.clone();
+    store.update(cx, |store, cx| {
+        store.change(window, cx, |appearance| edit(&mut appearance.extension_bar))
+    });
+}
+
+pub(super) fn installed(cx: &App) -> bool {
+    cx.try_global::<Settings>().is_some()
+}
 
 pub(crate) fn current(cx: &App) -> &Appearance {
     &cx.global::<Settings>().0.read(cx).appearance
@@ -140,6 +166,9 @@ pub(super) struct Startup {
 }
 
 impl Startup {
+    pub fn quick_shortcut(&self) -> crate::quick::Shortcut {
+        self.appearance.terminal.quick_shortcut
+    }
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self {
@@ -155,7 +184,7 @@ impl Startup {
             .or_else(|| {
                 Some(
                     PathBuf::from(std::env::var_os("HOME")?)
-                        .join("Library/Application Support/Tuty/settings.toml"),
+                        .join("Library/Application Support/Tuty/settings-v2.toml"),
                 )
             });
         let result = path.as_deref().map(load).transpose();
@@ -269,6 +298,12 @@ struct Store {
     revision: u64,
 }
 
+#[derive(Clone, Copy)]
+enum Reset {
+    All,
+    ExtensionBar,
+}
+
 impl Store {
     fn change(
         &mut self,
@@ -276,21 +311,24 @@ impl Store {
         cx: &mut Context<Self>,
         edit: impl FnOnce(&mut Appearance),
     ) {
-        self.edit(window, cx, false, edit);
+        self.edit(window, cx, None, edit);
     }
 
     fn edit(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        reset: bool,
+        reset: Option<Reset>,
         edit: impl FnOnce(&mut Appearance),
     ) {
         let previous = self.appearance.clone();
         edit(&mut self.appearance);
+        if self.appearance.terminal.quick_shortcut != previous.terminal.quick_shortcut {
+            crate::quick::bind(self.appearance.terminal.quick_shortcut, cx);
+        }
         if self.appearance != previous {
             apply(&self.appearance, window, cx);
-        } else if !reset && self.error.is_none() {
+        } else if reset.is_none() && self.error.is_none() {
             return;
         }
 
@@ -298,7 +336,10 @@ impl Store {
             self.revision += 1;
             writer.send(
                 self.revision,
-                Edit::between(&previous, &self.appearance, reset),
+                match reset {
+                    Some(Reset::ExtensionBar) => Edit::reset_extension_bar(&self.appearance),
+                    _ => Edit::between(&previous, &self.appearance, reset.is_some()),
+                },
             );
         } else {
             self.error =
@@ -320,7 +361,7 @@ pub(super) fn drain_writes(cx: &App) -> impl Future<Output = ()> + use<> {
     }
 }
 
-fn apply_theme(window: &mut Window, cx: &mut App) {
+pub(super) fn apply_theme(window: &mut Window, cx: &mut App) {
     let appearance = cx.global::<Settings>().0.read(cx).appearance.clone();
     apply(&appearance, window, cx);
 }
@@ -381,8 +422,21 @@ pub(super) fn show(
     window: &mut Window,
     cx: &mut App,
 ) {
+    show_page(workspace, 0, window, cx);
+}
+
+pub(super) fn show_page(
+    workspace: Option<WeakEntity<crate::workspace::WorkspaceView>>,
+    page: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let store = cx.global::<Settings>().0.clone();
-    let panel = cx.new(|cx| Panel::new(store, window, cx));
+    let panel = cx.new(|cx| {
+        let mut panel = Panel::new(store, window, cx);
+        panel.page = page;
+        panel
+    });
     let selected = panel.read(cx).pages[panel.read(cx).page].clone();
     window.open_dialog(cx, move |dialog, window, _| {
         let workspace = workspace.clone();
@@ -399,7 +453,7 @@ pub(super) fn show(
                     if !is_open(window, cx)
                         && let Some(view) = workspace.and_then(|view| view.upgrade())
                     {
-                        view.update(cx, |view, cx| view.restore_focus(window, cx));
+                        view.update(cx, |view, cx| view.apply_scratch_scope(window, cx));
                     }
                 });
             })
@@ -411,7 +465,7 @@ pub(super) fn show(
 type FontSelect = SelectState<SearchableVec<SharedString>>;
 
 struct Panel {
-    pages: [FocusHandle; 3],
+    pages: [FocusHandle; 4],
     page: usize,
     themes: [Entity<FontSelect>; 3],
     store: Entity<Store>,
@@ -558,7 +612,9 @@ impl Panel {
             });
         }
         self.store.update(cx, |store, cx| {
-            store.edit(window, cx, true, |appearance| *appearance = defaults)
+            store.edit(window, cx, Some(Reset::All), |appearance| {
+                *appearance = defaults
+            })
         });
     }
 }
@@ -780,6 +836,50 @@ impl Render for Panel {
                         |a| &mut a.appearance.interface_size,
                         cx,
                     ));
+                let scratch_scope = div().flex().flex_wrap().children(
+                    [
+                        ("Application", ScratchScope::Application),
+                        ("Workspace", ScratchScope::Workspace),
+                        ("Tab", ScratchScope::Tab),
+                    ]
+                    .map(|(label, scope)| {
+                        Button::new(format!("scratch-scope-{label}"))
+                            .small()
+                            .outline()
+                            .label(label)
+                            .selected(appearance.terminal.scratch_scope == scope)
+                            .aria_selected(appearance.terminal.scratch_scope == scope)
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                panel.store.update(cx, |store, cx| {
+                                    store.change(window, cx, |appearance| {
+                                        appearance.terminal.scratch_scope = scope;
+                                    })
+                                });
+                            }))
+                    }),
+                );
+                let quick_shortcut = div().flex().flex_wrap().children(
+                    [
+                        ("⌃⌥Space", crate::quick::Shortcut::ControlOptionSpace),
+                        ("⌃⌥`", crate::quick::Shortcut::ControlOptionGrave),
+                        ("Disabled", crate::quick::Shortcut::Disabled),
+                    ]
+                    .map(|(label, shortcut)| {
+                        Button::new(format!("quick-shortcut-{label}"))
+                            .small()
+                            .outline()
+                            .label(label)
+                            .selected(appearance.terminal.quick_shortcut == shortcut)
+                            .aria_selected(appearance.terminal.quick_shortcut == shortcut)
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                panel.store.update(cx, |store, cx| {
+                                    store.change(window, cx, |appearance| {
+                                        appearance.terminal.quick_shortcut = shortcut;
+                                    })
+                                });
+                            }))
+                    }),
+                );
                 let terminals = group("Terminal")
                     .child(
                         setting("Terminal font", "Choose a monospaced font for the terminal grid.")
@@ -872,9 +972,31 @@ impl Render for Panel {
                         |a| &mut a.appearance.inactive_mute,
                         cx,
                     ));
-                body.child(appearance_group).child(terminals).child(sidebar)
+                body.child(appearance_group)
+                    .child(terminals)
+                    .child(
+                        group("Scratch Terminal").child(
+                            setting("Scope", "Choose where Scratch Terminal keeps its shell.")
+                                .row(scratch_scope),
+                        ),
+                    )
+                    .child(
+                        group("Quick Terminal")
+                            .child(
+                                setting(
+                                    "Global shortcut",
+                                    "Open Quick Terminal while Tuty is running.",
+                                )
+                                .row(quick_shortcut),
+                            )
+                            .children(
+                                crate::quick::error(cx)
+                                    .map(|error| div().text_sm().child(error.to_owned())),
+                            ),
+                    )
+                    .child(sidebar)
             }
-            _ => {
+            2 => {
                 let titlebar = group("Title bar")
                     .child(toggle(
                         setting(
@@ -903,13 +1025,6 @@ impl Render for Panel {
                             "Show the button to split a tab or switch between its two panes.",
                         ),
                         |a| &mut a.interface.split,
-                    ))
-                    .child(toggle(
-                        setting(
-                            "Overlay",
-                            "Show the button to open or hide the shared workspace overlay.",
-                        ),
-                        |a| &mut a.interface.overlay,
                     ));
                 let sidebar = group("Sidebar")
                     .child(toggle(
@@ -936,7 +1051,7 @@ impl Render for Panel {
                     .child(toggle(
                         setting(
                             "Activity indicators",
-                            "Show session status, progress and notifications in the sidebar and overlay.",
+                            "Show session status, progress and notifications in the sidebar.",
                         ),
                         |a| &mut a.interface.activity,
                     ))
@@ -946,6 +1061,7 @@ impl Render for Panel {
                     ));
                 body.child(titlebar).child(sidebar)
             }
+            _ => body.child(extension_bar::controls(appearance, group, cx)),
         };
         div()
             .id("appearance-settings")
@@ -986,6 +1102,7 @@ impl Render for Panel {
                             ("General", IconName::Settings),
                             ("Appearance", IconName::Palette),
                             ("Interface", IconName::AppWindow),
+                            ("Extension Bar", IconName::LayoutGrid),
                         ]
                         .into_iter()
                         .enumerate()

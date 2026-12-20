@@ -35,7 +35,6 @@ pub struct OpenWindow {
 struct Registry {
     sessions: HashMap<SessionId, Arc<Session>>,
     attachments: HashMap<SessionId, Uuid>,
-    gui: HashSet<Uuid>,
     running: HashSet<SessionId>,
     automation: Automation,
     socket: PathBuf,
@@ -246,7 +245,6 @@ impl Server {
             registry: Arc::new(Mutex::new(Registry {
                 sessions,
                 attachments: HashMap::new(),
-                gui: HashSet::new(),
                 running,
                 automation: Automation::new(
                     config
@@ -354,9 +352,15 @@ struct Connection {
     attached: Option<SessionId>,
     last_view: Option<(u64, usize)>,
 }
+enum LaunchRequest {
+    Terminal(Launch),
+    Restore(SurfaceId),
+    EnsureTab(tuty_protocol::WorkspaceId),
+    Auxiliary(tuty_protocol::AuxiliaryKey, Option<PathBuf>),
+}
+
 enum LayoutEdit {
     Apply(LayoutAction),
-    Present(LayoutAction),
     Close {
         target: CloseTarget,
         confirmed: bool,
@@ -420,21 +424,9 @@ impl Connection {
         tokio::task::spawn_blocking(move || {
             let _mutation = mutation;
             let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(edit, LayoutEdit::Present(_))
-                && registry
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .gui
-                    .is_empty()
-            {
-                return Err(failure(
-                    ErrorCode::GuiUnavailable,
-                    "open a workspace window to present the overlay",
-                ));
-            }
             let mut stop = Vec::new();
             let action = match edit {
-                LayoutEdit::Apply(action) | LayoutEdit::Present(action) => {
+                LayoutEdit::Apply(action) => {
                     store.model.check_detach(&action).map_err(invalid)?;
                     action
                 }
@@ -508,12 +500,7 @@ impl Connection {
         .map_err(internal)?
     }
 
-    async fn launch(
-        &self,
-        launch: Option<Launch>,
-        restore: Option<SurfaceId>,
-        ensure_tab: Option<tuty_protocol::WorkspaceId>,
-    ) -> Result<Response, Failure> {
+    async fn launch(&self, request: LaunchRequest) -> Result<Response, Failure> {
         let workspaces = self.workspaces.clone();
         let registry = self.registry.clone();
         let mutation = workspaces.mutation.clone().lock_owned().await;
@@ -521,58 +508,99 @@ impl Connection {
             let _mutation = mutation;
             let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
             let mut next = store.model.clone();
-            let (surface, cwd, program, args) = if let Some(workspace) = ensure_tab {
-                let Some((surface, cwd)) = next.ensure_main_tab(workspace).map_err(invalid)? else {
-                    return Ok(Response::Unchanged);
-                };
-                (surface, cwd, None, Vec::new())
-            } else if let Some(launch) = launch {
-                let workspace = next.workspace(launch.workspace).map_err(invalid)?;
-                let cwd = if let Some(cwd) = &launch.cwd {
+            let request = match request {
+                LaunchRequest::Auxiliary(key, cwd) => {
+                    let directory = next.auxiliary_directory(key).map_err(invalid)?;
+                    if let Some(surface) = next.auxiliary(key) {
+                        LaunchRequest::Restore(surface)
+                    } else {
+                        LaunchRequest::Auxiliary(
+                            key,
+                            cwd.or_else(|| directory.map(Path::to_path_buf)),
+                        )
+                    }
+                }
+                request => request,
+            };
+            let (surface, cwd, program, args) = match request {
+                LaunchRequest::Auxiliary(key, cwd) => {
+                    let cwd = cwd
+                        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                        .context("missing auxiliary terminal directory")
+                        .map_err(invalid)?;
                     if !cwd.is_absolute() || !cwd.is_dir() {
                         return Err(invalid("Expected an existing absolute terminal directory"));
                     }
-                    cwd.clone()
-                } else {
-                    workspace.root.clone()
-                };
-                let surface = next.add(&launch, cwd.clone()).map_err(invalid)?;
-                (surface, cwd, launch.program, launch.args)
-            } else {
-                let surface = restore.expect("restore operation supplies a surface");
-                let (saved, existing) = next.restore(surface).map_err(invalid)?;
-                let existing = existing.and_then(|id| {
-                    registry
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .sessions
-                        .get(&id)
-                        .cloned()
-                });
-                let mut cwd = saved.to_path_buf();
-                if let Some(session) = existing {
-                    let mut info = session.info();
-                    if let Some(directory) = session.confirmed_directory() {
-                        cwd = directory;
-                    }
-                    if matches!(info.status, Status::Running) {
-                        // Before the first successful Info, keep the same cwd
-                        // already published in the restored workspace tree.
-                        info.cwd = cwd;
-                        return Ok(Response::Launched(LaunchInfo {
-                            surface,
-                            session: info,
-                        }));
-                    }
+                    let surface = next.add_auxiliary(key, cwd.clone()).map_err(invalid)?;
+                    (surface, cwd, None, Vec::new())
                 }
-                if !cwd.is_dir() {
-                    let workspace = next.owner(surface).map_err(internal)?;
-                    let root = &next.workspace(workspace).map_err(internal)?.root;
-                    if root.is_dir() {
-                        cwd.clone_from(root);
-                    }
+                LaunchRequest::EnsureTab(workspace) => {
+                    let Some((surface, cwd)) = next.ensure_main_tab(workspace).map_err(invalid)?
+                    else {
+                        return Ok(Response::Unchanged);
+                    };
+                    (surface, cwd, None, Vec::new())
                 }
-                (surface, cwd, None, Vec::new())
+                LaunchRequest::Terminal(launch) => {
+                    let workspace = next.workspace(launch.workspace).map_err(invalid)?;
+                    let cwd = if let Some(cwd) = &launch.cwd {
+                        if !cwd.is_absolute() || !cwd.is_dir() {
+                            return Err(invalid(
+                                "Expected an existing absolute terminal directory",
+                            ));
+                        }
+                        cwd.clone()
+                    } else {
+                        workspace.root.clone()
+                    };
+                    let surface = next.add(&launch, cwd.clone()).map_err(invalid)?;
+                    (surface, cwd, launch.program, launch.args)
+                }
+                LaunchRequest::Restore(surface) => {
+                    let (saved, existing) = next.restore(surface).map_err(invalid)?;
+                    let existing = existing.and_then(|id| {
+                        registry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .sessions
+                            .get(&id)
+                            .cloned()
+                    });
+                    let mut cwd = saved.to_path_buf();
+                    if let Some(session) = existing {
+                        let mut info = session.info();
+                        if let Some(directory) = session.confirmed_directory() {
+                            cwd = directory;
+                        }
+                        if matches!(info.status, Status::Running) {
+                            // Before the first successful Info, keep the same cwd
+                            // already published in the restored workspace tree.
+                            info.cwd = cwd;
+                            return Ok(Response::Launched(LaunchInfo {
+                                surface,
+                                session: info,
+                            }));
+                        }
+                    }
+                    if !cwd.is_dir() {
+                        let owner = next.owner(surface).map_err(internal)?;
+                        let root = owner
+                            .and_then(|id| next.workspace(id).ok())
+                            .map(|workspace| workspace.root.clone())
+                            .or_else(|| {
+                                if owner.is_none() {
+                                    std::env::var_os("HOME").map(PathBuf::from)
+                                } else {
+                                    None
+                                }
+                            })
+                            .filter(|dir| dir.is_dir());
+                        if let Some(root) = root {
+                            cwd = root;
+                        }
+                    }
+                    (surface, cwd, None, Vec::new())
+                }
             };
             let create = Create {
                 cwd,
@@ -581,9 +609,8 @@ impl Connection {
                 size: Size::default(),
             };
             validate_create(&create)?;
-            let workspace = next.owner(surface).map_err(internal)?;
             let target = EventTarget {
-                workspace: Some(workspace),
+                workspace: next.owner(surface).map_err(internal)?,
                 surface: Some(surface),
                 session: None,
             };
@@ -784,11 +811,16 @@ impl Connection {
                     self.change_layout(LayoutEdit::Close { target, confirmed })
                         .await?
                 }
-                Request::Launch(launch) => self.launch(Some(launch), None, None).await?,
-                Request::EnsureMainTab { workspace } => {
-                    self.launch(None, None, Some(workspace)).await?
+                Request::Launch(launch) => self.launch(LaunchRequest::Terminal(launch)).await?,
+                Request::OpenAuxiliary { key, cwd } => {
+                    self.launch(LaunchRequest::Auxiliary(key, cwd)).await?
                 }
-                Request::Restore { surface } => self.launch(None, Some(surface), None).await?,
+                Request::EnsureMainTab { workspace } => {
+                    self.launch(LaunchRequest::EnsureTab(workspace)).await?
+                }
+                Request::Restore { surface } => {
+                    self.launch(LaunchRequest::Restore(surface)).await?
+                }
                 Request::Commands { revision } => self
                     .registry
                     .lock()
@@ -804,7 +836,7 @@ impl Connection {
                         .automation
                         .launch(workspace, &id)
                         .map_err(invalid)?;
-                    self.launch(Some(launch), None, None).await?
+                    self.launch(LaunchRequest::Terminal(launch)).await?
                 }
                 Request::ReloadConfig => {
                     let path = self
@@ -858,21 +890,6 @@ impl Connection {
                         .map_err(internal)?
                         .map_err(internal)??;
                     Response::Ok
-                }
-                Request::GuiPresence => {
-                    self.registry
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .gui
-                        .insert(self.owner);
-                    Response::Ok
-                }
-                Request::PresentOverlay { workspace, visible } => {
-                    self.change_layout(LayoutEdit::Present(LayoutAction::Overlay {
-                        workspace,
-                        visible,
-                    }))
-                    .await?
                 }
                 Request::SessionText { id, scroll_offset } => Response::Text(
                     self.session(id, false)?
@@ -937,11 +954,6 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.detach();
-        self.registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .gui
-            .remove(&self.owner);
     }
 }
 type Failure = (ErrorCode, String);

@@ -116,6 +116,21 @@ fn same_patch(old: &[DiffFile], files: &[DiffFile]) -> bool {
 
 /// One native view per workspace. Reparenting this entity keeps the current
 /// selection, diff mode and scroll positions.
+/// Reads Git status on a cancellable worker without creating the Git working view.
+pub struct BarReader(Worker);
+
+impl BarReader {
+    pub fn start() -> anyhow::Result<Self> {
+        Worker::start().map(Self)
+    }
+
+    pub async fn read(&self, root: PathBuf) -> anyhow::Result<tuty_extension::BarStatus> {
+        self.0
+            .run(async move { repository::bar_status(&root).await })
+            .await
+    }
+}
+
 pub struct Git {
     project: PathBuf,
     focus: FocusHandle,
