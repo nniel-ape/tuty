@@ -201,7 +201,9 @@ pub(crate) fn bar(
     }
     if let Some(personal) = appearance.projects.for_root(root) {
         if let Some(panel) = &personal.panel {
-            bar = panel.clone();
+            bar.position = panel.position;
+            bar.preferences.clone_from(&panel.preferences);
+            bar.order.clone_from(&panel.order);
         }
         if let Some(position) = personal.position {
             bar.position = position;

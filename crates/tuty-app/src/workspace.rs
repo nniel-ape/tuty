@@ -1623,9 +1623,9 @@ impl Render for WorkspaceView {
             .on_mouse_down(MouseButton::Right, |_, w, _| w.prevent_default())
             .on_mouse_down(MouseButton::Middle, |_, w, _| w.prevent_default())
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if view.dashboard_key(event, window, cx)
+                if (event.keystroke.key == "escape" && view.cancel_bar_drag(window, cx))
+                    || view.dashboard_key(event, window, cx)
                     || view.switcher_key(event, window, cx)
-                    || (event.keystroke.key == "escape" && view.cancel_bar_drag(window, cx))
                 {
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && view.drag.take().is_some() {

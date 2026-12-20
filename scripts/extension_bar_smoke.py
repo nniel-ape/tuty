@@ -179,9 +179,23 @@ def main():
         command("drag id:extension-bar-editor id:drop-title-bar duration=320")
         until(lambda: editor_placement() == "title_bar")
         assert first("extension-bar-editor")["bounds"]["y"] < 50
+        command("key cmd-,")
+        command('click id:"Extension Bar"')
+        command("click id:extension-bar-density-Compact")
+        command("key escape")
+        assert first("extension-bar")["bounds"]["height"] == 27
+        assert editor_placement() == "title_bar"
         command("drag id:extension-bar-editor id:drop-bar-trailing duration=320")
         until(lambda: editor_placement() == "trailing")
         assert first("extension-bar-editor")["bounds"]["x"] > 900
+        command("key cmd-alt-0")
+        first("workspace-dashboard")
+        command("down id:extension-bar-editor")
+        command("move id:drop-bar-leading")
+        command("key escape")
+        command("up id:drop-bar-leading")
+        assert shown("workspace-dashboard") and editor_placement() == "trailing"
+        command("key escape")
         live = wire.request("list")["value"]
         assert any(info["id"] == terminal["session"]["id"]
                    and info["pid"] == terminal["session"]["pid"] for info in live)
