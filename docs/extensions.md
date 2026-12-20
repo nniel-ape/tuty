@@ -65,7 +65,7 @@ The editor uses the native GPUI Kit 1.0.0 component (Apache-2.0) on the same GPU
 | Switch between unified and split views | **⇧⌘D**. Use the diff toolbar for full context or line wrapping |
 | Open the working file | **⌘Enter** opens the file. Command-click or double-click a line to jump there. For staged changes, Tuty maps the selected line through any unstaged edits |
 
-History shows a continuous diff for the selected commit. Switching between Changes and History keeps the selection and viewport in each. The file header's context menu copies its full working path. In History, **Open working file** opens the current version when it exists.
+History searches the reachable history by commit message, author, hash and refs. Use **Load older** to show more matches. The commit menu copies the short hash, full hash or message. History shows a continuous diff for the selected commit. Switching between Changes and History keeps the selection and viewport in each. The file header's context menu copies its full working path. In History, **Open working file** opens the current version when it exists.
 
 In **Changes**, use **+** and **−** on a row to stage or unstage that file. Command-click selects multiple files in a group and Shift-click selects a range. Use **Stage** or **Unstage** for the selection. Filter by path or filename. Group headings collapse their rows, and their **Stage All** and **Unstage All** buttons use the visible group. The list shows line counts for available text diffs. The file menu opens the working file, copies its path or reveals it in Finder.
 
