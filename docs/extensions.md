@@ -29,6 +29,10 @@ The application registers `tuty-editor` through the `tuty-extension` host contra
 | Reveal the active file in the tree | **⌥⌘R** |
 | Show the active file in Git Changes | **⇧⌥⌘D** |
 | Save or close the current document | **⌘S**, **⌘W** |
+| Save all modified documents | **⌥⌘S** |
+| Reopen the last closed tab | **⇧⌘T** |
+| Switch between recently used documents | **⌃⌥Tab**, then use the arrows and Return |
+| Go back or forward through editor locations | **⌥⌘[**, **⌥⌘]** |
 | Preview a Markdown buffer, including unsaved edits | **⇧⌘M**. Use the wheel, arrows, Page Up, Page Down or **⌘↑** and **⌘↓** to scroll |
 | View images and PDFs | Open the file, then use the zoom and fit controls. Left and Right change PDF pages |
 | Inspect a symbol | Hover or press **⌘K** |
@@ -37,6 +41,8 @@ The application registers `tuty-editor` through the `tuty-extension` host contra
 | Restart a language server | Use **Restart language server** in the palette or click its offline indicator |
 
 The file tree dims names that Git ignores and marks changed files and unsaved buffers. External changes refresh the expanded tree. Use the tree header to create files and folders or collapse the tree. Drag the divider to resize it. The file menu offers Rename, Move to Trash, Copy Path, Copy Relative Path, Reveal in Finder and Open in Terminal. Moving a file to Trash leaves its unsaved buffer open. Opening a terminal this way starts a new Tuty shell in the selected directory.
+
+Tabs with the same filename show the parent path needed to tell them apart. Drag tabs to reorder them within the pinned or unpinned group. The tab menu offers Pin Tab, Close Others, Close to Right and Copy Path. Pinned tabs stay open when closing groups of tabs.
 
 Workspace terminals recognize local paths, line and column suffixes, GitHub line anchors and OSC 8 links. Command-click opens a file in the existing editor. For plain relative paths the server samples the shell's working directory when it reads the output. Synchronized terminal updates use the directory when the parser applies the buffered batch. The directory follows the text through scrolling and reflow. A command that switches directories several times in one read or changes directory only in a child can still need an absolute path or a file URL. The workspace root is the last lookup location. Web links open in the browser. The built-in handlers do not execute shell commands.
 
