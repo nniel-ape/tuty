@@ -38,6 +38,12 @@ Settings offers Application, Workspace and Tab scope. Workspace is the default. 
 
 Quick Terminal uses a separate floating window and an independent application-wide session. Use **⌃⌥Space** while Tuty is running or select **Quick Terminal** in the command palette. Settings offers an alternate shortcut and a disabled option. Hiding the window releases its attachment and keeps the shell available.
 
+## Dashboard
+
+Open **Dashboard** from the title bar or with **⌥⌘0**. It groups ordinary tabs by project and shows both sides of each split. Search by tab or project name, choose the current workspace or all workspaces, and filter by session state or attention. Use Up and Down to select a pane, Enter to open it and Page Up or Page Down to change page. Clicking a preview opens that pane directly. Escape restores the previous context.
+
+Dashboard reads bounded samples of the current viewports while terminal sessions keep running. Keyboard input stays in Dashboard until a pane is selected. Resizing Dashboard leaves attached PTYs at their existing sizes until the workspace view returns.
+
 ## Closing terminals
 
 | Action | Result |
