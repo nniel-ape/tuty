@@ -29,10 +29,10 @@ Closing a window releases attachments. It leaves the application and its control
 
 ## Command palette
 
-The palette is a window-level search field available from any surface, including the workspace overlay. One query searches built-in actions, extension commands, user commands, workspaces and tabs across workspaces. For example, typing `build` can find a tab named Build in another project and a user command named Build release.
+The palette is a window-level search field available from any surface, including fullscreen tools. One query searches built-in actions, extension commands, user commands, workspaces and tabs across workspaces. For example, typing `build` can find a tab named Build in another project and a user command named Build release.
 
 - **Registry.** The app registers commands by stable ID with a display title, search aliases, availability in the current context and a handler. The palette, menus and keybindings invoke the same actions. Extensions contribute commands through the host.
-- **Navigation.** Derive live results from the workspace tree. Selecting a main tab activates its workspace and tab. Selecting an overlay tab also reveals its overlay. Resolve targets by ID and refresh stale results if a target disappears.
+- **Navigation.** Derive live results from the workspace tree. Selecting a tab activates its workspace and tab. Resolve targets by ID and refresh stale results if a target disappears.
 - **Execution.** Capture the originating workspace and focused surface before the search field takes focus. Recheck availability on invocation. Handle view actions locally and route server operations through the same requests as the CLI. Keep search text out of the shell.
 - **Customization.** Load [user commands](automation.md#user-commands) from trusted configuration. Give them the same search and keybinding support as built-ins.
 

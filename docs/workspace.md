@@ -9,8 +9,7 @@ Window
     │   ├── Build    [Terminal A | Terminal B]
     │   ├── Source   [Editor]
     │   └── Review   [Terminal C | Git]
-    └── Shared overlay
-        └── Tab strip  [Editor] [Git] [Terminal D]
+    └── Fullscreen tools
 ```
 
 ## Identity and placement
@@ -21,23 +20,23 @@ Workspaces, tabs, surfaces and sessions have stable IDs. A pane position is a lo
 
 Each main tab has a layout tree. A leaf holds a surface. A split stores direction, size ratio and two children. Expose one surface or two resizable side-by-side panes in v1. Reserve nested and vertical splits for later.
 
-## Shared overlay
+## Fullscreen tools
 
-One overlay belongs to each workspace and covers the content area beneath the title bar, including the sidebar. Its tab strip can show single panes and existing splits. Any surface can occupy a main tab, either pane or an overlay tab.
+A workspace has one list of tabs. Editor and Git each open as a fullscreen tool inside the window by default. The title bar shows the tool and a return button. Switching between fullscreen tools keeps the same return point.
 
-| Action | Result |
-| --- | --- |
-| Show overlay | Remember the focused main pane and focus the selected overlay tab |
-| Switch overlay tabs | Keep previous instances open, including dirty buffers |
-| Hide overlay | Return focus to the remembered pane or the active tab's remaining pane |
-| Switch main tabs | Hide the overlay and focus the selected main tab. Retain all overlay tabs |
-| Switch workspaces | Preserve the outgoing workspace's layout, active tabs and focus for return |
-| Drag a tab | Reorder it within its list, or drop it on **Move to Overlay** or **Move to Workspace** to move the entire tab within its own project. Both panes of a split keep their sessions and layout |
-| Move a surface | Reparent the existing instance and collapse an empty split or remove an empty tab |
+- Invoke the active fullscreen tool again or use the return button to restore the previous tab and pane.
+- Use **Move to Tab** or **Move to Split** in the title bar to place the live tool beside ordinary workspace surfaces. Use **Show Fullscreen** on a placed tool to move it back.
+- Invoking a tool placed in a tab or split focuses that instance. Moving it keeps the surface ID and live state.
+- Switching projects preserves each project's fullscreen context for the life of the window. Closing the window releases that presentation state.
+- Dragging a sidebar row reorders the entire tab within the project. Its split ratio and both surface bindings stay with it.
 
-Hiding and moving do not request closure. Explicit close goes through the surface's close handler. Allow users to save, discard or cancel when edits would be lost. Keep terminal termination distinct from GUI disconnection.
+## Scratch and Quick Terminal
 
-See [extensions](extensions.md) for lifecycle responsibilities and [automation](automation.md) for stable addressing.
+**⇧⌘J** opens Scratch Terminal above the current workspace view, including Editor and Git. Hide it with the same shortcut, **Command-W** or the panel button. Drag its top edge to resize it. **Terminate Scratch Terminal** stops the selected process using the usual session confirmation. **Move to Tab** gives its live surface and shell to the current workspace. The next Scratch invocation creates a new shell for that scope.
+
+Settings offers Application, Workspace and Tab scope. Workspace is the default. Changing the scope selects the corresponding session slot. When a project or tab closes, its Scratch session is detached and remains available through the session list. A hidden Scratch can reconnect to its live session when the app reopens.
+
+Quick Terminal uses a separate floating window and an independent application-wide session. Use **⌃⌥Space** while Tuty is running or select **Quick Terminal** in the command palette. Settings offers an alternate shortcut and a disabled option. Hiding the window releases its attachment and keeps the shell available.
 
 ## Closing terminals
 
@@ -46,7 +45,7 @@ See [extensions](extensions.md) for lifecycle responsibilities and [automation](
 | Click **×**, middle-click a tab or choose **Close Tab** | Remove the tab from the saved layout and stop its sessions, including both sides of a split |
 | Choose **Close Pane** in a split | Stop only the selected pane's session and expand the remaining pane |
 | Choose **Terminate Session…** | Stop the session and keep its last screen in place with a **Restart Shell** action |
-| Hide the overlay, switch tabs or close the window | Keep the tabs and their processes available |
+| Hide a fullscreen tool, switch tabs or close the window | Keep the tabs and their processes available |
 
 On macOS, the session owner checks the shell, its foreground process group, pending input and child processes. An idle interactive shell or an exited process can close immediately. A foreground command, a background job or an uncertain result opens a confirmation dialog. **Cancel** has initial focus. **Escape** also cancels. This check is a snapshot of local process activity. It cannot detect unsaved work inside a program or guarantee the state of remote jobs.
 
@@ -54,6 +53,6 @@ The workspace service validates the workspace, placement, surface IDs and bound 
 
 ## Reopen and restore
 
-When the window closes, its terminal attachments are released. Reopening the window reconnects to the saved workspace and live sessions. The split ratio, selected main and overlay tabs, and focused pane are stored by the workspace service.
+When the window closes, its terminal attachments are released. Reopening the window reconnects to the saved workspace and live sessions. The split ratio, selected tab, and focused pane are stored by the workspace service.
 
 Tuty checkpoints the terminal's current working directory. Reopening the app reconnects to live session owners and keeps their IDs. If a session is lost, its surface can start a new shell in the saved directory or the workspace root. The replacement gets a new session ID. A naturally exited session retains its final viewport for reading and copying. Earlier scrollback is available while its terminal owner is running. Closing the terminal releases the saved viewport.

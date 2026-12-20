@@ -6,7 +6,7 @@ Use [Zed](https://zed.dev/) as the reference for proportion, typography, density
 
 - Show a collapsible workspace tree in the left sidebar, with each workspace’s main tabs and compact activity indicators. Highlight the visible tab and reveal its branch when navigating across workspaces.
 - Keep the work area focused on content. Use a fine draggable divider between panes and a clear focus indicator.
-- Give the shared overlay its own visible tab strip and nearly all of the work area. Keep enough context visible to show where dismissing it will return.
+- Give fullscreen tools the workspace area beneath the title bar. Show a return button with the previous tab name.
 - Use restrained typography, small gaps and thin separators. Reserve accent colors for selection, focus and meaningful state changes. Pair important colors with text or icons.
 
 ## Shared components
@@ -15,30 +15,30 @@ Define tokens for surfaces, foregrounds, borders, accent and status colors, type
 
 ## Keyboard interaction
 
-Open the [Command Palette](architecture.md#command-palette) with a configurable shortcut. Show a compact floating search field above the current view, leaving the workspace overlay and its tabs intact.
+Open the [Command Palette](architecture.md#command-palette) with a configurable shortcut. Show a compact floating search field above the current view, preserving the active surface.
 
 Use fuzzy matching. Label results by kind, show workspace names for duplicate tab titles and display assigned shortcuts beside commands. Arrow keys move the selection without changing the workspace. Enter activates the selected result. Escape restores the original focus without sending keystrokes to the terminal.
 
-Support keyboard navigation across workspaces, main tabs, panes and overlay tabs. Route ordinary typing to the focused surface. Preserve terminal shortcuts unless an application binding explicitly handles them.
+Support keyboard navigation across workspaces, tabs and panes. Route ordinary typing to the focused surface. Preserve terminal shortcuts unless an application binding explicitly handles them.
 
-Review a crowded sidebar, long tab names, a narrow split, a dirty editor and a running agent together. Verify that focus remains obvious, inactive work stays quiet and dismissing the overlay returns keyboard input to the expected pane.
+Review a crowded sidebar, long tab names, a narrow split, a dirty editor and a running agent together. Verify that focus remains obvious, inactive work stays quiet and dismissing a fullscreen tool returns keyboard input to the expected pane.
 
 ## Window and settings
 
-The 32 px title bar combines native macOS window controls, workspace and tab names, the sidebar toggle, split controls and the workspace overlay. Double-clicking a draggable area performs the title bar action selected in macOS Desktop & Dock settings. Hover an icon for 500 ms to see its action and shortcut. Moving to another icon restarts the delay. Opening a menu clears the hint.
+The 32 px title bar combines native macOS window controls, workspace and tab names, the sidebar toggle, split controls and tool actions. Double-clicking a draggable area performs the title bar action selected in macOS Desktop & Dock settings. Hover an icon for 500 ms to see its action and shortcut. Moving to another icon restarts the delay. Opening a menu clears the hint.
 
 | Area | Interaction |
 | --- | --- |
 | Sidebar | Click the icon above the right edge of the workspace list or press **⌃⌘S**. Drag the divider to resize or pull it to the left edge to collapse. The icon follows the divider and the title aligns with the terminal’s first column, including its padding. When collapsed, the icon moves next to the window controls and the terminal spans the window. Reopening restores the previous width. Narrow windows temporarily hide the sidebar. |
-| New terminal | Use the **+** on a workspace row to add a tab there. The **+** at the bottom of the sidebar offers a new tab, a right split and an overlay terminal. **⌘T** adds a tab to the current workspace. |
+| New terminal | Use the **+** on a workspace row to add a tab there. The **+** at the bottom of the sidebar offers a new tab and a right split. **⌘T** adds a tab to the current workspace. |
 | Workspace and tab rows | Right-click for actions on the clicked row. Double-click the name to edit it. Enter saves and Escape cancels. **Use Terminal Title** resumes following a live title after a manual rename. |
 | Split | **⌘D** opens a right pane. The filled half of the title bar icon indicates the focused pane. Click it or press **⌥⌘↑** to switch sides. Drag the divider, press Escape to cancel a drag or double-click to balance the panes. |
-| Navigation | **⌥⌘←** and **⌥⌘→** cycle through tabs. **⌥⌘↓** changes workspace. **⇧⌘J** toggles the workspace overlay. Its tab picker also reaches names clipped by the window edge. |
+| Navigation | **⌥⌘←** and **⌥⌘→** cycle through tabs. **⌥⌘↓** changes workspace. |
 | Terminal | Double-click for a word, triple-click for a line or press **⌘A** to select visible text. Right-click for the local menu. When a program handles the mouse, hold Shift for local interaction. |
 
 During navigation, keep the grid at its final position. Guard the old input target immediately, delay visible progress on slow changes and restore focus once the new target is ready. See [closing terminals](workspace.md#closing-terminals) for close buttons, confirmation and restart behavior.
 
-**⌃Tab** opens a switcher for the current workspace's main tabs, or for its overlay tabs while the overlay is visible. **⌃⌘Tab** opens the workspace switcher. Both highlight the previous item first and cycle through recent items while Control is held. Add Shift to cycle backwards, release Control to switch, or press Escape to return to the original pane. Each window tracks its own recent visits. Workspaces reopen with their selected tab, overlay visibility and focused pane. With fewer than two choices, the shortcut follows normal key handling.
+**⌃Tab** opens a switcher for the current workspace's tabs. **⌃⌘Tab** opens the workspace switcher. Both highlight the previous item first and cycle through recent items while Control is held. Add Shift to cycle backwards, release Control to switch, or press Escape to return to the original pane. Each window tracks its own recent visits. Workspaces reopen with their selected tab and focused pane. With fewer than two choices, the shortcut follows normal key handling.
 
 **Tuty → Settings…** or **⌘,** opens a modal in the current window. **Done** or **Escape** returns focus to the current terminal. Changes apply immediately. **Reset to Defaults** resets all three sections.
 
@@ -48,7 +48,13 @@ During navigation, keep the grid at its final position. Guard the old input targ
 
 For private-use prompt icons missing from the selected terminal font, Tuty uses an installed Nerd Font when available. It prefers a fixed-width symbol face and keeps the selected font's terminal cell dimensions.
 
-Preferences are written atomically to `~/Library/Application Support/Tuty/settings.toml` under `[general]`, `[appearance]`, `[terminal]` and `[interface]`. The development build starts with fresh settings. It leaves the old `appearance.toml` untouched. Set `TUTY_SETTINGS` to isolate test settings.
+Preferences are written atomically to `~/Library/Application Support/Tuty/settings-v2.toml` under `[general]`, `[appearance]`, `[terminal]` and `[interface]`. The development build starts with fresh settings. It leaves the old `appearance.toml` untouched. Set `TUTY_SETTINGS` to isolate test settings.
+
+## Extension Bar
+
+The Extension Bar shows Editor and Git in compact slots. It starts along the bottom. Open Settings → Extension Bar to choose an edge, hide the bar, change each item's display and visibility, and move items between Leading, Trailing, Title Bar and Hidden. Drag rows to reorder them or use **Move Earlier**. **Restore Extension Bar Defaults** resets this layout.
+
+Click Editor to open its working view. Click Git to inspect the branch and approximate count of changed paths in a popover. **Open Git** reveals the working view and its full status. Escape or an outside click dismisses the popover. The command palette and tool shortcuts remain available with the bar hidden. Pinned items use compact buttons and move into the title bar overflow when the window narrows.
 
 ## Theme files
 

@@ -18,14 +18,14 @@ Record hardware, OS, dependency revisions, workloads, measurements and reproduct
 | 1 | [Terminal core](architecture.md) | Start a build, kill and reopen the GUI, verify the same process and current screen. Explicit termination ends the session |
 | 2 | [Workspaces](workspace.md) | Use two projects, resize splits, move a terminal through all placements and restore layout and focus. Reboot restores directories without claiming old processes survived |
 | 3 | [Automation](automation.md) | Script a layout and launch commands while the application runs with its windows closed. Observe hooks, statuses and events. Move a session and address it by its original ID |
-| 4 | [Native extensions](extensions.md) | Register a test crate and move its surface between a tab, both panes and the overlay without state loss. Check close cancellation |
+| 4 | [Native extensions](extensions.md) | Register a test crate and move its surface between a tab, both panes and fullscreen without state loss. Check close cancellation |
 | 5 | Editor | Navigate Rust and Go projects, search, inspect diagnostics, hover, jump to definitions and save edits after moving the view |
 | 6 | Git | Review changes and history, open a changed line, switch branches, stage, unstage and commit. Exercise fetch, pull and push against a disposable local remote |
 | 7 | Stabilization | Repeat stage 0 workloads, investigate regressions, test crash recovery, configuration and keyboard navigation, then install and launch a packaged macOS build |
 
 Exercise the [Command Palette](architecture.md#command-palette) in stages 2–4.
 
-- **2** — Find built-ins and switch between identically named tabs in different workspaces. Cancel from an overlay and verify focus returns without terminal input.
+- **2** — Find built-ins and switch between identically named tabs in different workspaces. Cancel a palette search and verify focus returns without terminal input.
 - **3** — Define a user command, run it from the palette and its shortcut, and verify both use the same project root.
 - **4** — Register an extension action and verify the host checks its availability before dispatch.
 

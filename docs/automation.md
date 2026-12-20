@@ -1,6 +1,6 @@
 # Automation
 
-The running Tuty application owns workspaces, control events and hooks. CLI commands can create a layout and run programs after the last window closes. Overlay presentation requires a connected workspace window. After Command-Q, use `tuty open` to restart the workspace API. Terminal helpers keep running across application exits.
+The running Tuty application owns workspaces, control events and hooks. CLI commands can create a layout and run programs after the last window closes. After Command-Q, use `tuty open` to restart the workspace API. Terminal helpers keep running across application exits.
 
 ## Script a layout
 
@@ -18,8 +18,7 @@ tuty session text "$build"
 tuty session type 'git status' --id "$shell" --enter
 tuty session status 'Working' --id "$shell"
 tuty session progress 50 --id "$shell"
-tuty terminal move overlay --surface <surface-id>
-tuty overlay show --workspace "$workspace"
+tuty terminal move right --surface <surface-id> --tab <tab-id>
 tuty events --json
 ```
 
