@@ -196,9 +196,15 @@ def main():
 
         def pick(query, *, text=False):
             command("key cmd-shift-f" if text else "key cmd-p")
-            until(lambda: command("find role:textinput within=project-editor")["elements"])
+            def fields():
+                return command("find role:textinput within=project-editor")["elements"]
+
+            until(lambda: any(element["focused"] for element in fields()))
             command("type delay=2 " + query)
-            until(lambda: shown("editor-match-0"))
+            try:
+                until(lambda: shown("editor-match-0"))
+            except AssertionError as error:
+                raise AssertionError((query, fields(), shown("editor-search-status"))) from error
             command("key enter")
 
         pick("An **example**", text=True)

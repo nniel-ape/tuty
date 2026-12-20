@@ -66,6 +66,8 @@ macro_rules! commands {
                 let context = match command {
                     Builtin::Settings => None,
                     Builtin::NewTab => Some("DefaultNewTab || StandaloneTerminal"),
+                    // Project search shares this chord with the editor input's Replace action.
+                    Builtin::SearchProject => Some("DefaultSearchProject || DefaultSearchProject > Input"),
                     _ => Some(command.default_context()),
                 };
                 cx.bind_keys([KeyBinding::new($key, native::$name, context)]);
