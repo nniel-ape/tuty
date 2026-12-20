@@ -1,5 +1,6 @@
 //! Native Git extension. Views own browsing state and commit drafts.
 mod changes;
+mod quick;
 pub mod repository;
 mod sections;
 mod view;
@@ -142,32 +143,6 @@ fn bar_status_reader() -> Option<tuty_extension::BarStatusReader> {
     }))
 }
 
-fn bar_popover(status: &tuty_extension::BarStatus, open: tuty_extension::BarAction) -> AnyElement {
-    use gpui_kit::component::{Sizable, button::Button};
-    div()
-        .id("git-bar-status")
-        .test_support()
-        .role(Role::Group)
-        .aria_label("Git status")
-        .w(px(236.))
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(div().text_sm().child(if status.detail.is_empty() {
-            "Git status unavailable".to_owned()
-        } else {
-            status.detail.clone()
-        }))
-        .child(
-            Button::new("open-git-from-bar")
-                .outline()
-                .small()
-                .label("Open Git")
-                .on_click(move |_, window, cx| open(window, cx)),
-        )
-        .into_any_element()
-}
-
 pub struct Git {
     project: PathBuf,
     focus: FocusHandle,
@@ -223,7 +198,7 @@ impl Extension for Git {
         label: "Git",
         icon: IconName::GitBranch,
         default_display: tuty_extension::BarDisplay::Status,
-        popover: Some(bar_popover),
+        popover: Some(quick::bar_popover),
         command: None,
         indicator: false,
         custom: None,

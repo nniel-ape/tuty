@@ -78,7 +78,7 @@ pub fn drain_writes(cx: &App) -> impl Future<Output = ()> + use<> {
     }
 }
 
-pub(super) fn observe(cx: &mut Context<Git>) {
+fn ensure_write_store(cx: &mut App) {
     if !cx.has_global::<Writes>() {
         cx.set_global(Writes::default());
         cx.bind_keys([
@@ -86,6 +86,10 @@ pub(super) fn observe(cx: &mut Context<Git>) {
             KeyBinding::new("escape", CancelCommit, Some("GitCommitForm")),
         ]);
     }
+}
+
+pub(super) fn observe(cx: &mut Context<Git>) {
+    ensure_write_store(cx);
     cx.observe_global::<Writes>(|view, cx| {
         if let Some(repo) = view.repo.clone()
             && publish(view, &repo, cx).is_some()
@@ -391,101 +395,154 @@ impl Git {
         next: Vec<super::changes::Key>,
         cx: &mut Context<Self>,
     ) {
-        let key = repo.common_dir.clone();
-        let root = repo.root.clone();
         let submitted_message = if matches!(operation, Operation::Commit(_)) {
             self.draft.as_ref().map(|draft| draft.read(cx))
         } else {
             None
         };
-        let (label, success) = match &operation {
-            Operation::Stage(stage) => (
-                "Staging…",
-                format!("File staged · {}", stage.path().display()),
-            ),
-            Operation::StageMany(stages) => {
-                ("Staging…", format!("Files staged · {}", stages.len()))
-            }
-            Operation::Unstage(change) => (
-                "Unstaging…",
-                format!("File unstaged · {}", change.path.display()),
-            ),
-            Operation::UnstageMany(changes) => {
-                ("Unstaging…", format!("Files unstaged · {}", changes.len()))
-            }
-            Operation::Commit(_) => ("Committing…", "Commit created".into()),
-            Operation::Fetch => ("Fetching…", "Fetch complete".into()),
-            Operation::Pull => ("Pulling…", "Pull complete".into()),
-            Operation::Push => ("Pushing…", "Push complete".into()),
-        };
-        let worker = match Worker::start() {
-            Ok(worker) => worker,
-            Err(error) => {
-                self.set_write_feedback(Some((true, format!("Start Git writer · {error:#}"))), cx);
-                return;
-            }
-        };
-        let (reply, result) = oneshot::channel();
-        if let Err(error) = worker.submit(async move {
-            let _ = reply.send(repo.apply(operation).await);
-        }) {
-            self.set_write_feedback(Some((true, error.to_string())), cx);
-            return;
-        }
-        let (done, completion) = watch::channel(());
-        cx.update_global::<Writes, _>(|writes, _| {
-            writes.busy.insert(
-                key.clone(),
-                ActiveWrite {
-                    done: completion,
-                    label,
-                },
-            );
-        });
-        self.set_write_feedback(None, cx);
-        cx.spawn(async move |view, cx| {
-            let result = result.await.unwrap_or_else(|_| {
-                Err(anyhow::anyhow!(
-                    "Git writer stopped. Check the repository before retrying."
-                ))
-            });
-            if submitted_message.is_some() && result.is_ok() {
+        let has_message = submitted_message.is_some();
+        let view = cx.weak_entity();
+        if let Err(error) = schedule_write(
+            repo,
+            operation,
+            submitted_message,
+            move |succeeded, cx| {
                 let _ = view.update(cx, |view, cx| {
-                    view.draft = None;
-                    view.draft_open = false;
-                    cx.notify();
-                });
-            }
-            let succeeded = result.is_ok();
-            if succeeded && !next.is_empty() {
-                let _ = view.update(cx, |view, _| view.change_list.next = next);
-            }
-            let feedback = match result {
-                Ok(()) => (false, success),
-                Err(error) => (true, format!("{error:#}")),
-            };
-            cx.update(|cx| {
-                cx.update_global::<Writes, _>(|writes, _| {
-                    writes.busy.remove(&key);
-                    if let Some(message) = submitted_message {
-                        if succeeded {
-                            writes.rejected_drafts.remove(&root);
-                        } else {
-                            writes.rejected_drafts.insert(root, message);
-                        }
+                    if succeeded && has_message {
+                        view.draft = None;
+                        view.draft_open = false;
+                        cx.notify();
                     }
-                    writes.revision += 1;
-                    writes.finished.insert(
-                        key,
-                        Completion {
-                            revision: writes.revision,
-                            feedback,
-                        },
-                    );
-                })
-            });
-            drop(done);
-        })
-        .detach();
+                    if succeeded && !next.is_empty() {
+                        view.change_list.next = next;
+                    }
+                });
+            },
+            cx,
+        ) {
+            self.set_write_feedback(Some((true, format!("{error:#}"))), cx);
+        } else {
+            self.set_write_feedback(None, cx);
+        }
     }
+}
+
+pub(super) fn observe_quick<T: 'static>(
+    cx: &mut Context<T>,
+    observe: impl FnMut(&mut T, &mut Context<T>) + 'static,
+) {
+    ensure_write_store(cx);
+    cx.observe_global::<Writes>(observe).detach();
+}
+
+pub(super) fn start_quick_write(
+    repo: std::sync::Arc<Repository>,
+    operation: Operation,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    schedule_write(repo, operation, None, |_, _| {}, cx)
+}
+
+pub(super) fn quick_feedback(repo: &Repository, cx: &App) -> Option<(bool, String)> {
+    let writes = cx.try_global::<Writes>()?;
+    writes
+        .finished
+        .get(&repo.common_dir)
+        .map(|result| result.feedback.clone())
+}
+
+pub(super) fn quick_busy(repo: &Repository, cx: &App) -> bool {
+    cx.try_global::<Writes>()
+        .is_some_and(|writes| writes.busy.contains_key(&repo.common_dir))
+}
+
+fn schedule_write(
+    repo: std::sync::Arc<Repository>,
+    operation: Operation,
+    submitted_message: Option<CommitText>,
+    complete: impl FnOnce(bool, &mut App) + 'static,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    ensure_write_store(cx);
+    let key = repo.common_dir.clone();
+    let root = repo.root.clone();
+    anyhow::ensure!(
+        !quick_busy(&repo, cx),
+        "Another Git operation is running in this repository."
+    );
+    let (label, success) = match &operation {
+        Operation::Stage(stage) => (
+            "Staging…",
+            format!("File staged · {}", stage.path().display()),
+        ),
+        Operation::StageMany(stages) => ("Staging…", format!("Files staged · {}", stages.len())),
+        Operation::Unstage(change) => (
+            "Unstaging…",
+            format!("File unstaged · {}", change.path.display()),
+        ),
+        Operation::UnstageMany(changes) => {
+            ("Unstaging…", format!("Files unstaged · {}", changes.len()))
+        }
+        Operation::Commit(_) => ("Committing…", "Commit created".into()),
+        Operation::Fetch => ("Fetching…", "Fetch complete".into()),
+        Operation::Pull => ("Pulling…", "Pull complete".into()),
+        Operation::Push => ("Pushing…", "Push complete".into()),
+        Operation::Switch(branch) => (
+            "Switching branches…",
+            format!("Switched to {}", branch.name),
+        ),
+    };
+    let worker = Worker::start().context("Start Git writer")?;
+    let (reply, result) = oneshot::channel();
+    worker.submit(async move {
+        let _ = reply.send(repo.apply(operation).await);
+    })?;
+    let (done, completion) = watch::channel(());
+    cx.update_global::<Writes, _>(|writes, _| {
+        writes.finished.remove(&key);
+        writes.busy.insert(
+            key.clone(),
+            ActiveWrite {
+                done: completion,
+                label,
+            },
+        );
+    });
+    cx.spawn(async move |cx| {
+        let result = result.await.unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "Git writer stopped. Check the repository before retrying."
+            ))
+        });
+        let succeeded = result.is_ok();
+        let feedback = match result {
+            Ok(()) => (false, success),
+            Err(error) => (true, format!("{error:#}")),
+        };
+        cx.update(|cx| {
+            complete(succeeded, cx);
+            cx.update_global::<Writes, _>(|writes, _| {
+                writes.busy.remove(&key);
+                if let Some(message) = submitted_message {
+                    if succeeded {
+                        writes.rejected_drafts.remove(&root);
+                    } else {
+                        writes.rejected_drafts.insert(root, message);
+                    }
+                }
+                writes.revision += 1;
+                writes.finished.insert(
+                    key,
+                    Completion {
+                        revision: writes.revision,
+                        feedback,
+                    },
+                );
+            })
+        });
+        drop(done);
+    })
+    .detach();
+    Ok(())
 }

@@ -400,8 +400,14 @@ impl WorkspaceView {
         let opened = if let Some(render) = item.registration().1.popover {
             let owner = cx.weak_entity();
             self.extension_popover(PopoverTrigger::Item(item), anchor, button, cx)
-                .content(move |_, _, cx| {
-                    render(&status, Self::popover_action(item, origin, &owner, cx))
+                .content(move |_, window, cx| {
+                    render(
+                        &status,
+                        Self::popover_action(item, origin, &owner, cx),
+                        Self::popover_workspace(item, origin, &owner),
+                        window,
+                        cx,
+                    )
                 })
                 .into_any_element()
         } else {
@@ -670,6 +676,44 @@ impl WorkspaceView {
         }
     }
 
+    fn popover_workspace(
+        item: ExtensionItem,
+        origin: Origin,
+        owner: &WeakEntity<Self>,
+    ) -> tuty_extension::BarWorkspace {
+        let owner = owner.clone();
+        Rc::new(move |cx| {
+            let view = owner.upgrade()?;
+            let view = view.read(cx);
+            let active = view.active()?;
+            let is_open = view.bar.popover.is_some_and(|(_, trigger)| match trigger {
+                PopoverTrigger::Item(open) => open == item,
+                PopoverTrigger::TitleOverflow | PopoverTrigger::BarOverflow => {
+                    view.bar.overflow_item == Some(item)
+                }
+            });
+            if !is_open
+                || !view.connected
+                || view.navigation.is_some()
+                || view.confirming
+                || Some(active.id) != origin.workspace
+                || view.bar_item_origin(item)
+                    != super::contributions::bar_origin(item.owner(), origin)
+                || !view.bar_item_enabled(item, cx)
+            {
+                return None;
+            }
+            Some(tuty_extension::BarWorkspaceState {
+                root: active.root.clone(),
+                drafts: view
+                    .extensions
+                    .values()
+                    .flat_map(|instance| instance.draft_paths(cx))
+                    .collect(),
+            })
+        })
+    }
+
     fn popover_action(
         item: ExtensionItem,
         origin: Origin,
@@ -778,7 +822,13 @@ impl WorkspaceView {
         self.extension_popover(trigger, anchor, button, cx)
             .content(move |_, window, cx| {
                 if let Some((item, render, status)) = &detail {
-                    return render(status, Self::popover_action(*item, origin, &owner, cx));
+                    return render(
+                        status,
+                        Self::popover_action(*item, origin, &owner, cx),
+                        Self::popover_workspace(*item, origin, &owner),
+                        window,
+                        cx,
+                    );
                 }
                 div()
                     .id("overflow-menu-scroll")

@@ -78,7 +78,13 @@ pub enum BarDisplay {
 }
 
 pub type BarAction = Rc<dyn Fn(&mut Window, &mut App)>;
-pub type BarPopover = fn(&BarStatus, BarAction) -> AnyElement;
+pub type BarWorkspace = Rc<dyn Fn(&App) -> Option<BarWorkspaceState>>;
+pub type BarPopover = fn(&BarStatus, BarAction, BarWorkspace, &mut Window, &mut App) -> AnyElement;
+
+pub struct BarWorkspaceState {
+    pub root: PathBuf,
+    pub drafts: Vec<PathBuf>,
+}
 pub type BarStatusReader = Box<dyn Fn(Option<PathBuf>, &App) -> Task<BarStatus>>;
 
 /// Stable presentation metadata. The host owns placement and visibility.

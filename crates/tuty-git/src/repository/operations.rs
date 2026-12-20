@@ -59,6 +59,12 @@ pub struct PushTarget {
     tracking: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct LocalBranch {
+    pub name: String,
+    oid: String,
+}
+
 #[derive(Debug)]
 pub enum Operation {
     Stage(Stage),
@@ -69,6 +75,7 @@ pub enum Operation {
     Fetch,
     Pull,
     Push,
+    Switch(LocalBranch),
 }
 
 pub(super) struct Upstream {
@@ -162,6 +169,29 @@ fn same_head(expected: &Head, current: &Head) -> Result<()> {
 }
 
 impl Repository {
+    pub async fn local_branches(&self) -> Result<Vec<LocalBranch>> {
+        let output = read(
+            &self.root,
+            [
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)",
+                "refs/heads/",
+            ],
+        )
+        .await?;
+        Ok(std::str::from_utf8(&output)?
+            .lines()
+            .filter_map(|line| {
+                let (reference, oid) = line.split_once('\0')?;
+                let name = reference.strip_prefix("refs/heads/")?;
+                Some(LocalBranch {
+                    name: name.into(),
+                    oid: oid.into(),
+                })
+            })
+            .collect())
+    }
+
     /// Apply one action from this snapshot. The application serializes its own
     /// writes. External Git processes can still change state after validation.
     pub async fn apply(&self, operation: Operation) -> Result<()> {
@@ -199,6 +229,44 @@ impl Repository {
                     "Staged changes changed. Review the refreshed index and try again."
                 );
                 run(&self.root, ["commit", "-m", &message], Mode::Write).await?;
+            }
+            Operation::Switch(branch) => {
+                ensure!(
+                    !changes.iter().any(|change| change.area == Area::Conflict),
+                    "Resolve conflicts before switching branches."
+                );
+                for marker in [
+                    "MERGE_HEAD",
+                    "CHERRY_PICK_HEAD",
+                    "REVERT_HEAD",
+                    "rebase-apply",
+                    "rebase-merge",
+                    "sequencer",
+                    "BISECT_START",
+                ] {
+                    ensure!(
+                        !self.git_dir.join(marker).try_exists()?,
+                        "Finish the current Git operation before switching branches."
+                    );
+                }
+                let reference = format!("refs/heads/{}", branch.name);
+                let current = read(&self.root, ["rev-parse", "--verify", &reference]).await?;
+                ensure!(
+                    std::str::from_utf8(&current)?.trim() == branch.oid,
+                    "The target branch changed. Reopen the branch list and try again."
+                );
+                run(
+                    &self.root,
+                    [
+                        "switch",
+                        "--no-guess",
+                        "--no-overwrite-ignore",
+                        "--",
+                        &branch.name,
+                    ],
+                    Mode::Write,
+                )
+                .await?;
             }
             Operation::Fetch => {
                 let remote = self

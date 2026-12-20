@@ -240,10 +240,78 @@ def main():
         command("click id:overflow-close-fullscreen-tool")
         until(lambda: not shown("project-editor"))
         command("resize 1000 700")
+
+        def git(path, *args):
+            return subprocess.check_output([
+                "git", "-C", path, "-c", "user.name=Tuty Test", "-c", "user.email=test@example.invalid",
+                "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", *args,
+            ], text=True, timeout=8).strip()
+
+        remote = root / "remote.git"
+        git(root, "init", "--bare", "--initial-branch=bar-fixture", str(remote))
+        git(project, "add", "--all")
+        git(project, "commit", "-m", "Popover fixture")
+        git(project, "branch", "topic")
+        git(project, "remote", "add", "origin", str(remote))
+        git(project, "push", "-u", "origin", "bar-fixture")
+        peer = root / "Peer"
+        git(root, "clone", str(remote), str(peer))
+        (peer / "notes.txt").write_text("Peer update\n")
+        git(peer, "commit", "-am", "Peer update")
+        git(peer, "push")
+
+        def operation(name):
+            until(lambda: any(element["visible"] and not element["disabled"]
+                              for element in shown("git-quick-" + name)))
+            command("click id:git-quick-" + name)
+            command("click id:git-quick-confirm")
+            until(lambda: any(name.title() + " complete" in element["label"]
+                              for element in shown("git-quick-result")))
+
+        command("click id:extension-bar-git")
+        operation("fetch")
+        operation("pull")
+        assert (project / "notes.txt").read_text() == "Peer update\n"
+        command("key escape")
+        (project / "notes.txt").write_text("Pushed from Popover\n")
+        git(project, "commit", "-am", "Popover push")
+        command("click id:extension-bar-git")
+        operation("push")
+        assert git(remote, "show", "bar-fixture:notes.txt") == "Pushed from Popover"
+
+        def switch_topic():
+            until(lambda: any(not element["disabled"] for element in shown("git-quick-branches")))
+            command("click id:git-quick-branches")
+            command("click id:git-quick-branch-topic")
+            command("click id:git-quick-confirm")
+
+        command("key escape")
+        command("key cmd-alt-e")
+        first("project-editor")
+        until(lambda: command('find label:"notes.txt" within=editor-files')["elements"])
+        command('click label:"notes.txt" within=editor-files')
+        until(lambda: any(element["focused"] and element["label"] == "notes.txt"
+                          for element in command("find role:multilinetextinput within=project-editor")["elements"]))
+        command("type draft")
+        command("click id:extension-bar-git")
+        switch_topic()
+        until(lambda: any("Save the open Editor drafts" in element["label"]
+                          for element in shown("git-quick-error")))
+        assert git(project, "branch", "--show-current") == "bar-fixture"
+        assert (project / "notes.txt").read_text() == "Pushed from Popover\n"
+        command("key escape")
+        command("key cmd-z")
+        command("key cmd-s")
+        command("key cmd-alt-e")
+        until(lambda: not shown("project-editor"))
+        command("click id:extension-bar-git")
+        switch_topic()
+        until(lambda: git(project, "branch", "--show-current") == "topic")
+        assert not shown("return-to-workspace")
         live = wire.request("list")["value"]
         assert any(info["id"] == terminal["session"]["id"]
                    and info["pid"] == terminal["session"]["pid"] for info in live)
-        print("Bar status, popover focus and PTY size, all positions, pinning and overflow passed.")
+        print("Bar status, popover focus, PTY size, pinning, overflow and local Git actions passed.")
     finally:
         if window:
             window.disconnect()

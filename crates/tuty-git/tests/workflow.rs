@@ -935,3 +935,59 @@ async fn bar_status_counts_nested_projects_without_running_the_worktree_monitor(
     assert!(summary.approximate);
     assert!(summary.detail.contains("about 1 changed path"));
 }
+
+#[tokio::test]
+async fn switch_local_branch_rechecks_the_target_and_protects_worktree_changes() {
+    use tuty_git::repository::Operation;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    setup(root);
+    let note = root.join("note.txt");
+    fs::write(&note, "base\n").unwrap();
+    git(root, &["add", "note.txt"]);
+    commit(root, "base");
+    git(root, &["switch", "-c", "topic"]);
+    fs::write(&note, "topic version\n").unwrap();
+    git(root, &["add", "note.txt"]);
+    commit(root, "Change note on topic");
+    git(root, &["switch", "main"]);
+    let repo = Repository::open(root).await.unwrap();
+    let topic = repo
+        .local_branches()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|branch| branch.name == "topic")
+        .unwrap();
+    fs::write(&note, "uncommitted\n").unwrap();
+    let error = repo
+        .apply(Operation::Switch(topic.clone()))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("would be overwritten"));
+    assert_eq!(fs::read_to_string(&note).unwrap(), "uncommitted\n");
+    assert_eq!(git(root, &["branch", "--show-current"]), "main");
+    git(root, &["restore", "note.txt"]);
+
+    let oid = git(root, &["rev-parse", "topic"]);
+    let tree = git(root, &["rev-parse", "topic^{tree}"]);
+    let moved = git(
+        root,
+        &["commit-tree", &tree, "-p", &oid, "-m", "advance topic"],
+    );
+    git(root, &["branch", "-f", "topic", &moved]);
+    let error = repo.apply(Operation::Switch(topic)).await.unwrap_err();
+    assert!(error.to_string().contains("target branch changed"));
+    assert_eq!(git(root, &["branch", "--show-current"]), "main");
+
+    let topic = repo
+        .local_branches()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|branch| branch.name == "topic")
+        .unwrap();
+    repo.apply(Operation::Switch(topic)).await.unwrap();
+    assert_eq!(git(root, &["branch", "--show-current"]), "topic");
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), moved);
+}

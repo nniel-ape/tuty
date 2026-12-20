@@ -151,6 +151,10 @@ impl Instance {
     pub fn title(&self, cx: &App) -> String {
         self.content.title(cx)
     }
+    pub fn draft_paths(&self, cx: &App) -> Vec<PathBuf> {
+        self.content.draft_paths(cx)
+    }
+
     pub fn bar_status(&self, cx: &App) -> tuty_extension::BarStatus {
         self.content.bar_status(cx)
     }

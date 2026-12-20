@@ -1,7 +1,7 @@
 //! Worktree snapshots and operations backed by the system Git.
 mod operations;
 mod parse;
-pub use operations::{Operation, PushTarget};
+pub use operations::{LocalBranch, Operation, PushTarget};
 mod process;
 mod stats;
 pub(crate) use stats::Counts;
