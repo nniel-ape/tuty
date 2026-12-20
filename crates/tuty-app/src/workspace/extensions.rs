@@ -618,10 +618,21 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active().is_none_or(|active| active.id != workspace)
+            || self.navigation.is_some()
+            || !self.connected
+            || (toggle && self.dashboard.is_some())
+        {
+            return;
+        }
         if let Some(registration) = EXTENSIONS
             .iter()
             .find(|registration| registration.key == key)
         {
+            if self.dismiss_dashboard(cx) {
+                self.restore_focus(window, cx);
+                cx.notify();
+            }
             (registration.invoke)(self, workspace, None, toggle, window, cx);
         }
     }

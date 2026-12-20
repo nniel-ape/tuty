@@ -140,6 +140,12 @@ impl Default for ExtensionBar {
 }
 
 impl ExtensionBar {
+    pub(super) fn fill_registered_preferences(&mut self) {
+        for item in ExtensionItem::all() {
+            self.item_mut(item);
+        }
+    }
+
     pub fn item(&self, item: ExtensionItem) -> ItemPreference {
         self.preferences
             .get(&item)

@@ -76,12 +76,23 @@ def main():
         until(lambda: not shown("git-bar-status"))
         assert first("return-to-workspace")
         assert shown("git") and not shown("terminal")
+        command("key cmd-alt-0")
+        first("workspace-dashboard")
+        command("click id:extension-bar-git")
+        first("git-bar-status")
+        command("click id:open-git-from-bar")
+        until(lambda: shown("git") and not shown("workspace-dashboard"))
         command("key cmd-alt-g")
         until(lambda: not shown("return-to-workspace"))
 
         command("click id:extension-bar-editor")
         until(lambda: shown("project-editor"))
         assert first("extension-bar")["bounds"]["y"] > 600
+        command("key cmd-alt-0")
+        first("workspace-dashboard")
+        command("click id:extension-bar-editor")
+        command("key escape")
+        until(lambda: shown("project-editor") and not shown("workspace-dashboard"))
         command("key cmd-alt-e")
         until(lambda: not shown("project-editor"))
 

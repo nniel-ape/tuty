@@ -129,9 +129,19 @@ impl Projects {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
 pub(crate) struct EnabledExtensions(pub BTreeMap<String, bool>);
+
+impl Default for EnabledExtensions {
+    fn default() -> Self {
+        Self(
+            crate::workspace::registered_extensions()
+                .map(|(id, _)| (id.into(), true))
+                .collect(),
+        )
+    }
+}
 
 pub(crate) fn enabled(
     appearance: &Appearance,

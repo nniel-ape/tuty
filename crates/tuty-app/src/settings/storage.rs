@@ -43,7 +43,19 @@ fn parse(source: &str) -> Result<Appearance> {
 pub(super) struct Edit(std::collections::BTreeMap<Vec<String>, Option<toml::Value>>);
 impl Edit {
     fn table(value: &Appearance) -> toml::Table {
-        toml::Table::try_from(value).expect("settings consist of serializable sections")
+        // A missing entry inherits the same defaults as an explicit entry. Diff
+        // and apply must agree on those defaults when another process writes first.
+        let mut value = value.clone();
+        value.extension_bar.fill_registered_preferences();
+        for (id, _) in crate::workspace::registered_extensions() {
+            value.extensions.0.entry(id.into()).or_insert(true);
+        }
+        for project in value.projects.overrides.values_mut() {
+            if let Some(panel) = &mut project.panel {
+                panel.fill_registered_preferences();
+            }
+        }
+        toml::Table::try_from(&value).expect("settings consist of serializable sections")
     }
 
     pub(super) fn between(previous: &Appearance, next: &Appearance, reset: bool) -> Self {
@@ -292,6 +304,49 @@ mod tests {
         let saved = load(&path).unwrap().extension_bar.item(ExtensionItem::Git);
         assert_eq!(saved.display, ItemDisplay::Text);
         assert_eq!(saved.location, ItemLocation::TitleBar);
+    }
+
+    #[test]
+    fn sparse_panel_profiles_merge_before_and_after_a_concurrent_item_edit() {
+        use super::super::extension_bar::{ExtensionItem, ItemDisplay, ItemLocation};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let editor_only = "[extension_bar.preferences.editor]\nlocation = 'leading'\ndisplay = 'icon'\nvisibility = 'always'\n";
+        let git_text = "[extension_bar.preferences.git]\nlocation = 'leading'\ndisplay = 'text'\nvisibility = 'always'\n";
+
+        for (in_memory, on_disk, expected) in [
+            ("", editor_only, ItemDisplay::Status),
+            (
+                editor_only,
+                &format!("{editor_only}{git_text}"),
+                ItemDisplay::Text,
+            ),
+        ] {
+            let before = super::parse(in_memory).unwrap();
+            let mut after = before.clone();
+            after.extension_bar.item_mut(ExtensionItem::Git).location = ItemLocation::Trailing;
+            fs::write(&path, on_disk).unwrap();
+            save(&path, &Edit::between(&before, &after, false)).unwrap();
+            let saved = load(&path).unwrap().extension_bar.item(ExtensionItem::Git);
+            assert_eq!(saved.location, ItemLocation::Trailing);
+            assert_eq!(saved.display, expected);
+        }
+    }
+
+    #[test]
+    fn reset_reenables_an_extension_disabled_by_a_concurrent_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let defaults = Appearance::default();
+        fs::write(
+            &path,
+            "[extensions]\ngit = false\n[terminal]\npadding = 17\n",
+        )
+        .unwrap();
+        save(&path, &Edit::between(&defaults, &defaults, true)).unwrap();
+        let saved = load(&path).unwrap();
+        assert_eq!(saved.extensions.0.get("git"), Some(&true));
+        assert_eq!(saved.terminal.padding, defaults.terminal.padding);
     }
 
     #[test]
