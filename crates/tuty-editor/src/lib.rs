@@ -1,4 +1,5 @@
 //! Native editor. Each open document owns its GPUI editing state for its whole lifetime.
+mod external;
 mod files;
 mod link;
 mod lsp;
@@ -61,6 +62,8 @@ struct Buffer {
     markdown: Option<Entity<TextViewState>>,
     dirty: bool,
     saving: bool,
+    saving_destination: Option<PathBuf>,
+    disk_issue: Option<external::DiskIssue>,
     _changes: Subscription,
     _cursor: Subscription,
 }
@@ -76,13 +79,33 @@ impl Buffer {
     }
 
     fn reload(&mut self, source: Source, window: &mut Window, cx: &mut Context<Editor>) {
-        self.input
-            .update(cx, |state, cx| state.set_value(source.text(), window, cx));
+        let text = source.text();
+        self.input.update(cx, |state, cx| {
+            let old = state.text().clone();
+            let selections = state.selections();
+            state.set_value(text.clone(), window, cx);
+            let new = state.text();
+            let restore = |offset| {
+                let mut position = old.offset_to_position(offset);
+                position.line = position.line.min(new.lines_len().saturating_sub(1) as u32);
+                new.position_to_offset(&position)
+            };
+            let selections = selections
+                .into_iter()
+                .map(|(range, reversed)| (restore(range.start)..restore(range.end), reversed))
+                .collect();
+            state.set_selections(selections, cx);
+        });
+        if let Some(preview) = &self.markdown {
+            preview.update(cx, |state, cx| state.set_text(&text, cx));
+        }
         self.saved = self.input.read(cx).text().clone();
         self.committed = self.saved.clone();
         self.line_history = LineHistory::default();
         self.endings = source.endings.clone();
         self.source = source;
+        self.dirty = false;
+        self.disk_issue = None;
         if let Some(binding) = &mut self.lsp {
             binding.change(&self.input, &self.committed, false, cx);
         }
@@ -146,6 +169,8 @@ pub struct Editor {
     active: Option<usize>,
     tabs: ScrollHandle,
     loading: Option<Task<()>>,
+    shown: bool,
+    check_disk: bool,
     error: Option<String>,
 }
 
@@ -222,7 +247,7 @@ impl Extension for Editor {
         },
     ];
 
-    fn new(root: PathBuf, _: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut editor = Self {
             root,
             focus: cx.focus_handle(),
@@ -232,9 +257,12 @@ impl Extension for Editor {
             active: None,
             tabs: ScrollHandle::new(),
             loading: None,
+            shown: true,
+            check_disk: true,
             error: None,
         };
         editor.refresh_tree(cx);
+        editor.observe_disk(window, cx);
         editor
     }
 
@@ -252,7 +280,9 @@ impl Extension for Editor {
     }
 
     fn visible(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.shown = shown;
         if shown {
+            self.check_disk = true;
             self.refresh_tree(cx);
         }
     }
@@ -402,6 +432,19 @@ impl Editor {
                 view.loading = None;
                 match loaded {
                     Ok((path, source)) => {
+                        if view
+                            .documents
+                            .iter()
+                            .filter_map(Document::buffer)
+                            .any(|buffer| buffer.saving_destination.as_ref() == Some(&path))
+                        {
+                            view.error = Some(
+                                "This file is being saved. Open it again after the save finishes."
+                                    .into(),
+                            );
+                            cx.notify();
+                            return;
+                        }
                         let index =
                             if let Some(i) = view.documents.iter().position(|d| d.path() == path) {
                                 // Never replace edits or a newer save made during the read.
@@ -498,6 +541,8 @@ impl Editor {
             input,
             dirty: false,
             saving: false,
+            saving_destination: None,
+            disk_issue: None,
             _changes: changes,
             _cursor: cursor,
         })));
@@ -567,11 +612,35 @@ impl Editor {
     }
 
     fn save(&mut self, id: EntityId, cx: &mut Context<Self>) -> Task<bool> {
+        self.save_to(id, None, cx)
+    }
+
+    fn save_to(
+        &mut self,
+        id: EntityId,
+        destination: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        if let Some(path) = &destination
+            && self.documents.iter().any(|doc| {
+                doc.path() == path
+                    || doc
+                        .buffer()
+                        .is_some_and(|b| b.saving_destination.as_ref() == Some(path))
+            })
+        {
+            self.error = Some(format!(
+                "{} is already open or being saved.",
+                path.display()
+            ));
+            cx.notify();
+            return Task::ready(false);
+        }
         let Some(buffer) = self
             .documents
             .iter_mut()
             .filter_map(Document::buffer_mut)
-            .find(|b| b.input.entity_id() == id && !b.saving)
+            .find(|b| b.input.entity_id() == id && !b.saving && !b.input.read(cx).is_composing())
         else {
             return Task::ready(false);
         };
@@ -581,11 +650,18 @@ impl Editor {
         let source = buffer.source.clone();
         let endings = buffer.endings.clone();
         buffer.saving = true;
+        buffer.saving_destination = destination.clone();
         self.error = None;
         cx.notify();
-        let task = cx
-            .background_executor()
-            .spawn(async move { source.save(data.to_string(), endings) });
+        let save_as = destination.is_some();
+        let root = self.root.clone();
+        let task = cx.background_executor().spawn(async move {
+            if let Some(path) = destination {
+                source.save_as(path, &root, data.to_string(), endings)
+            } else {
+                source.save(data.to_string(), endings)
+            }
+        });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             view.update(cx, |view, cx| {
@@ -598,18 +674,34 @@ impl Editor {
                     return false;
                 };
                 buffer.saving = false;
+                buffer.saving_destination = None;
                 buffer.line_history.finish_save(result.is_ok());
                 if let Some(binding) = &mut buffer.lsp {
-                    binding.finish_save(&buffer.input, &buffer.committed, result.is_ok(), cx);
+                    binding.finish_save(
+                        &buffer.input,
+                        &buffer.committed,
+                        result.is_ok() && !save_as,
+                        cx,
+                    );
                 }
                 let mut refresh_tree = false;
+                let mut rebind = None;
                 match result {
                     Ok(source) => {
-                        refresh_tree = source
-                            .path
-                            .file_name()
-                            .is_some_and(|name| name == ".gitignore");
+                        refresh_tree = save_as
+                            || source
+                                .path
+                                .file_name()
+                                .is_some_and(|name| name == ".gitignore");
+                        if save_as {
+                            buffer.input.update(cx, |state, cx| {
+                                state.set_highlighter(language(&source.path), cx)
+                            });
+                            buffer.markdown = None;
+                            rebind = Some((source.clone(), buffer.input.clone()));
+                        }
                         buffer.source = source;
+                        buffer.disk_issue = None;
                         buffer.saved = snapshot;
                         buffer.dirty = buffer.modified();
                         if !buffer.dirty {
@@ -617,6 +709,7 @@ impl Editor {
                         }
                     }
                     Err(error) => {
+                        view.check_disk = true;
                         view.error = Some(format!(
                             "Save {} failed · {error:#}",
                             name(&buffer.source.path)
@@ -624,6 +717,17 @@ impl Editor {
                     }
                 }
                 let saved = !buffer.dirty && view.error.is_none();
+                if let Some((source, input)) = rebind {
+                    let binding = view.attach_server(&source, &input, cx);
+                    if let Some(buffer) = view
+                        .documents
+                        .iter_mut()
+                        .filter_map(Document::buffer_mut)
+                        .find(|b| b.input == input)
+                    {
+                        buffer.lsp = binding;
+                    }
+                }
                 if refresh_tree {
                     view.refresh_tree(cx);
                 }
@@ -885,6 +989,9 @@ impl Render for Editor {
                             .into_any_element()
                     },
                 ))
+                .when(buffer.disk_issue.is_some(), |view| {
+                    view.child(self.disk_issue_bar(buffer, cx))
+                })
                 .children(
                     buffer
                         .lsp
@@ -1027,6 +1134,66 @@ mod tests {
         Replace,
         Clear,
         ClearAndSave,
+    }
+
+    #[gpui_kit::test]
+    fn save_as_rejects_the_path_of_an_open_document_removed_from_disk(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first.txt");
+        let second = root.path().join("second.txt");
+        std::fs::write(&first, "first").unwrap();
+        std::fs::write(&second, "second").unwrap();
+        let mut editor = None;
+        cx.add_window(|window, cx| {
+            let view = cx.new(|cx| Editor::new(root.path().into(), window, cx));
+            view.update(cx, |view, cx| {
+                for path in [&first, &second] {
+                    view.add(Source::read(path.clone(), root.path()).unwrap(), window, cx);
+                }
+            });
+            editor = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        std::fs::remove_file(&second).unwrap();
+        let editor = editor.unwrap();
+        cx.update(|cx| {
+            editor.update(cx, |view, cx| {
+                let id = view.documents[0].id();
+                view.save_to(id, Some(second.clone()), cx).detach();
+                assert!(view.error.as_ref().unwrap().contains("already open"));
+            })
+        });
+        cx.run_until_parked();
+        assert!(!second.exists());
+        cx.update(|cx| {
+            let view = editor.read(cx);
+            assert_eq!(view.documents[0].path(), first);
+            assert_eq!(view.documents[1].path(), second);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reloading_an_open_markdown_preview_updates_its_rendered_text(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("notes.md");
+        std::fs::write(&path, "# Before").unwrap();
+        cx.add_window(|window, cx| {
+            let view = cx.new(|cx| Editor::new(root.path().into(), window, cx));
+            view.update(cx, |view, cx| {
+                let index = view.add(Source::read(path.clone(), root.path()).unwrap(), window, cx);
+                view.select(index, None, window, cx);
+                view.toggle_markdown(window, cx);
+                let buffer = view.current_mut().unwrap();
+                let preview = buffer.markdown.clone().unwrap();
+                std::fs::write(&path, "# After").unwrap();
+                buffer.reload(buffer.source.read_current().unwrap(), window, cx);
+                assert_eq!(buffer.markdown.as_ref(), Some(&preview));
+                assert_eq!(preview.read(cx).rendered_text().as_str(), "After\n");
+            });
+            Root::new(view, window, cx)
+        });
     }
 
     #[gpui_kit::test]

@@ -335,11 +335,11 @@ async fn commit_uses_the_index_and_rejects_stale_staged_contents() {
     commit(root, "Initial");
     fs::write(root.join("note"), "staged once\n").unwrap();
     let repo = Repository::open(root).await.unwrap();
-    repo.apply(Operation::Stage(
-        file(&repo, Area::Worktree, "note").clone(),
-    ))
-    .await
-    .unwrap();
+    let stage = repo
+        .prepare_stage(file(&repo, Area::Worktree, "note"))
+        .await
+        .unwrap();
+    repo.apply(Operation::Stage(stage)).await.unwrap();
     let repo = Repository::open(root).await.unwrap();
     fs::write(root.join("note"), "staged twice\n").unwrap();
     git(root, &["add", "note"]);
@@ -363,6 +363,49 @@ async fn commit_uses_the_index_and_rejects_stale_staged_contents() {
 }
 
 #[tokio::test]
+async fn stage_rejects_changed_contents_with_the_same_path_and_status() {
+    use tuty_git::repository::Operation;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root);
+    fs::write(root.join("tracked"), b"original").unwrap();
+    git(root, &["add", "tracked"]);
+    commit(root, "Initial");
+
+    fs::write(root.join("tracked"), b"reviewed").unwrap();
+    fs::write(root.join("binary"), b"\0a").unwrap();
+    let repo = Repository::open(root).await.unwrap();
+
+    let tracked = repo
+        .prepare_stage(file(&repo, Area::Worktree, "tracked"))
+        .await
+        .unwrap();
+    let binary = repo
+        .prepare_stage(file(&repo, Area::Worktree, "binary"))
+        .await
+        .unwrap();
+    fs::write(root.join("tracked"), b"external").unwrap();
+    fs::write(root.join("binary"), b"\0b").unwrap();
+    for stage in [tracked, binary] {
+        let error = repo.apply(Operation::Stage(stage)).await.unwrap_err();
+        assert!(error.to_string().contains("changed on disk"), "{error:#}");
+    }
+    assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(git(root, &["show", ":tracked"]), "original");
+
+    let repo = Repository::open(root).await.unwrap();
+    for path in ["tracked", "binary"] {
+        let stage = repo
+            .prepare_stage(file(&repo, Area::Worktree, path))
+            .await
+            .unwrap();
+        repo.apply(Operation::Stage(stage)).await.unwrap();
+    }
+    assert_eq!(git(root, &["show", ":tracked"]), "external");
+    assert_eq!(git(root, &["show", ":binary"]), "\0b");
+}
+
+#[tokio::test]
 async fn unstage_rename_and_stage_file_to_directory_only_touch_selected_entries() {
     use tuty_git::repository::Operation;
     let dir = tempfile::tempdir().unwrap();
@@ -382,9 +425,11 @@ async fn unstage_rename_and_stage_file_to_directory_only_touch_selected_entries(
     fs::create_dir(root.join("old")).unwrap();
     fs::write(root.join("old/child"), "keep unstaged\n").unwrap();
     let repo = Repository::open(root).await.unwrap();
-    repo.apply(Operation::Stage(file(&repo, Area::Worktree, "old").clone()))
+    let stage = repo
+        .prepare_stage(file(&repo, Area::Worktree, "old"))
         .await
         .unwrap();
+    repo.apply(Operation::Stage(stage)).await.unwrap();
     assert_eq!(git(root, &["diff", "--cached", "--name-status"]), "D\told");
     assert_eq!(
         git(root, &["ls-files", "--others", "--exclude-standard"]),
@@ -484,7 +529,6 @@ async fn pull_protects_ignored_files_and_push_updates_only_the_configured_branch
 
 #[tokio::test]
 async fn staging_an_embedded_repository_reports_its_limitation() {
-    use tuty_git::repository::Operation;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     setup(root);
@@ -496,10 +540,7 @@ async fn staging_an_embedded_repository_reports_its_limitation() {
     commit(&nested, "Nested");
     let repo = Repository::open(root).await.unwrap();
     let change = file(&repo, Area::Worktree, "inner");
-    let error = repo
-        .apply(Operation::Stage(change.clone()))
-        .await
-        .unwrap_err();
+    let error = repo.prepare_stage(change).await.unwrap_err();
     assert!(
         error.to_string().contains("embedded repository"),
         "{error:#}"

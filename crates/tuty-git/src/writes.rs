@@ -1,11 +1,12 @@
 //! Coordinate accepted writes across views in the application.
 use super::{
     Area, Git, Request, Worker,
-    repository::{Operation, Repository, write_stamp},
+    repository::{Operation, Repository},
 };
 use gpui_kit::{component::input::InputState, *};
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 use tokio::sync::{oneshot, watch};
+use tuty_extension::watch::{Changes, RecursiveMode};
 
 #[derive(Default)]
 struct Writes {
@@ -49,32 +50,56 @@ pub(super) fn observe(cx: &mut Context<Git>) {
     })
     .detach();
     cx.spawn(async move |view, cx| {
+        let mut roots = Vec::new();
+        let mut watcher = None;
+        let mut refresh = false;
+        let mut retry = std::time::Instant::now();
         loop {
             cx.background_executor()
                 .timer(Duration::from_millis(500))
                 .await;
-            let Ok(repo) = view.update(cx, |view, _| {
-                view.repo
-                    .clone()
-                    .filter(|_| view.shown && !view.loading(Request::Refresh))
+            let Ok(watch_roots) = view.update(cx, |view, _| {
+                if !view.shown {
+                    return None;
+                }
+                let mut roots = Vec::<(PathBuf, RecursiveMode)>::new();
+                if let Some(repo) = &view.repo {
+                    for path in [&repo.root, &repo.common_dir, &repo.git_dir] {
+                        if !roots.iter().any(|(root, _)| path.starts_with(root)) {
+                            roots.push((path.clone(), RecursiveMode::Recursive));
+                        }
+                    }
+                } else {
+                    roots.push((view.project.clone(), RecursiveMode::NonRecursive));
+                }
+                Some(roots)
             }) else {
                 break;
             };
-            let Some(repo) = repo else { continue };
-            let directory = repo.common_dir.clone();
-            let stamp = cx
-                .background_executor()
-                .spawn(async move { write_stamp(&directory) })
-                .await;
-            if stamp != repo.write_stamp {
+            let Some(watch_roots) = watch_roots else {
+                continue;
+            };
+            if roots != watch_roots
+                || watcher.is_none() && retry.elapsed() >= Duration::from_secs(3)
+            {
+                roots = watch_roots;
+                let watch_roots = roots.clone();
+                let previous = watcher.take();
+                watcher = cx
+                    .background_executor()
+                    .spawn(async move {
+                        drop(previous);
+                        Changes::new(&watch_roots, |path| !path.ends_with(".DS_Store")).ok()
+                    })
+                    .await;
+                refresh = true;
+                retry = std::time::Instant::now();
+            }
+            refresh |= watcher.as_ref().is_some_and(Changes::take_changed);
+            if refresh {
                 let _ = view.update(cx, |view, cx| {
-                    if view.shown
-                        && view
-                            .repo
-                            .as_ref()
-                            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &repo))
-                        && !view.loading(Request::Refresh)
-                    {
+                    if view.shown && view.pending.is_none() && !view.writing(cx) {
+                        refresh = false;
                         view.refresh(cx);
                     }
                 });
@@ -112,9 +137,7 @@ impl Git {
             return false;
         }
         match command {
-            "git-stage" => self
-                .current()
-                .is_some_and(|file| file.area == Area::Worktree),
+            "git-stage" => self.stage.is_some(),
             "git-unstage" => self.current().is_some_and(|file| file.area == Area::Index),
             "git-commit" => {
                 repo.changes.iter().any(|file| file.area == Area::Index)
@@ -154,14 +177,14 @@ impl Git {
                 });
                 cx.focus_view(draft, window);
             }
-            "git-stage" | "git-unstage" => {
+            "git-stage" => {
+                if let Some(stage) = self.stage.clone() {
+                    self.write(Operation::Stage(stage), cx);
+                }
+            }
+            "git-unstage" => {
                 if let Some(file) = self.current().cloned() {
-                    let operation = if command == "git-stage" {
-                        Operation::Stage(file)
-                    } else {
-                        Operation::Unstage(file)
-                    };
-                    self.write(operation, cx);
+                    self.write(Operation::Unstage(file), cx);
                 }
             }
             "git-pull" => self.write(Operation::Pull, cx),

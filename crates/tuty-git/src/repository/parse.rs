@@ -101,16 +101,12 @@ pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
                         None
                     },
                     kind: char::from(code),
-                    index: if area == Area::Index {
-                        Some(IndexEntry {
-                            head_mode: std::str::from_utf8(row[3])?.into(),
-                            index_mode: std::str::from_utf8(row[4])?.into(),
-                            head_oid: oid(row[6])?,
-                            index_oid: oid(row[7])?,
-                        })
-                    } else {
-                        None
-                    },
+                    index: Some(IndexEntry {
+                        head_mode: std::str::from_utf8(row[3])?.into(),
+                        index_mode: std::str::from_utf8(row[4])?.into(),
+                        head_oid: oid(row[6])?,
+                        index_oid: oid(row[7])?,
+                    }),
                     area,
                 });
             }

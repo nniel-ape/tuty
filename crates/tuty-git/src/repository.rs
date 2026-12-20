@@ -1,9 +1,9 @@
 //! Worktree snapshots and operations backed by the system Git.
 mod operations;
 mod parse;
-pub(crate) use operations::write_stamp;
 pub use operations::{Operation, PushTarget};
 mod process;
+mod worktree;
 use anyhow::{Context, Result, ensure};
 use gpui_kit::component::diff::{DiffFile, DiffSide};
 use process::{Mode, read, run};
@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tuty_extension::FileLocation;
+pub use worktree::Stage;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Head {
@@ -86,7 +87,7 @@ pub struct Repository {
     pub head: Head,
     pub changes: Vec<Change>,
     pub common_dir: PathBuf,
-    pub(crate) write_stamp: Option<std::time::SystemTime>,
+    pub(crate) git_dir: PathBuf,
     pub push_target: Option<PushTarget>,
 }
 
@@ -108,6 +109,40 @@ async fn status(root: &Path) -> Result<(Head, Vec<Change>)> {
 }
 
 impl Repository {
+    /// Capture the exact worktree version before showing a preview or offering Stage.
+    pub async fn prepare_stage(&self, change: &Change) -> Result<Stage> {
+        ensure!(
+            change.area == Area::Worktree && self.changes.contains(change),
+            "Expected an unstaged change"
+        );
+        ensure!(
+            !change.path.as_os_str().as_encoded_bytes().ends_with(b"/"),
+            "Stage this embedded repository from Lazygit or Git."
+        );
+        let versions = worktree::versions(&self.root, std::slice::from_ref(change)).await?;
+        ensure!(
+            versions.contains_key(&change.path)
+                && change
+                    .original
+                    .as_ref()
+                    .is_none_or(|path| versions.contains_key(path)),
+            "Could not read the worktree file. Refresh Git and try again."
+        );
+        Ok(Stage {
+            change: change.clone(),
+            versions,
+        })
+    }
+
+    pub(crate) async fn verify_stage(&self, stage: &Stage) -> Result<()> {
+        let current = worktree::versions(&self.root, std::slice::from_ref(&stage.change)).await?;
+        ensure!(
+            current == stage.versions,
+            "The worktree file changed on disk. Review the refreshed changes and try again."
+        );
+        Ok(())
+    }
+
     /// Resolve the enclosing worktree, including a linked worktree or a
     /// project opened below the repository root.
     pub async fn open(project: &Path) -> Result<Self> {
@@ -126,13 +161,16 @@ impl Repository {
         ))
         .canonicalize()
         .context("Resolve Git common directory")?;
-        let write_stamp = write_stamp(&common_dir);
+        let git_dir = read(&root, ["rev-parse", "--absolute-git-dir"]).await?;
+        let git_dir = PathBuf::from(OsStr::from_bytes(
+            git_dir.strip_suffix(b"\n").unwrap_or(&git_dir),
+        ));
         let (head, changes) = status(&root).await?;
         let target = operations::target(&root, &head).await?;
         Ok(Self {
             root,
             common_dir,
-            write_stamp,
+            git_dir,
             push_target: target,
             head,
             changes,

@@ -1,6 +1,6 @@
 //! Apply explicit operations to the standard Git index and worktree.
 use super::process::{Mode, read, run};
-use super::{Area, Change, Head, Repository, status};
+use super::{Area, Change, Head, Repository, Stage, status};
 use anyhow::{Context, Result, bail, ensure};
 use nix::{
     errno::Errno,
@@ -8,20 +8,13 @@ use nix::{
 };
 use std::{
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
     path::Path,
     time::SystemTime,
 };
 
 const WRITE_LOCK: &str = "tuty-write.lock";
-
-pub(crate) fn write_stamp(common_dir: &Path) -> Option<SystemTime> {
-    fs::symlink_metadata(common_dir.join(WRITE_LOCK))
-        .ok()?
-        .modified()
-        .ok()
-}
 
 struct WriteLease(Flock<File>);
 
@@ -67,7 +60,7 @@ pub struct PushTarget {
 
 #[derive(Debug)]
 pub enum Operation {
-    Stage(Change),
+    Stage(Stage),
     Unstage(Change),
     Commit(String),
     Pull,
@@ -126,16 +119,13 @@ impl Repository {
         let (head, changes) = status(&self.root).await?;
         same_head(&self.head, &head)?;
         match operation {
-            Operation::Stage(change) => {
+            Operation::Stage(stage) => {
+                let change = &stage.change;
                 ensure!(
-                    change.area == Area::Worktree && changes.contains(&change),
+                    change.area == Area::Worktree && changes.contains(change),
                     "The selected unstaged change is no longer available."
                 );
-                // Status lists an untracked embedded repository with a trailing slash.
-                ensure!(
-                    !change.path.as_os_str().as_encoded_bytes().ends_with(b"/"),
-                    "Stage this embedded repository from Lazygit or Git."
-                );
+                self.verify_stage(&stage).await?;
                 let mut args = vec!["update-index".into(), "--add".into(), "--remove".into()];
                 if change.kind == 'D' {
                     args.push("--force-remove".into());

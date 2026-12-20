@@ -160,7 +160,7 @@ async fn check_ignore(root: &Path, input: &[u8]) -> Option<Vec<u8>> {
 pub(super) struct Project {
     pub show_tree: Option<bool>,
     rows: Vec<Entry>,
-    expanded: HashSet<PathBuf>,
+    pub(super) expanded: HashSet<PathBuf>,
     tree_task: Option<Task<()>>,
     pub picker: Option<Picker>,
 }

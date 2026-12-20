@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 gpui-kit.workspace = true
+notify.workspace = true

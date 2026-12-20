@@ -86,11 +86,28 @@ def main():
         editor = next(s["id"] for s in tree()["surfaces"] if s.get("extension"))
         assert workspace()["overlay_visible"]
         screenshot("editor")
+        previous = source.read_text()
+        replacement = project / "external"
+        replacement.write_text(previous.replace("Hello, world!", "Hello from disk!"))
+        replacement.replace(source)
+        until(lambda: any(e["focused"] and "Hello from disk!" in (e["value"] or "") for e in inputs()))
+        assert not shown("editor-disk-issue")
         command("key cmd-down")
         command("type delay=2 // draft")
         command("key shift-left shift-left")
         original = source.read_text()
         assert "draft" not in original
+        replacement.write_text(previous)
+        replacement.replace(source)
+        until(lambda: shown("editor-disk-issue"))
+        assert any("draft" in (e["value"] or "") for e in inputs())
+        command("key cmd-s")
+        until(lambda: shown("editor-error"))
+        assert source.read_text() == previous
+        replacement.write_text(original)
+        replacement.replace(source)
+        until(lambda: not shown("editor-disk-issue"))
+        print("Atomic replacement reloaded a clean editor and protected unsaved edits from a conflicting save.")
 
         def move(placement):
             layout("move", surface=editor, placement=placement)

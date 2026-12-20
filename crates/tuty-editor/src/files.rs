@@ -272,8 +272,22 @@ impl Source {
             .replace("\r\n", "\n")
     }
 
-    /// Keep the previous snapshot on failure so a retry still checks for conflicts.
-    pub fn save(&self, text: String, endings: Endings) -> Result<Self> {
+    pub(super) fn reread(&self) -> Result<Option<Self>> {
+        let current = self.read_current()?;
+        Ok((current.original != self.original).then_some(current))
+    }
+
+    pub(super) fn read_current(&self) -> Result<Self> {
+        let original = read_text(&self.path)?;
+        Ok(Self {
+            path: self.path.clone(),
+            endings: Endings::read(&original),
+            project: self.project.clone(),
+            original: original.into(),
+        })
+    }
+
+    pub(super) fn encode_draft(&self, text: String, endings: &Endings) -> Result<String> {
         let mut text = endings.encode(text)?;
         if self.original.starts_with('\u{feff}') {
             text.insert(0, '\u{feff}');
@@ -282,6 +296,35 @@ impl Source {
             text.len() as u64 <= MAX_TEXT,
             "File exceeds the 32 MiB editing limit"
         );
+        Ok(text)
+    }
+
+    pub(super) fn save_as(
+        &self,
+        path: PathBuf,
+        workspace: &Path,
+        text: String,
+        endings: Endings,
+    ) -> Result<Self> {
+        let text = self.encode_draft(text, &endings)?;
+        let parent = path.parent().context("Missing parent directory")?;
+        let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+        pending.write_all(text.as_bytes())?;
+        pending.as_file().sync_all()?;
+        pending
+            .persist_noclobber(&path)
+            .context("Create a new document")?;
+        Ok(Self {
+            project: super::lsp::Project::discover(&path, workspace),
+            path,
+            endings,
+            original: text.into(),
+        })
+    }
+
+    /// Keep the previous snapshot on failure so a retry still checks for conflicts.
+    pub fn save(&self, text: String, endings: Endings) -> Result<Self> {
+        let text = self.encode_draft(text, &endings)?;
         let parent = self.path.parent().context("Missing parent directory")?;
         let meta = fs::symlink_metadata(&self.path)?;
         ensure!(
@@ -471,5 +514,30 @@ mod tests {
         assert!(saved.save("stale".into(), saved.endings.clone()).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "other changes");
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn save_as_preserves_draft_bytes_and_never_replaces_an_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.txt");
+        fs::write(&path, "\u{feff}initial\r\n").unwrap();
+        let source = Source::read(path.clone(), dir.path()).unwrap();
+        fs::write(&path, "edited elsewhere").unwrap();
+        let destination = dir.path().join("copy.txt");
+        let save_as = |text: &str| {
+            source.save_as(destination.clone(), dir.path(), text.into(), Endings::Crlf)
+        };
+        let copied = save_as("draft\n").unwrap();
+        assert_eq!(copied.path, destination);
+        assert_eq!(
+            fs::read_to_string(&destination).unwrap(),
+            "\u{feff}draft\r\n"
+        );
+        assert!(save_as("other draft\n").is_err());
+        assert_eq!(
+            fs::read_to_string(&destination).unwrap(),
+            "\u{feff}draft\r\n"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "edited elsewhere");
     }
 }

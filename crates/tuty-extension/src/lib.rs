@@ -2,6 +2,8 @@
 use gpui_kit::{assets::IconName, *};
 use std::path::PathBuf;
 
+pub mod watch;
+
 /// Coordinates from terminal output and diffs are one-based. With no position,
 /// an already open file should keep its selection.
 #[derive(Clone, Debug)]

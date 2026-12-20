@@ -114,6 +114,7 @@ pub struct Git {
     selected: Option<usize>,
     files: UniformListScrollHandle,
     diff: Option<Entity<DiffState>>,
+    stage: Option<repository::Stage>,
     mode: DiffMode,
     full: bool,
     wrap: bool,
@@ -227,6 +228,7 @@ impl Extension for Git {
             selected: None,
             files: UniformListScrollHandle::new(),
             diff: None,
+            stage: None,
             mode: DiffMode::Unified,
             full: false,
             wrap: false,
@@ -534,6 +536,7 @@ impl Git {
     }
 
     fn load_patch(&mut self, cx: &mut Context<Self>) {
+        self.stage = None;
         // The refresh callback selects the next file with the latest display
         // settings. Do not supersede it with a patch for the previous list.
         if self.loading(Request::Refresh) {
@@ -555,19 +558,37 @@ impl Git {
         self.request(
             Request::Patch,
             async move {
-                let files = repo.patch(&change, full).await?;
-                let same = previous.is_some_and(|old| same_patch(&old, &files));
-                Ok((files, same))
+                let stage = if change.area == Area::Worktree {
+                    repo.prepare_stage(&change).await.ok()
+                } else {
+                    None
+                };
+                let preview = repo.patch(&change, full).await;
+                if let Some(stage) = &stage {
+                    repo.verify_stage(stage).await?;
+                }
+                let preview = preview.map(|files| {
+                    let same = previous.is_some_and(|old| same_patch(&old, &files));
+                    (files, same)
+                });
+                Ok((preview, stage))
             },
-            |view, (files, same), cx| {
-                if files.is_empty() {
-                    view.diff = None;
-                } else if !same {
-                    view.diff = Some(cx.new(|cx| {
-                        DiffState::new(files, cx)
-                            .with_mode(view.mode)
-                            .with_context_lines(if view.full { None } else { Some(6) })
-                    }));
+            |view, (preview, stage), cx| {
+                view.stage = stage;
+                match preview {
+                    Err(error) => {
+                        view.diff = None;
+                        view.error = Some(format!("{error:#}"));
+                    }
+                    Ok((files, _)) if files.is_empty() => view.diff = None,
+                    Ok((files, false)) => {
+                        view.diff = Some(cx.new(|cx| {
+                            DiffState::new(files, cx)
+                                .with_mode(view.mode)
+                                .with_context_lines(if view.full { None } else { Some(6) })
+                        }));
+                    }
+                    Ok((_, true)) => {}
                 }
             },
             cx,

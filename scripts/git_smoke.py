@@ -174,6 +174,35 @@ def native_write_workflow(root, wire, window):
     until(lambda: shown(f"pane-{shell}") and shown("terminal") and not shown("switching-terminal"))
     command("key cmd-alt-g")
     until(lambda: shown("git-path") and shown("git-path")[0]["label"] == "notes" and not shown("git-loading"))
+    external = project / "outside.txt"
+    external.write_text("preview line\n" * 50_001)
+    until(lambda: any(row["label"].endswith("outside.txt") for row in shown("git-file-1"))
+          and not shown("git-loading"))
+    command("click id:git-file-1")
+    until(lambda: any("50,000 lines" in row["label"] for row in shown("git-error")))
+    assert not shown("git-diff")
+
+    status_gate = root / "status"
+    status_waiting = root / "status.waiting"
+    status_waiting.unlink(missing_ok=True)
+    status_gate.touch()
+    try:
+        command("click id:git-stage")
+        until(status_waiting.exists)
+        external.write_text("changed line\n" * 50_001)
+    finally:
+        status_gate.unlink(missing_ok=True)
+    until(lambda: result("changed on disk"))
+    assert git(project, "diff", "--cached", "--name-only") == ""
+    command("click id:git-stage")
+    until(lambda: result("File staged"))
+    assert git(project, "diff", "--cached", "--name-only") == "outside.txt"
+    assert git(project, "show", ":outside.txt").startswith("changed line\n")
+    print("Stage rejected a stale file beyond the preview limit, then staged the refreshed version.")
+    git(project, "reset", "-q", "--", "outside.txt")
+    external.unlink()
+    until(lambda: not shown("git-file-1") and not shown("git-loading")
+          and shown("git-path")[0]["label"] == "notes")
     for action, message, staged in [("stage", "File staged", "notes"),
                                     ("unstage", "File unstaged", ""),
                                     ("stage", "File staged", "notes")]:
