@@ -23,10 +23,16 @@ use std::time::Duration;
 use tuty_extension::BarStatus;
 use tuty_protocol::WorkspaceId;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PopoverTrigger {
+    Git,
+    PinnedOverflow,
+}
+
 #[derive(Default)]
 pub(super) struct Bar {
     git: Option<(WorkspaceId, BarStatus)>,
-    pub(super) popover: Option<WorkspaceId>,
+    pub(super) popover: Option<(WorkspaceId, PopoverTrigger)>,
     overflow_git: bool,
 }
 
@@ -217,7 +223,7 @@ impl WorkspaceView {
                 .into_any_element(),
             ExtensionItem::Git => {
                 let owner = cx.weak_entity();
-                self.extension_popover("git-bar-popover", workspace, anchor, button, cx)
+                self.extension_popover(PopoverTrigger::Git, workspace, anchor, button, cx)
                     .content(move |_, _, cx| {
                         Self::git_popover_body(workspace, &status.detail, &owner, cx)
                     })
@@ -340,25 +346,31 @@ impl WorkspaceView {
 
     fn extension_popover(
         &self,
-        id: &'static str,
+        trigger: PopoverTrigger,
         workspace: WorkspaceId,
         anchor: Anchor,
         button: Button,
         cx: &Context<Self>,
     ) -> Popover {
         let owner = cx.weak_entity();
-        Popover::new(id)
-            .anchor(anchor)
-            .arrow(true)
-            .open(self.bar.popover == Some(workspace))
-            .on_open_change(move |open, _, cx| {
-                let _ = owner.update(cx, |view, cx| {
-                    view.bar.popover = open.then_some(workspace);
+        let current = (workspace, trigger);
+        Popover::new(match trigger {
+            PopoverTrigger::Git => "git-bar-popover",
+            PopoverTrigger::PinnedOverflow => "pinned-tools-popover",
+        })
+        .anchor(anchor)
+        .arrow(true)
+        .open(self.bar.popover == Some(current))
+        .on_open_change(move |open, _, cx| {
+            let _ = owner.update(cx, |view, cx| {
+                if *open || view.bar.popover == Some(current) {
+                    view.bar.popover = open.then_some(current);
                     view.bar.overflow_git = false;
                     cx.notify();
-                });
-            })
-            .trigger(button)
+                }
+            });
+        })
+        .trigger(button)
     }
 
     fn git_popover_body(
@@ -442,7 +454,7 @@ impl WorkspaceView {
         Some(
             group.child(
                 self.extension_popover(
-                    "pinned-tools-popover",
+                    PopoverTrigger::PinnedOverflow,
                     workspace,
                     Anchor::TopRight,
                     trigger,
