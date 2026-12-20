@@ -34,7 +34,18 @@ scope = "tab"
 directory = "scratch"
 """)
     socket = root / "control.sock"
-    server = AppProcess(socket)
+    settings = root / "settings.toml"
+    settings.write_text("[terminal]\npadding = 17\n")
+    trusted = root / "trusted.toml"
+    trusted.write_text('''
+palette_shortcut = "cmd-alt-9"
+[[commands]]
+id = "user.print-root"
+title = "Print root"
+program = "/bin/pwd"
+shortcut = "cmd-alt-8"
+''')
+    server = AppProcess(socket, config=trusted)
     wire = window = None
     try:
         wire = Wire(socket)
@@ -53,6 +64,12 @@ directory = "scratch"
 
         def layout():
             return wire.request("tree", {"revision": None})["value"]
+
+        def persisted():
+            return tomllib.loads(settings.read_text())
+
+        def personal():
+            return persisted().get("projects", {}).get("overrides", {}).get(str(project.resolve()), {})
 
         until(lambda: any(element["label"] == "Shared project name" for element in shown("workspace-" + workspace)))
         assert shown("extension-bar")[0]["bounds"]["width"] < 60
@@ -91,10 +108,24 @@ directory = "scratch"
         until(lambda: any(item["key"]["scope"] == "workspace_scratch" for item in layout()["tree"]["auxiliary_terminals"]))
         command("key cmd-shift-j")
 
-        settings = root / "settings.toml"
         until(lambda: settings.exists() and tomllib.loads(settings.read_text()).get("projects", {}).get("overrides"))
         assert "position = \"left\"" in shared.read_text()
         assert 'enabled = ["editor"]' in shared.read_text()
+
+        command("click id:extension-bar-editor right")
+        command('click role:menuitem label:"Move to Title Bar"')
+        until(lambda: personal().get("panel"))
+        command("key cmd-,")
+        command("click id:Workspaces")
+        command("click id:reset-personal-panel")
+        until(lambda: "panel" not in personal())
+        command("click id:project-bar-Left")
+        until(lambda: personal().get("position") == "left")
+        command("click id:project-bar-Right")
+        until(lambda: personal().get("position") == "right")
+        assert persisted()["terminal"]["padding"] == 17
+        assert personal()["git"]
+        command("key escape")
 
         shared.write_text('[workspace]\nname = "Invalid replacement"\n[[hooks]]\nprogram = "sh"\n')
         until(lambda: shown("project-config-error"))
@@ -117,7 +148,11 @@ position = "left"
         second = wire.request("layout", {
             "action": "create_workspace", "root": str(other),
         })["value"]["tree"]["active"]
+        until(lambda: shown("workspace-" + second))
+        command("key cmd-alt-g")
         until(lambda: any(element["label"] == "Second project" for element in shown("workspace-" + second)))
+        assert not shown("git")
+        assert not next(item["fullscreen_tools"] for item in layout()["tree"]["workspaces"] if item["id"] == second)
         assert shown("extension-bar")[0]["bounds"]["x"] < 60
         assert not shown("extension-bar-git")
         wire.request("layout", {"action": "activate_workspace", "workspace": workspace})
@@ -128,20 +163,25 @@ position = "left"
         until(lambda: shown("shortcut-OpenEditor"))
         command("click id:shortcut-OpenEditor")
         command("key cmd-alt-9")
-        until(lambda: tomllib.loads(settings.read_text()).get("keybindings", {}).get("commands", {}).get("OpenEditor") in ("alt-cmd-9", "cmd-alt-9"))
+        until(lambda: any("Command Palette" in element["label"] for element in shown("shortcut-conflict")))
+        command("key cmd-alt-8")
+        until(lambda: any("Print root" in element["label"] for element in shown("shortcut-conflict")))
+        assert "OpenEditor" not in tomllib.loads(settings.read_text()).get("keybindings", {}).get("commands", {})
+        command("key cmd-alt-7")
+        until(lambda: tomllib.loads(settings.read_text()).get("keybindings", {}).get("commands", {}).get("OpenEditor") in ("alt-cmd-7", "cmd-alt-7"))
         command("key escape")
         until(lambda: not shown("appearance-settings"))
         command("key cmd-alt-e")
         command("frame 3")
         assert not shown("project-editor")
-        command("key cmd-alt-9")
+        command("key cmd-alt-7")
         until(lambda: shown("project-editor"))
-        command("key cmd-alt-9")
+        command("key cmd-alt-7")
         until(lambda: not shown("project-editor"))
         live = wire.request("list")["value"]
         assert any(info["id"] == main_session["id"] and info["pid"] == main_session["pid"]
                    and info["status"]["state"] == "running" for info in live)
-        print("Shared metadata and exclusions, personal precedence, scratch cwd, reload safety, rebindable shortcuts and live PID passed.")
+        print("Project preferences, panel reset, early Git gating, shortcut conflicts, Scratch cwd and live PID passed.")
     finally:
         if window:
             window.disconnect()
