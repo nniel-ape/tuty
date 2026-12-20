@@ -480,9 +480,32 @@ def continuous_viewport_workflow(root, wire, window):
     until(lambda: not shown("git-loading"))
     assert line_image("after-neighbor") == selected
 
+    command("click id:git-file-0")
+    command("frame 3")
+    command("move 530 350")
+    command("scroll 530 350 0 -24 line")
+
+    def top_line(prefix):
+        source = next((row["value"] for row in sources()
+                       if row["visible"] and (row["value"] or "").startswith(prefix)), None)
+        return int(source.rsplit(" ", 1)[-1]) if source else None
+
+    def top_a():
+        return top_line("a.txt selectedword line ")
+
+    anchor = until(lambda: line if (line := top_a()) is not None and line > 8 else None)
+    command("click id:git-file-1")
+    until(lambda: not shown("git-loading") and any(row["label"] == "b.txt" for row in shown("git-path")))
+    command("click id:git-file-0")
+    # The Kit restores the line below a sticky header. A clipped line at
+    # the top of the original viewport may differ from the first whole row.
+    until(lambda: not shown("git-loading") and (line := top_a()) is not None and abs(line - anchor) <= 2)
+
     # Reveal the scrollbar and explicitly select A again before dragging it.
+    command("wait 650")  # Let the previous click's double-click interval expire.
     command("scroll 530 350 0 -3 line")
     command("click id:git-file-0")
+    command("frame 3")
     bounds = shown("git-diff")[0]["bounds"]
     x = round(bounds["x"] + bounds["width"] - 8)
     start = round(bounds["y"] + 14)
@@ -524,7 +547,26 @@ def continuous_viewport_workflow(root, wire, window):
     assert shown("git-path")[0]["label"] == "0.txt"
     assert any(row["value"] == "extra visible patch" for row in sources())
     command("resize 1000 700")
-    print("Diff kept a text selection, followed scrollbar dragging, and loaded a distant visible section.")
+
+    deletions = repository("Deleted lines")
+    a = deletions / "a.txt"
+    a.write_text("unchanged first\n" + "".join(f"removed row {index:03}\n" for index in range(200))
+                 + "unchanged last\n")
+    git(deletions, "add", "a.txt")
+    git(deletions, "commit", "-qm", "Add lines")
+    a.write_text("unchanged first\nunchanged last\n")
+    (deletions / "b.txt").write_text("another file\n")
+    open_git(deletions)
+    command("click id:git-file-0")
+    command("frame 3")
+    command("move 530 350")
+    command("scroll 530 350 0 -36 line")
+    anchor = until(lambda: line if (line := top_line("removed row ")) is not None and line > 20 else None)
+    command("click id:git-file-1")
+    until(lambda: not shown("git-loading") and any(row["label"] == "b.txt" for row in shown("git-path")))
+    command("click id:git-file-0")
+    until(lambda: (line := top_line("removed row ")) is not None and abs(line - anchor) <= 2)
+    print("Diff kept text selection and deleted-line positions, followed scrollbar dragging, and loaded a distant section.")
 
 
 
@@ -672,7 +714,10 @@ def changes_list_workflow(root, wire, window):
     command("type delay=2 .keep")
     until(lambda: file_row("Unstaged · a.keep") and file_row("Unstaged · z.keep"))
     command('click label:"Unstaged · a.keep" within=git-files count=1')
-    command("key down enter")
+    until(lambda: not shown("git-loading") and any(row["label"] == "a.keep" for row in shown("git-path")))
+    command("key down")
+    until(lambda: not shown("git-loading") and any(row["label"] == "z.keep" for row in shown("git-path")))
+    command("key enter")
     until(lambda: editor_value("z.keep", "local draft"))
     command("key cmd-s")
     until(lambda: "local draft" in b.read_text())
@@ -703,6 +748,7 @@ def main():
     mode.add_argument("--lazygit", action="store_true", help="exercise the installed Lazygit in a Tuty tab")
     mode.add_argument("--native-writes", action="store_true", help="run only the native write workflow")
     mode.add_argument("--changes", action="store_true", help="run only the Changes list workflow")
+    mode.add_argument("--continuous", action="store_true", help="run only the continuous diff workflow")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="tuty-git-", dir="/tmp"))
     print(f"Git artifacts: {root}", flush=True)
@@ -782,6 +828,9 @@ def main():
             return
         if args.changes:
             changes_list_workflow(root, wire, window)
+            return
+        if args.continuous:
+            continuous_viewport_workflow(root, wire, window)
             return
         command("key cmd-alt-g")
         until(lambda: shown("git-error"))

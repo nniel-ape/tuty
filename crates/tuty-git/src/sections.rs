@@ -4,7 +4,7 @@ use super::{
 };
 use crate::repository::Stage;
 use gpui_kit::{
-    component::diff::{DiffEvent, DiffLinePosition},
+    component::diff::{DiffEvent, DiffLinePosition, DiffMode},
     *,
 };
 use std::collections::HashMap;
@@ -21,6 +21,7 @@ pub(super) struct Sections {
     viewport_sections: usize,
     pub(super) deferred_diff: bool,
     presented_selection: Option<usize>,
+    pub(super) restore_anchor: Option<usize>,
 }
 
 pub(super) struct Section {
@@ -29,6 +30,7 @@ pub(super) struct Section {
     pub preview: Option<Preview>,
     pub fresh: bool,
     pub shown_stage: Option<Option<Stage>>,
+    anchor: Option<DiffLinePosition>,
 }
 
 pub(super) struct Preview {
@@ -61,6 +63,7 @@ impl Sections {
                     preview: None,
                     fresh: false,
                     shown_stage: None,
+                    anchor: None,
                 });
                 self.next_key += 1;
             }
@@ -75,6 +78,52 @@ impl Sections {
             .parse::<usize>()
             .ok()?;
         self.entries.iter().position(|section| section.key == key)
+    }
+
+    fn viewport_anchor(&self, state: &DiffState, index: usize) -> Option<DiffLinePosition> {
+        let line = |side| {
+            state
+                .top_visible_line(side)
+                .filter(|at| self.index(at.path().as_str()) == Some(index))
+        };
+        let Some(modified) = line(DiffSide::Modified) else {
+            return line(DiffSide::Original);
+        };
+        if state.mode() != DiffMode::Unified {
+            return Some(modified);
+        }
+        let Some(original) = line(DiffSide::Original).filter(|at| at.path() == modified.path())
+        else {
+            return Some(modified);
+        };
+        let file = state
+            .files()
+            .iter()
+            .find(|file| file.path() == modified.path())?;
+        if file.deletions() == 0 {
+            return Some(modified);
+        }
+
+        // Inside a long run the Kit falls back to a line above the
+        // viewport for the missing side. If the later candidate follows
+        // another line of its own side, that previous line is already
+        // above the viewport. The earlier candidate is above it too.
+        // Context lines are reported as modified in patch order.
+        let mut lines = file.source_lines().map(|(at, _)| at);
+        if let Some(first) = lines.find(|at| at == &modified || at == &original) {
+            let mut previous_side = first.side();
+            for at in lines {
+                if at == modified || at == original {
+                    return Some(if previous_side == at.side() {
+                        at
+                    } else {
+                        first
+                    });
+                }
+                previous_side = at.side();
+            }
+        }
+        Some(modified)
     }
 
     fn mark_presented(&mut self) {
@@ -139,6 +188,21 @@ async fn load(repo: &Repository, change: &Change, key: usize, full: bool) -> Pre
 }
 
 impl Git {
+    pub(super) fn remember_diff_position(&mut self, cx: &App) {
+        let (Some(key), Some(diff)) = (self.sections.presented_selection, &self.diff) else {
+            return;
+        };
+        if let Some(index) = self
+            .sections
+            .entries
+            .iter()
+            .position(|section| section.key == key)
+            && let Some(anchor) = self.sections.viewport_anchor(diff.read(cx), index)
+        {
+            self.sections.entries[index].anchor = Some(anchor);
+        }
+    }
+
     pub(super) fn set_file_selection(&mut self, index: usize) {
         self.selected = self.changes().get(index).map(|_| index);
         if let Some(row) = self
@@ -279,6 +343,16 @@ impl Git {
             self.sections.follow_scroll = false;
         }
         self.sections.sync(self.changes().to_vec());
+        if jump {
+            self.sections.restore_anchor = self
+                .selected
+                .and_then(|index| self.sections.entries.get(index))
+                .filter(|section| {
+                    Some(section.key) != self.sections.presented_selection
+                        && section.anchor.is_some()
+                })
+                .map(|section| section.key);
+        }
         self.sync_diff(jump, cx);
     }
 
@@ -288,6 +362,7 @@ impl Git {
             self.diff = None;
             self.sections.deferred_diff = false;
             self.sections.presented_selection = None;
+            self.sections.restore_anchor = None;
             return;
         }
         let Some(index) = self
@@ -298,6 +373,10 @@ impl Git {
         };
         let header = index.change.preview_path(index.key, 0);
         let selected_key = index.key;
+        let restoring = self.sections.restore_anchor == Some(selected_key);
+        let saved = index.anchor.clone().filter(|_| restoring);
+        let restored = restoring && index.preview.is_some();
+        let jump = jump || restored;
         let context_lines = if self.full { None } else { Some(6) };
         if let Some(diff) = &self.diff {
             diff.update(cx, |state, cx| {
@@ -327,14 +406,15 @@ impl Git {
                 }
                 self.sections.deferred_diff = false;
                 if changed {
-                    let anchor = [DiffSide::Modified, DiffSide::Original]
-                        .into_iter()
-                        .filter_map(|side| state.top_visible_line(side))
-                        .find(|at| self.sections.index(at.path().as_str()) == self.selected);
+                    let anchor = if jump {
+                        saved.clone()
+                    } else {
+                        self.selected
+                            .and_then(|index| self.sections.viewport_anchor(state, index))
+                    };
                     let selection = state.selected_lines();
                     state.set_files(files, cx);
-                    if !jump
-                        && let Some(anchor) = anchor
+                    if let Some(anchor) = anchor
                         && state.has_line(&anchor)
                     {
                         state.scroll_to_line(anchor, cx);
@@ -357,7 +437,11 @@ impl Git {
                         }
                     }
                 } else if jump {
-                    state.scroll_to_file(&header, cx);
+                    if let Some(anchor) = saved.clone().filter(|anchor| state.has_line(anchor)) {
+                        state.scroll_to_line(anchor, cx);
+                    } else {
+                        state.scroll_to_file(&header, cx);
+                    }
                 }
                 if state.context_lines() != context_lines {
                     state.set_context_lines(context_lines, cx);
@@ -376,12 +460,20 @@ impl Git {
                 let mut state = DiffState::new(files, cx)
                     .with_mode(self.mode)
                     .with_context_lines(context_lines);
-                state.scroll_to_file(&header, cx);
+                if let Some(anchor) = saved.filter(|anchor| state.has_line(anchor)) {
+                    state.scroll_to_line(anchor, cx);
+                } else {
+                    state.scroll_to_file(&header, cx);
+                }
                 state
             });
             cx.subscribe(&diff, |view, _, event: &DiffEvent, cx| {
                 if matches!(event, DiffEvent::Scrolled) {
+                    // A wheel gesture can move away before a requested patch
+                    // arrives. Let it take over the viewport immediately.
+                    view.sections.restore_anchor = None;
                     view.sections.follow_scroll = true;
+                    view.remember_diff_position(cx);
                     cx.notify();
                 }
             })
@@ -397,6 +489,9 @@ impl Git {
             })
             .detach();
             self.diff = Some(diff);
+        }
+        if restored && !self.sections.deferred_diff {
+            self.sections.restore_anchor = None;
         }
     }
 }

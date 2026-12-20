@@ -758,6 +758,9 @@ impl Git {
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         self.navigation = None;
+        if self.selected != Some(index) {
+            self.remember_diff_position(cx);
+        }
         self.set_file_selection(index);
         if self.loading(Request::Refresh) {
             self.sections.jump_on_refresh = true;

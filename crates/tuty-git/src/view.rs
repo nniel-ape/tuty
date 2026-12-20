@@ -1266,8 +1266,10 @@ impl Git {
                                     && bounds.contains(&event.position)
                                     && event.position.x >= bounds.right() - Scrollbar::width()
                                 {
-                                    let _ = git
-                                        .update(cx, |view, _| view.sections.follow_scroll = true);
+                                    let _ = git.update(cx, |view, _| {
+                                        view.sections.restore_anchor = None;
+                                        view.sections.follow_scroll = true;
+                                    });
                                 }
                             });
                         },
