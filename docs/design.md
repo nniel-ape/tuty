@@ -62,7 +62,7 @@ The Extension Bar shows Editor and Git in compact slots. It starts along the bot
 
 Panel item preferences are stored by registration key under `extension_bar.preferences`. Development profiles using the earlier fixed Editor and Git fields start with the registered panel defaults. Reapply any personal panel changes in Settings.
 
-Click Editor to open its working view. Click Git to inspect the branch and approximate count of changed paths in a popover. **Open Git** reveals the working view and its full status. Escape or an outside click dismisses the popover. The command palette and tool shortcuts remain available with the bar hidden. Pinned items use compact buttons and move into the title bar overflow when the window narrows.
+Click Editor to open its working view. Click Git to inspect the branch and approximate count of changed paths in a popover. **Open Git** reveals the working view and its full status. Escape or an outside click dismisses the popover. The command palette and tool shortcuts remain available with the bar hidden. The Extension Bar uses compact display before moving items into overflow. The Title Bar places pinned items in their own group and shares an overflow menu between pinned items and system actions. **Settings → Interface** controls the visibility and order of the system actions.
 
 ## Theme files
 
