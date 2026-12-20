@@ -36,9 +36,12 @@ The application registers `tuty-editor` through the `tuty-extension` host contra
 | Preview a Markdown buffer, including unsaved edits | **⇧⌘M**. Use the wheel, arrows, Page Up, Page Down or **⌘↑** and **⌘↓** to scroll |
 | View images and PDFs | Open the file, then use the zoom and fit controls. Left and Right change PDF pages |
 | Inspect a symbol | Hover or press **⌘K** |
+| Go to a line or column | Click the cursor position or press **⌃G**. Enter a line or a line and column such as `12:4` |
 | Go to a definition | **F12** or Command-click a resolved symbol |
 | Review diagnostics | Click the language server in the status bar or press **⇧⌘M** in a source file. **F8** and **⇧F8** cycle through diagnostics |
 | Restart a language server | Use **Restart language server** in the palette or click its offline indicator |
+
+The status bar shows line endings and the number of characters and lines selected. Click the path to reveal the file in the project tree. For a file outside the project, clicking the path copies its full path. The editor identifies files while opening them and offers a copy action on error messages.
 
 The file tree dims names that Git ignores and marks changed files and unsaved buffers. External changes refresh the expanded tree. Use the tree header to create files and folders or collapse the tree. Drag the divider to resize it. The file menu offers Rename, Move to Trash, Copy Path, Copy Relative Path, Reveal in Finder and Open in Terminal. Moving a file to Trash leaves its unsaved buffer open. Opening a terminal this way starts a new Tuty shell in the selected directory.
 
@@ -61,11 +64,11 @@ The editor uses the native GPUI Kit 1.0.0 component (Apache-2.0) on the same GPU
 | Task | Control |
 | --- | --- |
 | Refresh from disk | **⌘R**. The view also refreshes on reveal and for external changes while visible, retaining the viewport for an unchanged patch |
-| Browse changes | Scroll through one diff with file headers for Conflicts, Unstaged and Staged. **⌘B** toggles the file list. Clicking a file or using Up and Down jumps to its section. **F7** and **⇧F7** navigate changes |
+| Browse changes | Scroll through one diff with file headers for Conflicts, Unstaged and Staged. **⌘B** toggles the file list. Click a file or use Up and Down to jump to its section and resume its saved position. **F7** and **⇧F7** navigate changes |
 | Switch between unified and split views | **⇧⌘D**. Use the diff toolbar for full context or line wrapping |
 | Open the working file | **⌘Enter** opens the file. Command-click or double-click a line to jump there. For staged changes, Tuty maps the selected line through any unstaged edits |
 
-History searches the reachable history by commit message, author, hash and refs. Use **Load older** to show more matches. The commit menu copies the short hash, full hash or message. History shows a continuous diff for the selected commit. Switching between Changes and History keeps the selection and viewport in each. The file header's context menu copies its full working path. In History, **Open working file** opens the current version when it exists.
+History searches the reachable history by commit message, author, hash and refs. Use **Load older** to show more matches. The commit menu copies the short hash, full hash or message. History shows a continuous diff for the selected commit and remembers each file's position. Switching between Changes and History keeps the selection and viewport in each. The file header's context menu copies its full working path. In History, **Open working file** opens the current version when it exists.
 
 In **Changes**, use **+** and **−** on a row to stage or unstage that file. Command-click selects multiple files in a group and Shift-click selects a range. Use **Stage** or **Unstage** for the selection. Filter by path or filename. Group headings collapse their rows, and their **Stage All** and **Unstage All** buttons use the visible group. The list shows line counts for available text diffs. The file menu opens the working file, copies its path or reveals it in Finder.
 
