@@ -727,3 +727,87 @@ async fn unstage_restores_files_in_an_index_larger_than_the_viewer_output_limit(
     repo.apply(Operation::Unstage(deleted)).await.unwrap();
     assert_eq!(git(root, &["show", ":focus.txt"]), "original");
 }
+
+#[tokio::test]
+async fn searches_commit_bodies_authors_hashes_and_refs_beyond_the_first_history_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Distinct Author",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Fix broken\nbuild on macOS",
+            "-m",
+            "A body-only marker",
+        ],
+    );
+    let earlier = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["tag", "release-marker"]);
+    for subject in ["Later first", "Later second", "Later third"] {
+        git(root, &["commit", "--allow-empty", "-qm", subject]);
+    }
+    let repo = Repository::open(root).await.unwrap();
+    let latest = repo.history(1).await.unwrap();
+    assert!(!latest.commits.iter().any(|entry| entry.id == earlier));
+    for query in [
+        "BODY-ONLY MARKER",
+        "broken build",
+        "distinct author",
+        &earlier[..12],
+        "release-marker",
+    ] {
+        let found = repo.search_history(query, 1).await.unwrap();
+        assert_eq!(found.commits.len(), 1);
+        assert_eq!(found.commits[0].id, earlier);
+        assert!(!found.more);
+    }
+    let found = repo.search_history("later", 1).await.unwrap();
+    assert_eq!(found.commits[0].subject, "Later third");
+    assert!(found.more);
+    assert!(
+        repo.search_history("no matching commit", 1)
+            .await
+            .unwrap()
+            .commits
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn loads_history_with_more_than_eight_mebibytes_of_commit_bodies() {
+    use std::{
+        io::Write as _,
+        process::{Command, Stdio},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root);
+    let mut import = Command::new("git")
+        .current_dir(root)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = import.stdin.take().unwrap();
+        for index in 0..180 {
+            let body = format!(
+                "Numbered subject {index}\n\n{}\n",
+                "body content ".repeat(3800)
+            );
+            write!(input, "commit refs/heads/main\ncommitter Fixture <fixture@example.test> 1700000000 +0000\ndata {}\n{body}\n", body.len()).unwrap();
+        }
+    }
+    assert!(import.wait().unwrap().success());
+    let repo = Repository::open(root).await.unwrap();
+    let history = repo.history(200).await.unwrap();
+    assert_eq!(history.commits.len(), 180);
+    let details = repo.details(&history.commits[0]).await.unwrap();
+    assert!(details.message.starts_with("Numbered subject 179\n\n"));
+    assert!(details.message.contains("body content "));
+}

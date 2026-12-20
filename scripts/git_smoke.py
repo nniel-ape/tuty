@@ -718,12 +718,13 @@ def main():
         setup(project)
         (project / "README.md").write_text("# A first revision\n")
         git(project, "add", "README.md")
-        git(project, "commit", "-qm", "Start project", "-m", "The first revision.")
+        git(project, "commit", "-qm", "Start project\nfrom a template", "-m", "The first revision.")
         source = project / "src" / "hello.rs"
         source.parent.mkdir()
         original = 'fn greeting() -> &\'static str {\n    "Hello"\n}\n'
         source.write_text(original)
-        git(project, "add", "src")
+        (project / "z-history.txt").write_text("".join(f"Historical line {i}\n" for i in range(110)))
+        git(project, "add", "src", "z-history.txt")
         git(project, "commit", "-qm", "Start greeting service")
         staged = original.replace("Hello", "Welcome")
         source.write_text(staged)
@@ -760,6 +761,23 @@ def main():
         assert shown("git-message-0")[0]["label"] == "Start greeting service"
         assert shown("git-path")[0]["label"] == "src/hello.rs"
         screenshot("history")
+        command("click id:git-file-1")
+        until(lambda: not shown("git-loading") and any(row["label"] == "z-history.txt" for row in shown("git-path")))
+        bounds = shown("git-diff")[0]["bounds"]
+        command(f'scroll {round(bounds["x"] + 160)} {round(bounds["y"] + 160)} 0 -18 line')
+
+        def history_line():
+            lines = command("find id:source within=git-diff")["elements"]
+            return next((row["value"] for row in lines
+                         if row["visible"] and (row["value"] or "").startswith("Historical line ")), None)
+
+        anchor = until(history_line)
+        assert not anchor.endswith(" 0")
+        command("key cmd-alt-y")
+        until(lambda: not shown("git-commit-0") and not shown("git-loading"))
+        command("key cmd-alt-y")
+        until(lambda: selected("git-commit-0") and not shown("git-loading") and history_line() == anchor)
+        assert shown("git-path")[0]["label"] == "z-history.txt"
         command("click id:git-commit-1")
         until(lambda: shown("git-message-1") and shown("git-diff") and not shown("git-loading"))
         assert "The first revision." in shown("git-message-1")[0]["label"]
@@ -771,6 +789,34 @@ def main():
         command("key cmd-alt-y")
         until(lambda: selected("git-commit-1") and not shown("git-loading"))
         assert shown("git-path")[0]["label"] == "README.md"
+
+        def search_history(query):
+            command('click label:"Search commit history"')
+            command("key cmd-a")
+            if query:
+                command("type delay=2 " + query)
+            else:
+                command("key backspace")
+
+        search_history("project from")
+        until(lambda: not shown("git-loading") and not shown("git-commit-1")
+              and any("The first revision." in row["label"] for row in shown("git-message-0")))
+        search_history("THE FIRST REVISION")
+        until(lambda: not shown("git-loading") and not shown("git-commit-1")
+              and any("The first revision." in row["label"] for row in shown("git-message-0")))
+        command("click id:git-commit-0 right")
+        for action in ("Copy Short Hash", "Copy Full Hash", "Copy Commit Message"):
+            assert command(f'find label:"{action}" within=popup-menu')["elements"]
+        command("key escape")
+        search_history("no matching commit in fixture")
+        until(lambda: not shown("git-commit-0"))
+        search_history(git(project, "rev-parse", "HEAD^")[:12])
+        until(lambda: shown("git-commit-0") and not shown("git-commit-1") and not shown("git-loading"))
+        search_history("Tuty Smoke")
+        until(lambda: selected("git-commit-1") and not shown("git-loading"))
+        search_history("")
+        until(lambda: selected("git-commit-1") and not shown("git-loading"))
+        command("click id:git-commit-1")
         command("key cmd-enter")
         until(lambda: any(e["focused"] and e["label"] == "README.md" for e in inputs()))
         command("key cmd-alt-g")
@@ -786,7 +832,7 @@ def main():
         assert shown("git-path")[0]["label"] == "src/hello.rs"
         inserted.unlink()
         until(lambda: not shown("git-file-3") and not shown("git-loading"))
-        print("Browsed two commits and their patches, refreshed the selection and returned to changes.")
+        print("Searched history by message, author and hash, verified copy actions, and restored the selected file and viewport.")
         command("key down")
         until(lambda: shown("git-path")[0]["label"] == "todo.md" and shown("git-diff"))
         command("move 530 350")

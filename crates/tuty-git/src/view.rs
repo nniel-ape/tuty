@@ -9,7 +9,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         diff::{Diff, DiffHoverHighlight, DiffMode},
         input::Input,
-        menu::{ContextMenuExt, PopupMenuItem},
+        menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
         scroll::Scrollbar,
         tooltip::Tooltip,
     },
@@ -18,6 +18,32 @@ use gpui_kit::{
 };
 use std::ops::Range;
 use tuty_extension::{Extension, Intent};
+
+fn commit_menu(
+    mut menu: PopupMenu,
+    commit: &super::repository::Commit,
+    git: &WeakEntity<Git>,
+) -> PopupMenu {
+    for (label, text) in [
+        ("Copy Short Hash", commit.id[..8].to_owned()),
+        ("Copy Full Hash", commit.id.clone()),
+    ] {
+        let git = git.clone();
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+            let _ = git.update(cx, |view, cx| {
+                view.history_copy = None;
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            });
+        }));
+    }
+    let id = commit.id.clone();
+    let git = git.clone();
+    menu.item(
+        PopupMenuItem::new("Copy Commit Message").on_click(move |_, _, cx| {
+            let _ = git.update(cx, |view, cx| view.copy_commit_message(id.clone(), cx));
+        }),
+    )
+}
 
 fn group(area: &Area) -> &'static str {
     match area {
@@ -471,6 +497,15 @@ impl Git {
         } else {
             &commit.subject
         };
+        let menu = commit.clone();
+        let menu_git = cx.weak_entity();
+        let title = subject.to_owned();
+        let refs = commit.refs.clone();
+        let tooltip = if refs.is_empty() {
+            title.clone()
+        } else {
+            format!("{title}\n{refs}")
+        };
         Some(
             div()
                 .id(("git-commit", index))
@@ -487,7 +522,30 @@ impl Git {
                 .cursor_pointer()
                 .when(selected, |d| d.bg(theme.sidebar_accent))
                 .hover(|d| d.bg(theme.list_hover))
-                .child(div().text_sm().truncate().child(subject.to_string()))
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().text_sm().truncate().child(title))
+                        .when_some(
+                            refs.split(", ").next().filter(|label| !label.is_empty()),
+                            |row, label| {
+                                row.child(
+                                    div()
+                                        .max_w(px(95.))
+                                        .truncate()
+                                        .rounded_sm()
+                                        .px_1()
+                                        .text_xs()
+                                        .text_color(theme.info)
+                                        .bg(theme.list_active)
+                                        .child(label.to_owned()),
+                                )
+                            },
+                        ),
+                )
                 .child(
                     div()
                         .flex()
@@ -509,6 +567,7 @@ impl Git {
                         view.select_commit(index, cx);
                     }
                 }))
+                .context_menu(move |menu_view, _, _| commit_menu(menu_view, &menu, &menu_git))
                 .into_any_element(),
         )
     }
@@ -540,7 +599,7 @@ impl Git {
                         .text_sm()
                         .child("History")
                         .child(div().flex_1())
-                        .when(log.history.more && count < 10_000, |d| {
+                        .when(log.history.more && log.limit < 10_000, |d| {
                             d.child(
                                 Button::new("git-older")
                                     .ghost()
@@ -548,10 +607,24 @@ impl Git {
                                     .label("Load older")
                                     .disabled(self.loading(Request::Refresh))
                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.refresh_list(Some((count + 200).min(10_000)), cx);
+                                        view.refresh_list(
+                                            Some(
+                                                (view.log.as_ref().map_or(200, |log| log.limit)
+                                                    + 200)
+                                                    .min(10_000),
+                                            ),
+                                            cx,
+                                        );
                                     })),
                             )
                         }),
+                )
+                .child(
+                    div().p_1().child(
+                        Input::new(&self.history_filter)
+                            .small()
+                            .aria_label("Search commit history"),
+                    ),
                 )
                 .child(
                     uniform_list(
@@ -746,6 +819,8 @@ impl Git {
             && let Some(details) = &log.details
         {
             let theme = cx.theme();
+            let menu = commit.clone();
+            let menu_git = cx.weak_entity();
             pane = pane.child(
                 div()
                     .id(("git-message", log.selected))
@@ -765,19 +840,45 @@ impl Git {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
                             .child(format!(
-                                "{}   {}   {}   {}",
+                                "{}   {}   {}",
                                 &commit.id[..8],
                                 commit.author,
-                                commit.date,
-                                commit.refs
-                            )),
-                    ),
+                                commit.date
+                            ))
+                            .children(
+                                commit
+                                    .refs
+                                    .split(", ")
+                                    .filter(|label| !label.is_empty())
+                                    .map(|label| {
+                                        div()
+                                            .rounded_sm()
+                                            .px_1()
+                                            .text_color(theme.info)
+                                            .bg(theme.list_active)
+                                            .child(label.to_owned())
+                                    }),
+                            ),
+                    )
+                    .context_menu(move |menu_view, _, _| commit_menu(menu_view, &menu, &menu_git)),
             );
         }
         if self.selected.is_none() {
             let label = if self.loading(Request::Details) {
                 "Reading commit…"
+            } else if let Some(log) = &self.log
+                && log.history.commits.is_empty()
+            {
+                if self.history_filter.read(cx).value().trim().is_empty() {
+                    "No commits yet"
+                } else {
+                    "No matching commits"
+                }
             } else if self.log.is_some() {
                 "No changed files"
             } else {
@@ -1014,13 +1115,6 @@ impl Git {
                 },
                 cx,
             ));
-        }
-        if self
-            .log
-            .as_ref()
-            .is_some_and(|log| log.history.commits.is_empty())
-        {
-            return body.child(note("No commits yet", cx));
         }
         if self.log.is_none() && self.changes().is_empty() {
             return body.child(note("Working tree clean", cx));

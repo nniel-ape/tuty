@@ -8,7 +8,7 @@ pub(crate) use stats::Counts;
 mod worktree;
 use anyhow::{Context, Result, ensure};
 use gpui_kit::component::diff::{DiffFile, DiffSide};
-use process::{Mode, read, run};
+use process::{Mode, read, run, visit_records_while};
 use std::{
     ffi::{OsStr, OsString},
     io::Read,
@@ -218,9 +218,7 @@ impl Repository {
     }
 
     /// Keep a topological prefix intact as the user requests older history.
-    pub async fn history(&self, limit: usize) -> Result<History> {
-        ensure!((1..=10_000).contains(&limit), "Invalid history limit");
-        let count = format!("--max-count={}", limit + 1);
+    fn history_args<'a>(&'a self, limit: Option<&'a str>, include_body: bool) -> Vec<&'a str> {
         let mut args = vec![
             "log",
             "--topo-order",
@@ -230,17 +228,72 @@ impl Repository {
             "--no-color",
             "--date=short",
             "-z",
-            &count,
-            "--format=%H%x00%P%x00%an%x00%ad%x00%D%x00%s",
+            if include_body {
+                "--format=%H%x00%P%x00%an%x00%ad%x00%D%x00%s%x00%B"
+            } else {
+                "--format=%H%x00%P%x00%an%x00%ad%x00%D%x00%s"
+            },
             "--branches",
             "--tags",
             "--remotes",
         ];
-        if let Some(head) = &self.head.oid {
-            args.push(head);
-        }
+        args.extend(limit);
+        args.extend(self.head.oid.as_deref());
         args.push("--");
-        let mut commits = parse::log(&read(&self.root, args).await?)?;
+        args
+    }
+
+    pub async fn history(&self, limit: usize) -> Result<History> {
+        ensure!((1..=10_000).contains(&limit), "Invalid history limit");
+        let count = format!("--max-count={}", limit + 1);
+        let mut commits =
+            parse::log(&read(&self.root, self.history_args(Some(&count), false)).await?)?;
+        let more = commits.len() > limit;
+        commits.truncate(limit);
+        Ok(History { commits, more })
+    }
+
+    pub async fn search_history(&self, query: &str, limit: usize) -> Result<History> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return self.history(limit).await;
+        }
+        ensure!((1..=10_000).contains(&limit), "Invalid history limit");
+        let mut commits = Vec::new();
+        let mut fields = Vec::with_capacity(parse::LOG_FIELDS);
+        let mut parse_error = None;
+        visit_records_while(&self.root, self.history_args(None, true), |field| {
+            if fields.len() < parse::LOG_FIELDS {
+                fields.push(field.to_vec());
+                return true;
+            }
+            let record = std::array::from_fn(|index| fields[index].as_slice());
+            // The body is the final field, and %s folds a multiline subject
+            // the same way it appears in the list.
+            if [record[0], record[2], record[4], record[5], field]
+                .into_iter()
+                .any(|field| {
+                    String::from_utf8_lossy(field)
+                        .to_lowercase()
+                        .contains(&query)
+                })
+            {
+                match parse::commit(record) {
+                    Ok(commit) => commits.push(commit),
+                    Err(error) => {
+                        parse_error = Some(error);
+                        return false;
+                    }
+                }
+            }
+            fields.clear();
+            commits.len() <= limit
+        })
+        .await?;
+        if let Some(error) = parse_error {
+            return Err(error);
+        }
+        ensure!(fields.is_empty(), "Incomplete Git log record");
         let more = commits.len() > limit;
         commits.truncate(limit);
         Ok(History { commits, more })
@@ -251,18 +304,7 @@ impl Repository {
     pub async fn details(&self, commit: &Commit) -> Result<Details> {
         let id = &commit.id;
         let (message, names) = tokio::try_join!(
-            read(
-                &self.root,
-                [
-                    "show",
-                    "-s",
-                    "--no-color",
-                    "--no-show-signature",
-                    "--format=%B",
-                    id,
-                    "--"
-                ]
-            ),
+            self.commit_message(id),
             read(
                 &self.root,
                 [
@@ -277,14 +319,31 @@ impl Repository {
                     "--name-status",
                     "-z",
                     id,
-                    "--"
-                ]
+                    "--",
+                ],
             ),
         )?;
         Ok(Details {
-            message: String::from_utf8_lossy(&message).trim_end().to_owned(),
+            message,
             changes: parse::committed(id, &names)?,
         })
+    }
+
+    pub(crate) async fn commit_message(&self, id: &str) -> Result<String> {
+        let bytes = read(
+            &self.root,
+            [
+                "show",
+                "-s",
+                "--no-color",
+                "--no-show-signature",
+                "--format=%B",
+                id,
+                "--",
+            ],
+        )
+        .await?;
+        Ok(String::from_utf8_lossy(&bytes).trim_end().to_owned())
     }
 
     /// Prepare a single native diff off the foreground thread. Isolating

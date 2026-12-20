@@ -60,7 +60,7 @@ pub(super) async fn write_input(
     Ok(())
 }
 
-type RecordVisitor<'a> = &'a mut (dyn FnMut(&[u8]) + Send);
+type RecordVisitor<'a> = &'a mut (dyn FnMut(&[u8]) -> bool + Send);
 
 async fn run_git(
     root: &Path,
@@ -106,7 +106,7 @@ async fn run_git(
     let stdout = child.0.stdout.take().context("Missing Git output")?;
     let stderr = child.0.stderr.take().context("Missing Git diagnostics")?;
     let deadline = if mode == Mode::Write { 300 } else { 20 };
-    let (status, out, err) = timeout(Duration::from_secs(deadline), async {
+    let (status, out, err, stopped) = timeout(Duration::from_secs(deadline), async {
         // Keep the child ID reserved until helpers have closed both pipes.
         // On cancellation the entire process group can still be stopped.
         let feed = async move {
@@ -122,18 +122,31 @@ async fn run_git(
             if let Some(visitor) = visitor {
                 let mut stdout = BufReader::new(stdout);
                 let mut record = Vec::new();
-                while stdout.read_until(0, &mut record).await? > 0 {
-                    visitor(record.strip_suffix(&[0]).unwrap_or(&record));
+                while (&mut stdout)
+                    .take((LIMIT + 1) as u64)
+                    .read_until(0, &mut record)
+                    .await?
+                    > 0
+                {
+                    if record.len() > LIMIT {
+                        return Err(io::Error::other(
+                            "Git record exceeds the 8 MiB viewer limit",
+                        ));
+                    }
+                    if !visitor(record.strip_suffix(&[0]).unwrap_or(&record)) {
+                        return Ok((vec![], true));
+                    }
                     record.clear();
                 }
-                Ok(vec![])
+                Ok((vec![], false))
             } else {
-                capture(stdout, LIMIT).await
+                capture(stdout, LIMIT).await.map(|out| (out, false))
             }
         };
-        let (out, err, ()) = tokio::try_join!(collect, capture(stderr, 64 * 1024), feed)?;
+        let ((out, stopped), err, ()) =
+            tokio::try_join!(collect, capture(stderr, 64 * 1024), feed)?;
         let status = child.0.wait().await?;
-        Ok::<_, io::Error>((status, out, err))
+        Ok::<_, io::Error>((status, out, err, stopped))
     })
     .await
     .context(if mode == Mode::Write {
@@ -141,7 +154,7 @@ async fn run_git(
     } else {
         "Git timed out"
     })??;
-    if !(status.success() || mode == Mode::Untracked && status.code() == Some(1)) {
+    if !(stopped || status.success() || mode == Mode::Untracked && status.code() == Some(1)) {
         let message = if err.is_empty() { &out } else { &err };
         let details = String::from_utf8_lossy(message);
         let details = details.trim();
@@ -159,6 +172,18 @@ pub(super) async fn visit_records(
     root: &Path,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     mut visit: impl FnMut(&[u8]) + Send,
+) -> Result<()> {
+    visit_records_while(root, args, |record| {
+        visit(record);
+        true
+    })
+    .await
+}
+
+pub(super) async fn visit_records_while(
+    root: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    mut visit: impl FnMut(&[u8]) -> bool + Send,
 ) -> Result<()> {
     run_git(root, args, Mode::Read, None, Some(&mut visit)).await?;
     Ok(())

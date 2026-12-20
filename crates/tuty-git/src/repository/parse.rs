@@ -174,27 +174,37 @@ pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
     Ok((head, changes))
 }
 
+pub(super) const LOG_FIELDS: usize = 6;
+
 pub(super) fn log(bytes: &[u8]) -> Result<Vec<Commit>> {
+    let mut fields = bytes.split(|&byte| byte == 0);
     let mut commits = vec![];
-    // Keep empty fields (root parents, refs and even an empty subject).
-    let mut fields = bytes.split(|&b| b == 0);
-    while let Some(id) = fields.next().filter(|s| !s.is_empty()) {
-        let mut next = || fields.next().context("Incomplete Git log record");
-        let parents = next()?
-            .split(|&b| b == b' ')
-            .filter(|s| !s.is_empty())
-            .map(oid)
-            .collect::<Result<_>>()?;
-        commits.push(Commit {
-            id: oid(id)?,
-            parents,
-            author: String::from_utf8_lossy(next()?).into_owned(),
-            date: String::from_utf8_lossy(next()?).into_owned(),
-            refs: String::from_utf8_lossy(next()?).into_owned(),
-            subject: String::from_utf8_lossy(next()?).into_owned(),
-        });
+    while let Some(id) = fields.next().filter(|id| !id.is_empty()) {
+        let mut record = [id; LOG_FIELDS];
+        for field in &mut record[1..] {
+            *field = fields.next().context("Incomplete Git log record")?;
+        }
+        commits.push(commit(record)?);
     }
     Ok(commits)
+}
+
+pub(super) fn commit(
+    [id, parents, author, date, refs, subject]: [&[u8]; LOG_FIELDS],
+) -> Result<Commit> {
+    let parents = parents
+        .split(|&byte| byte == b' ')
+        .filter(|parent| !parent.is_empty())
+        .map(oid)
+        .collect::<Result<_>>()?;
+    Ok(Commit {
+        id: oid(id)?,
+        parents,
+        author: String::from_utf8_lossy(author).into_owned(),
+        date: String::from_utf8_lossy(date).into_owned(),
+        refs: String::from_utf8_lossy(refs).into_owned(),
+        subject: String::from_utf8_lossy(subject).into_owned(),
+    })
 }
 
 pub(super) fn committed(id: &str, bytes: &[u8]) -> Result<Vec<Change>> {

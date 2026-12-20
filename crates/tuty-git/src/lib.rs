@@ -12,7 +12,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         diff::{DiffFile, DiffMode, DiffSide, DiffState},
-        input::InputState,
+        input::{InputEvent, InputState},
     },
     *,
 };
@@ -61,6 +61,7 @@ struct RequestedFile {
 
 struct Log {
     history: History,
+    limit: usize,
     selected: usize,
     details: Option<Details>,
 }
@@ -129,6 +130,9 @@ pub struct Git {
     shown: bool,
     lazygit: Option<String>,
     log: Option<Log>,
+    history_filter: Entity<InputState>,
+    history_search: Option<Task<()>>,
+    history_copy: Option<Task<()>>,
     other_browse: Browse,
     commits: UniformListScrollHandle,
     rows: Vec<Row>,
@@ -235,6 +239,14 @@ impl Extension for Git {
             }
         })
         .detach();
+        let history_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search commit history"));
+        cx.subscribe(&history_filter, |view, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.queue_history_search(cx);
+            }
+        })
+        .detach();
         let mut view = Self {
             project,
             focus,
@@ -249,6 +261,9 @@ impl Extension for Git {
             shown: true,
             lazygit: None,
             log: None,
+            history_filter,
+            history_search: None,
+            history_copy: None,
             other_browse: Browse::default(),
             commits: UniformListScrollHandle::new(),
             rows: vec![],
@@ -281,6 +296,8 @@ impl Extension for Git {
             self.pending = None;
             self.navigation = None;
             self.change_list.preparing = None;
+            self.history_search = None;
+            self.history_copy = None;
         }
     }
 
@@ -419,6 +436,8 @@ impl Git {
 
     fn switch_browse(&mut self, cx: &mut Context<Self>) {
         self.navigation = None;
+        self.history_search = None;
+        self.history_copy = None;
         let show_history = self.log.is_none();
         let previous = std::mem::take(&mut self.other_browse);
         self.other_browse = Browse {
@@ -434,6 +453,7 @@ impl Git {
         if show_history && self.log.is_none() {
             self.sidebar = Some(true);
             self.log = Some(Log {
+                limit: 200,
                 history: History {
                     commits: vec![],
                     more: false,
@@ -522,21 +542,66 @@ impl Git {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_requested = false;
-        self.refresh_list(
-            self.log.as_ref().map(|l| l.history.commits.len().max(200)),
-            cx,
-        );
+        self.refresh_list(self.log.as_ref().map(|log| log.limit), cx);
+    }
+
+    fn copy_commit_message(&mut self, id: String, cx: &mut Context<Self>) {
+        self.history_copy = None;
+        if let Some(log) = &self.log
+            && log
+                .history
+                .commits
+                .get(log.selected)
+                .is_some_and(|commit| commit.id == id)
+            && let Some(details) = &log.details
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(details.message.clone()));
+            return;
+        }
+        let (Some(repo), Some(worker)) = (self.repo.clone(), self.worker.clone()) else {
+            return;
+        };
+        self.history_copy = Some(cx.spawn(async move |view, cx| {
+            let result = worker
+                .run(async move { repo.commit_message(&id).await })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.history_copy = None;
+                match result {
+                    Ok(message) => cx.write_to_clipboard(ClipboardItem::new_string(message)),
+                    Err(error) => {
+                        view.error = Some(format!("Read commit message · {error:#}"));
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
+    fn queue_history_search(&mut self, cx: &mut Context<Self>) {
+        self.history_search = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.history_search = None;
+                if view.log.is_some() && view.shown {
+                    view.refresh_list(Some(200), cx);
+                }
+            });
+        }));
     }
 
     fn refresh_list(&mut self, limit: Option<usize>, cx: &mut Context<Self>) {
         let project = self.project.clone();
         let write_revision = writes::revision(cx);
+        let query = self.history_filter.read(cx).value().to_string();
         self.request(
             Request::Refresh,
             async move {
                 let repo = Repository::open(&project).await?;
                 let history = match limit {
-                    Some(limit) => Some(repo.history(limit).await?),
+                    Some(limit) => Some(repo.search_history(&query, limit).await?),
                     None => None,
                 };
                 Ok((Arc::new(repo), history, lazygit()))
@@ -550,21 +615,28 @@ impl Git {
                 }
                 view.lazygit = lazygit;
                 if let Some(history) = history {
+                    let count_limit = limit.unwrap_or(200);
                     let active = view
                         .log
                         .as_ref()
-                        .and_then(|l| l.history.commits.get(l.selected));
-                    let index =
-                        active.and_then(|c| history.commits.iter().position(|v| v.id == c.id));
+                        .and_then(|log| log.history.commits.get(log.selected));
+                    let index = active.and_then(|commit| {
+                        history.commits.iter().position(|row| row.id == commit.id)
+                    });
                     view.repo = Some(repo);
                     if let (Some(index), Some(log)) = (index, &mut view.log)
                         && log.details.is_some()
                     {
+                        if log.selected != index {
+                            view.commits.scroll_to_item(index, ScrollStrategy::Nearest);
+                        }
                         log.selected = index;
+                        log.limit = count_limit;
                         log.history = history;
                         view.load_patch(cx);
                     } else {
                         view.log = Some(Log {
+                            limit: count_limit,
                             history,
                             selected: 0,
                             details: None,
@@ -640,6 +712,9 @@ impl Git {
         let (Some(repo), Some(log)) = (self.repo.clone(), &mut self.log) else {
             return;
         };
+        if log.selected == index && log.details.is_some() {
+            return;
+        }
         log.details = None;
         self.rows.clear();
         self.selected = None;
