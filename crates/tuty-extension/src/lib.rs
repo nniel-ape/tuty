@@ -61,6 +61,9 @@ pub struct BarStatus {
     pub detail: String,
     pub badge: Option<usize>,
     pub approximate: bool,
+    /// Intrinsic activity, including for items without a work surface. The
+    /// host also treats the item's focused work surface as active.
+    pub active: bool,
     pub relevant: bool,
     pub attention: bool,
     pub progress: Option<u8>,

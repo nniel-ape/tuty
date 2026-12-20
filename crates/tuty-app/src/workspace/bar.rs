@@ -75,6 +75,22 @@ fn visible_slots(length: Pixels, slot: Pixels, count: usize) -> usize {
     ((length - px(36.)) / slot).floor().max(0.) as usize
 }
 
+fn visible_status(
+    status: BarStatus,
+    visibility: ItemVisibility,
+    focused: bool,
+) -> Option<(BarStatus, bool)> {
+    let active = status.active || focused;
+    let visible = match visibility {
+        ItemVisibility::Always => true,
+        ItemVisibility::Active => active,
+        ItemVisibility::Relevant => status.relevant,
+        ItemVisibility::Attention => status.attention,
+        ItemVisibility::Hidden => false,
+    };
+    visible.then_some((status, active))
+}
+
 impl WorkspaceView {
     pub(super) fn observe_bar_status(window: &mut Window, cx: &mut Context<Self>) {
         for item in ExtensionItem::all() {
@@ -236,14 +252,7 @@ impl WorkspaceView {
                 })
         };
         let preference = self.effective_bar(cx).item(item);
-        let visible = match preference.visibility {
-            ItemVisibility::Always => true,
-            ItemVisibility::Active => focused,
-            ItemVisibility::Relevant => status.relevant,
-            ItemVisibility::Attention => status.attention,
-            ItemVisibility::Hidden => false,
-        };
-        visible.then_some((status, focused))
+        visible_status(status, preference.visibility, focused)
     }
 
     fn open_bar_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -925,8 +934,27 @@ impl WorkspaceView {
 
 #[cfg(test)]
 mod tests {
-    use super::visible_slots;
+    use super::{ItemVisibility, visible_slots, visible_status};
     use gpui_kit::px;
+    use tuty_extension::BarStatus;
+
+    #[test]
+    fn when_active_accepts_indicator_activity_and_surface_focus() {
+        let mut status = BarStatus::default();
+        assert!(visible_status(status.clone(), ItemVisibility::Active, false).is_none());
+        assert!(
+            visible_status(status.clone(), ItemVisibility::Active, true)
+                .unwrap()
+                .1
+        );
+        status.active = true;
+        assert!(
+            visible_status(status.clone(), ItemVisibility::Active, false)
+                .unwrap()
+                .1
+        );
+        assert!(visible_status(status, ItemVisibility::Hidden, false).is_none());
+    }
 
     #[test]
     fn overflow_reserves_a_slot_only_when_needed() {

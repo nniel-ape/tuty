@@ -98,6 +98,17 @@ def main():
 
         command("key cmd-,")
         command('click id:"Extension Bar"')
+        command('click id:"editor-When Active"')
+        command("key escape")
+        until(lambda: not shown("extension-bar-editor"))
+        command("key cmd-alt-e")
+        first("extension-bar-editor")
+        command("key cmd-alt-e")
+        until(lambda: not shown("extension-bar-editor"))
+
+        command("key cmd-,")
+        command('click id:"Extension Bar"')
+        command('click id:"editor-Always"')
         first("drag-extension-editor")
         command('drag id:drag-extension-editor id:extension-settings-git duration=320')
         settings = root / "settings.toml"

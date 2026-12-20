@@ -214,6 +214,7 @@ pub(super) async fn bar_status(project: &Path) -> Result<tuty_extension::BarStat
         ),
         badge: (count > 0).then_some(count),
         approximate: true,
+        active: false,
         relevant: true,
         attention: !conflicts?.is_empty(),
         progress: None,
