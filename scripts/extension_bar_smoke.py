@@ -307,7 +307,17 @@ def main():
         command("click id:extension-bar-git")
         switch_topic()
         until(lambda: git(project, "branch", "--show-current") == "topic")
+        until(lambda: any("Switched to topic" in element["label"] for element in shown("git-quick-result")))
         assert not shown("return-to-workspace")
+
+        linked = root / "Linked"
+        git(project, "worktree", "add", "-b", "other", str(linked), "bar-fixture")
+        wire.request("layout", {"action": "create_workspace", "root": str(linked)})
+        until(lambda: any("other" in element["label"] for element in shown("extension-bar-git")))
+        command("click id:extension-bar-git")
+        until(lambda: any(not element["disabled"] for element in shown("git-quick-branches")))
+        assert git(linked, "branch", "--show-current") == "other"
+        assert not shown("git-quick-result")
         live = wire.request("list")["value"]
         assert any(info["id"] == terminal["session"]["id"]
                    and info["pid"] == terminal["session"]["pid"] for info in live)

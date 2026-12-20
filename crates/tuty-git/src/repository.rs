@@ -95,6 +95,13 @@ pub struct History {
     pub more: bool,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct WorktreeIdentity {
+    pub root: PathBuf,
+    pub common_dir: PathBuf,
+    pub git_dir: PathBuf,
+}
+
 pub struct Repository {
     pub root: PathBuf,
     pub head: Head,
@@ -102,6 +109,7 @@ pub struct Repository {
     pub common_dir: PathBuf,
     pub(crate) git_dir: PathBuf,
     pub push_target: Option<PushTarget>,
+    pub(super) push_urls: Option<Vec<u8>>,
     pub fetch_remote: Option<String>,
     pub has_remotes: bool,
 }
@@ -276,7 +284,7 @@ impl Repository {
 
     /// Resolve the enclosing worktree, including a linked worktree or a
     /// project opened below the repository root.
-    pub async fn open(project: &Path) -> Result<Self> {
+    pub(super) async fn discover(project: &Path) -> Result<WorktreeIdentity> {
         let bytes = read(project, ["rev-parse", "--show-toplevel"]).await?;
         let root = PathBuf::from(OsStr::from_bytes(
             bytes.strip_suffix(b"\n").unwrap_or(&bytes),
@@ -296,16 +304,35 @@ impl Repository {
         let git_dir = PathBuf::from(OsStr::from_bytes(
             git_dir.strip_suffix(b"\n").unwrap_or(&git_dir),
         ));
+        Ok(WorktreeIdentity {
+            root,
+            common_dir,
+            git_dir,
+        })
+    }
+
+    pub async fn open(project: &Path) -> Result<Self> {
+        let WorktreeIdentity {
+            root,
+            common_dir,
+            git_dir,
+        } = Self::discover(project).await?;
         let (head, changes) = status(&root).await?;
         let upstream = operations::upstream(&root, &head).await?;
         let (fetch_remote, has_remotes) =
             operations::fetch_target(&root, upstream.as_ref()).await?;
         let target = upstream.and_then(|upstream| upstream.push_target());
+        let push_urls = if let Some(target) = &target {
+            operations::push_urls(&root, &target.remote).await.ok()
+        } else {
+            None
+        };
         Ok(Self {
             root,
             common_dir,
             git_dir,
             push_target: target,
+            push_urls,
             fetch_remote,
             has_remotes,
             head,

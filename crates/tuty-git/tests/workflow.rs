@@ -991,3 +991,86 @@ async fn switch_local_branch_rechecks_the_target_and_protects_worktree_changes()
     assert_eq!(git(root, &["branch", "--show-current"]), "topic");
     assert_eq!(git(root, &["rev-parse", "HEAD"]), moved);
 }
+
+#[tokio::test]
+async fn write_rejects_a_workspace_that_now_belongs_to_a_nested_repository() {
+    use tuty_git::repository::Operation;
+    let directory = tempfile::tempdir().unwrap();
+    let outer = directory.path();
+    setup(outer);
+    git(outer, &["commit", "--allow-empty", "-qm", "outer"]);
+    git(outer, &["branch", "topic"]);
+    let project = outer.join("Project");
+    fs::create_dir(&project).unwrap();
+    let repo = Repository::open(&project).await.unwrap();
+    let topic = repo
+        .local_branches()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|branch| branch.name == "topic")
+        .unwrap();
+
+    setup(&project);
+    git(
+        &project,
+        &["commit", "--allow-empty", "-qm", "independent project"],
+    );
+    git(&project, &["branch", "topic"]);
+    let error = repo
+        .apply_from(&project, Operation::Switch(topic))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("worktree changed"));
+    assert_eq!(git(outer, &["branch", "--show-current"]), "main");
+    assert_eq!(git(&project, &["branch", "--show-current"]), "main");
+}
+
+#[tokio::test]
+async fn push_rejects_changed_effective_urls_for_the_same_remote_and_branch() {
+    use tuty_git::repository::Operation;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let local = root.join("local");
+    fs::create_dir(&local).unwrap();
+    setup(&local);
+    git(&local, &["commit", "--allow-empty", "-qm", "baseline"]);
+    let original = git(&local, &["rev-parse", "HEAD"]);
+    let primary = root.join("primary.git");
+    let other = root.join("other.git");
+    for remote in [&primary, &other] {
+        git(
+            root,
+            &["init", "--bare", "-b", "main", remote.to_str().unwrap()],
+        );
+        git(&local, &["push", remote.to_str().unwrap(), "main"]);
+    }
+    git(
+        &local,
+        &["remote", "add", "origin", primary.to_str().unwrap()],
+    );
+    git(&local, &["fetch", "origin"]);
+    git(&local, &["branch", "--set-upstream-to=origin/main"]);
+    git(&local, &["commit", "--allow-empty", "-qm", "local advance"]);
+    let repo = Repository::open(&local).await.unwrap();
+    git(
+        &local,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            other.to_str().unwrap(),
+        ],
+    );
+
+    let error = repo.apply(Operation::Push).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("effective push destination changed")
+    );
+    for remote in [&primary, &other] {
+        assert_eq!(git(remote, &["rev-parse", "refs/heads/main"]), original);
+    }
+}

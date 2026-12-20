@@ -99,6 +99,7 @@ impl Action {
     fn destination(&self, repository: &Repository) -> Option<String> {
         match self {
             Self::Fetch => repository.fetch_remote.clone(),
+            Self::Push if repository.push_urls.is_none() => None,
             Self::Pull | Self::Push => repository
                 .push_target
                 .as_ref()
@@ -195,7 +196,12 @@ impl QuickActions {
                 "Save the open Editor drafts in this repository before switching branches.".into(),
             );
         } else {
-            match writes::start_quick_write(repo.clone(), action.clone().operation(), cx) {
+            match writes::start_quick_write(
+                repo.clone(),
+                origin.root,
+                action.clone().operation(),
+                cx,
+            ) {
                 Ok(()) => {
                     self.busy = true;
                     self.choice = Choice::Overview;

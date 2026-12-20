@@ -158,6 +158,12 @@ pub(super) async fn fetch_target(
     Ok((selected.map(ToOwned::to_owned), !remotes.is_empty()))
 }
 
+pub(super) async fn push_urls(root: &Path, remote: &str) -> Result<Vec<u8>> {
+    // Includes pushurl and Git's pushInsteadOf expansion. Keep URLs out of
+    // feedback and process arguments: they may contain credentials.
+    read(root, ["remote", "get-url", "--push", "--all", "--", remote]).await
+}
+
 fn same_head(expected: &Head, current: &Head) -> Result<()> {
     ensure!(
         expected.name == current.name
@@ -195,8 +201,22 @@ impl Repository {
     /// Apply one action from this snapshot. The application serializes its own
     /// writes. External Git processes can still change state after validation.
     pub async fn apply(&self, operation: Operation) -> Result<()> {
+        self.apply_from(&self.root, operation).await
+    }
+
+    /// Revalidate the initiating directory after taking the repository lease.
+    pub async fn apply_from(&self, project: &Path, operation: Operation) -> Result<()> {
         // This advisory lease covers Git subprocesses across app processes.
         let _lease = WriteLease::acquire(&self.common_dir)?;
+        let current = Self::discover(project)
+            .await
+            .context("Resolve the current Git worktree")?;
+        ensure!(
+            current.root == self.root
+                && current.git_dir == self.git_dir
+                && current.common_dir == self.common_dir,
+            "The workspace's Git worktree changed. Review the refreshed repository and try again."
+        );
         let (head, changes) = status(&self.root).await?;
         same_head(&self.head, &head)?;
         match operation {
@@ -336,6 +356,14 @@ impl Repository {
                     )
                     .await?;
                 } else {
+                    let expected = self.push_urls.as_deref().context(
+                        "No verified push destination. Refresh the remote before pushing.",
+                    )?;
+                    let urls = push_urls(&self.root, remote).await?;
+                    ensure!(
+                        expected == urls,
+                        "The effective push destination changed. Review the refreshed remote and try again."
+                    );
                     let local = head
                         .name
                         .as_ref()

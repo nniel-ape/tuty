@@ -17,6 +17,7 @@ gpui_kit::actions!(git, [SubmitCommit, CancelCommit]);
 struct Writes {
     busy: HashMap<PathBuf, ActiveWrite>,
     finished: HashMap<PathBuf, Completion>,
+    completed_repositories: HashMap<PathBuf, u64>,
     revision: u64,
     rejected_drafts: HashMap<PathBuf, CommitText>,
 }
@@ -187,14 +188,20 @@ pub(super) fn revision(cx: &App) -> u64 {
 
 /// Copy the newest result once, including when a view reopens during a write.
 pub(super) fn publish(view: &mut Git, repo: &Repository, cx: &mut Context<Git>) -> Option<u64> {
-    let result = cx.global::<Writes>().finished.get(&repo.common_dir)?;
-    if result.revision <= view.seen_write {
+    let writes = cx.global::<Writes>();
+    let revision = *writes.completed_repositories.get(&repo.common_dir)?;
+    if revision <= view.seen_write {
         return None;
     }
-    let revision = result.revision;
-    let feedback = result.feedback.clone();
+    let feedback = writes
+        .finished
+        .get(&repo.root)
+        .filter(|result| result.revision > view.seen_write)
+        .map(|result| result.feedback.clone());
     view.seen_write = revision;
-    view.set_write_feedback(Some(feedback), cx);
+    if let Some(feedback) = feedback {
+        view.set_write_feedback(Some(feedback), cx);
+    }
     Some(revision)
 }
 
@@ -304,7 +311,8 @@ impl Git {
                             }))
             }
             "git-fetch" => repo.fetch_remote.is_some(),
-            "git-pull" | "git-push" => repo.push_target.is_some(),
+            "git-pull" => repo.push_target.is_some(),
+            "git-push" => repo.push_urls.is_some(),
             _ => false,
         }
     }
@@ -405,6 +413,7 @@ impl Git {
         if let Err(error) = schedule_write(
             repo,
             operation,
+            None,
             submitted_message,
             move |succeeded, cx| {
                 let _ = view.update(cx, |view, cx| {
@@ -437,17 +446,18 @@ pub(super) fn observe_quick<T: 'static>(
 
 pub(super) fn start_quick_write(
     repo: std::sync::Arc<Repository>,
+    project: PathBuf,
     operation: Operation,
     cx: &mut App,
 ) -> anyhow::Result<()> {
-    schedule_write(repo, operation, None, |_, _| {}, cx)
+    schedule_write(repo, operation, Some(project), None, |_, _| {}, cx)
 }
 
 pub(super) fn quick_feedback(repo: &Repository, cx: &App) -> Option<(bool, String)> {
     let writes = cx.try_global::<Writes>()?;
     writes
         .finished
-        .get(&repo.common_dir)
+        .get(&repo.root)
         .map(|result| result.feedback.clone())
 }
 
@@ -459,6 +469,7 @@ pub(super) fn quick_busy(repo: &Repository, cx: &App) -> bool {
 fn schedule_write(
     repo: std::sync::Arc<Repository>,
     operation: Operation,
+    project: Option<PathBuf>,
     submitted_message: Option<CommitText>,
     complete: impl FnOnce(bool, &mut App) + 'static,
     cx: &mut App,
@@ -496,11 +507,14 @@ fn schedule_write(
     let worker = Worker::start().context("Start Git writer")?;
     let (reply, result) = oneshot::channel();
     worker.submit(async move {
-        let _ = reply.send(repo.apply(operation).await);
+        let _ = reply.send(
+            repo.apply_from(project.as_deref().unwrap_or(&repo.root), operation)
+                .await,
+        );
     })?;
     let (done, completion) = watch::channel(());
     cx.update_global::<Writes, _>(|writes, _| {
-        writes.finished.remove(&key);
+        writes.finished.remove(&root);
         writes.busy.insert(
             key.clone(),
             ActiveWrite {
@@ -528,12 +542,13 @@ fn schedule_write(
                     if succeeded {
                         writes.rejected_drafts.remove(&root);
                     } else {
-                        writes.rejected_drafts.insert(root, message);
+                        writes.rejected_drafts.insert(root.clone(), message);
                     }
                 }
                 writes.revision += 1;
+                writes.completed_repositories.insert(key, writes.revision);
                 writes.finished.insert(
-                    key,
+                    root,
                     Completion {
                         revision: writes.revision,
                         feedback,
