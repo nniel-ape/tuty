@@ -122,6 +122,7 @@ impl DividerDrag {
 
 struct Navigation {
     id: u64,
+    dashboard_pane: Option<SurfaceId>,
     show_progress: bool,
     _delay: Task<()>,
 }
@@ -302,6 +303,12 @@ impl WorkspaceView {
     }
     fn navigate(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_fold = None;
+        let dashboard_pane = match &request {
+            Request::Layout(LayoutAction::Focus { surface }) if self.dashboard.is_some() => {
+                Some(*surface)
+            }
+            _ => None,
+        };
         self.dismiss_dashboard(cx);
         self.bar.popover = None;
         self.next_navigation += 1;
@@ -349,6 +356,7 @@ impl WorkspaceView {
                 });
                 self.navigation = Some(Navigation {
                     id,
+                    dashboard_pane,
                     show_progress: false,
                     _delay: delay,
                 });
@@ -373,9 +381,11 @@ impl WorkspaceView {
             .navigation
             .as_ref()
             .is_some_and(|n| Some(n.id) == update.navigation);
-        if completed {
-            self.navigation = None;
-        }
+        let dashboard_pane = if completed {
+            self.navigation.take().and_then(|n| n.dashboard_pane)
+        } else {
+            None
+        };
         let changed = completed
             || update.layout.is_some()
             || update.connected.is_some()
@@ -401,7 +411,12 @@ impl WorkspaceView {
         if let Some(commands) = update.commands {
             self.configure(commands, cx);
         }
-        if let Some(layout) = update.layout {
+        // The layout can reach the window just before its navigation completion.
+        let layout = update.layout.or_else(|| {
+            dashboard_pane.filter(|_| !navigation_failed)?;
+            self.layout.clone()
+        });
+        if let Some(layout) = layout {
             let previous = self.presented_focus();
             if self.active().map(|item| item.id) != layout.tree.active {
                 self.bar.popover = None;
@@ -412,6 +427,14 @@ impl WorkspaceView {
                     .workspace(*id)
                     .is_some_and(|workspace| workspace.fullscreen_tools.contains(&view.surface))
             });
+            if !navigation_failed
+                && let Some(surface) = dashboard_pane
+                && let Some(workspace) = layout.tree.active_workspace()
+                && workspace.focused() == Some(surface)
+            {
+                self.fullscreen.remove(&workspace.id);
+                self.clear_scratch_visibility(&layout, cx);
+            }
             let visible = layout
                 .tree
                 .active_workspace()

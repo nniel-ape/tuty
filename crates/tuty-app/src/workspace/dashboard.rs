@@ -58,6 +58,22 @@ struct PreviewPane {
 const PAGE_SIZE: usize = 6;
 const MAX_VISIBLE_PANES: usize = 12;
 
+impl Dashboard {
+    fn selection_index(&self, visible: &[SurfaceId]) -> usize {
+        visible
+            .iter()
+            .position(|&surface| Some(surface) == self.selected)
+            .unwrap_or_default()
+    }
+}
+
+fn page_surfaces(tiles: &[Tile]) -> Vec<SurfaceId> {
+    tiles
+        .iter()
+        .flat_map(|tile| tile.panes.iter().map(|pane| pane.surface))
+        .collect()
+}
+
 impl WorkspaceView {
     pub(super) fn toggle_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dismiss_dashboard(cx) {
@@ -281,24 +297,15 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self
-            .layout
-            .as_ref()
-            .and_then(|layout| {
-                layout.tree.workspaces.iter().find(|workspace| {
-                    workspace
-                        .tabs()
-                        .any(|tab| tab.surfaces().any(|id| id == surface))
-                })
+        if self.layout.as_ref().is_some_and(|layout| {
+            layout.tree.workspaces.iter().any(|workspace| {
+                workspace
+                    .tabs()
+                    .any(|tab| tab.surfaces().any(|id| id == surface))
             })
-            .map(|workspace| workspace.id)
-        else {
-            return;
-        };
-        self.dismiss_dashboard(cx);
-        self.hide_scratch(window, cx);
-        self.fullscreen.remove(&workspace);
-        self.navigate(Request::Layout(LayoutAction::Focus { surface }), window, cx);
+        }) {
+            self.navigate(Request::Layout(LayoutAction::Focus { surface }), window, cx);
+        }
     }
 
     pub(super) fn dashboard_key(
@@ -320,7 +327,6 @@ impl WorkspaceView {
                     return false;
                 }
                 let tiles = self.dashboard_tiles(dashboard, cx);
-                let current = dashboard.selected;
                 let pages = tiles.len().div_ceil(PAGE_SIZE).max(1);
                 let page = dashboard.page.min(pages - 1);
                 let dashboard = self.dashboard.as_mut().expect("dashboard is open");
@@ -334,31 +340,17 @@ impl WorkspaceView {
                         dashboard.selected = None;
                     }
                     key => {
-                        let visible = tiles
-                            .iter()
-                            .skip(page * PAGE_SIZE)
-                            .take(PAGE_SIZE)
-                            .flat_map(|tile| tile.panes.iter().map(|pane| pane.surface))
-                            .collect::<Vec<_>>();
-                        let Some(first) = visible.first().copied() else {
+                        let visible =
+                            page_surfaces(tiles.chunks(PAGE_SIZE).nth(page).unwrap_or_default());
+                        if visible.is_empty() {
                             return true;
-                        };
-                        let index = current
-                            .and_then(|id| visible.iter().position(|&surface| surface == id));
+                        }
+                        let index = dashboard.selection_index(&visible);
                         if key == "enter" {
-                            self.open_from_dashboard(
-                                index.map_or(first, |index| visible[index]),
-                                window,
-                                cx,
-                            );
+                            self.open_from_dashboard(visible[index], window, cx);
                         } else {
-                            let backward = key == "up";
-                            let index =
-                                index.map_or(if backward { visible.len() - 1 } else { 0 }, |i| {
-                                    (i + if backward { visible.len() - 1 } else { 1 })
-                                        % visible.len()
-                                });
-                            dashboard.selected = Some(visible[index]);
+                            let step = if key == "up" { visible.len() - 1 } else { 1 };
+                            dashboard.selected = Some(visible[(index + step) % visible.len()]);
                         }
                     }
                 }
@@ -380,7 +372,7 @@ impl WorkspaceView {
         let page = dashboard.page.min(pages - 1);
         let theme = cx.theme();
         let width = (window.viewport_size().width - px(36.)).clamp(px(140.), px(278.));
-        let visible = &tiles[page * PAGE_SIZE..tiles.len().min((page + 1) * PAGE_SIZE)];
+        let visible = tiles.chunks(PAGE_SIZE).nth(page).unwrap_or_default();
         let mut sections: Vec<(WorkspaceId, &str, Vec<&Tile>)> = Vec::new();
         for tile in visible {
             if let Some((id, _, tiles)) = sections.last_mut()
@@ -391,14 +383,8 @@ impl WorkspaceView {
                 sections.push((tile.workspace, &tile.project, vec![tile]));
             }
         }
-        let selected = dashboard
-            .selected
-            .filter(|surface| {
-                visible
-                    .iter()
-                    .any(|tile| tile.panes.iter().any(|pane| pane.surface == *surface))
-            })
-            .or_else(|| visible.first()?.panes.first().map(|pane| pane.surface));
+        let surfaces = page_surfaces(visible);
+        let selected = surfaces.get(dashboard.selection_index(&surfaces)).copied();
         dashboard.painted.borrow_mut().clear();
         Some(
             deferred(

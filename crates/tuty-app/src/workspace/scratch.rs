@@ -42,6 +42,12 @@ impl Scratch {
 }
 
 impl WorkspaceView {
+    pub(super) fn clear_scratch_visibility(&mut self, layout: &Layout, cx: &App) {
+        if let Some(key) = self.scratch_key(layout, cx) {
+            self.scratch.shown.remove(&key);
+        }
+    }
+
     fn scratch_key(&self, layout: &Layout, cx: &App) -> Option<AuxiliaryKey> {
         let project = layout.tree.active_workspace();
         let appearance = settings::current(cx);

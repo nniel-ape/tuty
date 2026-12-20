@@ -87,8 +87,10 @@ def main():
         first = shown("dashboard-pane-" + left["surface"])
         assert first
         command("type Dashboard split")
-        until(lambda: shown("dashboard-pane-" + right["surface"]))
-        command("key down down enter")
+        until(lambda: any(element["selected"] for element in shown("dashboard-pane-" + left["surface"])))
+        command("key down")
+        until(lambda: any(element["selected"] for element in shown("dashboard-pane-" + right["surface"])))
+        command("key enter")
         until(lambda: not shown("workspace-dashboard") and ready(right["surface"]))
         window.type('printf "%s" "$TUTY_SESSION_ID" > selected-right')
         assert until(lambda: (alpha / "selected-right").read_text()
@@ -104,6 +106,34 @@ def main():
               and any(element["focused"] for element in shown("terminal")))
         command("click id:hide-scratch")
         until(lambda: shown("project-editor") and not shown("scratch-terminal"))
+
+        action("focus", surface=beta_shell["surface"])
+        until(lambda: ready(beta_shell["surface"]))
+        command("key cmd-shift-j")
+        until(lambda: shown("scratch-terminal")
+              and any(element["focused"] and element["label"] == "Terminal ready" for element in shown("terminal")))
+        window.type('printf "%s" "$TUTY_SESSION_ID" > scratch-before-dashboard')
+        scratch_file = beta / "scratch-before-dashboard"
+        scratch_session = until(lambda: scratch_file.read_text() if scratch_file.exists() else None)
+        assert scratch_session != beta_shell["session"]["id"]
+        action("focus", surface=left["surface"])
+        until(lambda: shown("project-editor") and not shown("scratch-terminal"))
+        command("key cmd-alt-0")
+        beta_card = "dashboard-pane-" + beta_shell["surface"]
+        until(lambda: shown(beta_card))
+        command("click id:" + beta_card)
+        until(lambda: not shown("workspace-dashboard")
+              and any(element["focused"] and element["label"] == "Terminal ready" for element in shown("terminal")))
+        window.type('printf "%s" "$TUTY_SESSION_ID" > selected-beta')
+        selected_file = beta / "selected-beta"
+        assert until(lambda: selected_file.read_text() if selected_file.exists() else None) == beta_shell["session"]["id"]
+        assert not shown("scratch-terminal")
+        command("key cmd-shift-j")
+        until(lambda: shown("scratch-terminal")
+              and any(element["focused"] and element["label"] == "Terminal ready" for element in shown("terminal")))
+        window.type('printf "%s" "$TUTY_SESSION_ID" > scratch-after-dashboard')
+        scratch_file = beta / "scratch-after-dashboard"
+        assert until(lambda: scratch_file.read_text() if scratch_file.exists() else None) == scratch_session
         print("Dashboard search, scope, attention, Escape, split navigation and stable PTY size passed.")
     finally:
         if window:
