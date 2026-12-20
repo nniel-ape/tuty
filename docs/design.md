@@ -40,19 +40,19 @@ During navigation, keep the grid at its final position. Guard the old input targ
 
 **⌃Tab** opens a switcher for the current workspace's tabs. **⌃⌘Tab** opens the workspace switcher. Both highlight the previous item first and cycle through recent items while Control is held. Add Shift to cycle backwards, release Control to switch, or press Escape to return to the original pane. Each window tracks its own recent visits. Workspaces reopen with their selected tab and focused pane. With fewer than two choices, the shortcut follows normal key handling.
 
-**Tuty → Settings…** or **⌘,** opens a modal in the current window. **Done** or **Escape** returns focus to the current terminal. Changes apply immediately. **Reset to Defaults** resets all three sections.
+**Tuty → Settings…** or **⌘,** opens a modal in the current window. **Done** or **Escape** returns focus to the active surface. Changes apply immediately. **Reset to Defaults** resets application preferences.
 
 - **General** controls local scroll speed, optional right-click paste, workspace row expansion and confirmation for **Terminate Session…**. Skipping that confirmation requires an explicit opt-out both in the current window and on disk. Tab and pane close actions always check for running work.
-- **Appearance** controls System, Light or Dark mode, a theme for each appearance, interface and terminal fonts, terminal colors, line height, padding and cursor, sidebar density and inactive pane dimming. Default sizes are 15 px for the system interface font and 14 px for Menlo. Terminal line height is a percentage with a minimum based on font metrics.
-- **Interface** controls title bar and sidebar actions, labels, icons and activity indicators. Hiding an action leaves its palette command available.
+- **Appearance** controls System, Light or Dark mode, a theme for each appearance, the interface font, sidebar density and inactive pane dimming. The interface font defaults to 15 px.
+- **Interface** controls title bar and sidebar actions, labels, icons and activity indicators. Hiding an action leaves its palette command available. **Tool transitions** controls the short fades when opening fullscreen tools and returning to the workspace.
 
 For private-use prompt icons missing from the selected terminal font, Tuty uses an installed Nerd Font when available. It prefers a fixed-width symbol face and keeps the selected font's terminal cell dimensions.
 
-Preferences are written atomically to `~/Library/Application Support/Tuty/settings-v2.toml` under `[general]`, `[appearance]`, `[terminal]` and `[interface]`. The development build starts with fresh settings. It leaves the old `appearance.toml` untouched. Set `TUTY_SETTINGS` to isolate test settings.
+Preferences are written atomically to `~/Library/Application Support/Tuty/settings-v2.toml`. Set `TUTY_SETTINGS` to isolate test settings.
 
 ## Interface settings
 
-**Settings → Terminal** contains terminal display preferences, Scratch scope and the global Quick Terminal shortcut. **Settings → Dashboard** controls whether Dashboard initially shows all workspaces or the current workspace. **Settings → Extensions** sets the application defaults for Editor and Git.
+**Settings → Terminal** controls the font, colors, line height, padding and cursor, as well as Scratch scope and the global Quick Terminal shortcut. The terminal font defaults to 14 px Menlo. Terminal line height is a percentage with a minimum based on font metrics. **Settings → Dashboard** controls whether Dashboard initially shows all workspaces or the current workspace. **Settings → Extensions** sets the application defaults for Editor and Git.
 
 In **Settings → Keybindings**, click a workspace action's shortcut and press a Command or Control combination. Reset the action to restore its default. Application-level macOS shortcuts and the tab and workspace switcher gestures retain their system bindings. Settings still opens in the originating window.
 
