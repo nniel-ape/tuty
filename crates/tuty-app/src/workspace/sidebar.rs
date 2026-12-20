@@ -232,7 +232,13 @@ impl WorkspaceView {
             .filter_map(|s| self.activity(s))
             .filter(|a| a.notification.is_some())
             .count();
-        let hint = format!("{}\n{}", item.name, item.root.display());
+        let config = self.project_config(item.id);
+        let display_name = self.effective_workspace_name(item).to_owned();
+        let project_color = config.and_then(|config| config.workspace.color());
+        let project_icon = config
+            .and_then(|config| config.workspace.icon)
+            .map(|icon| icon.icon());
+        let hint = format!("{}\n{}", display_name, item.root.display());
         div()
             .id(group.clone())
             .group(group.clone())
@@ -269,7 +275,11 @@ impl WorkspaceView {
                     } else {
                         theme.muted_foreground
                     })
-                    .child(Icon::new(IconName::LayoutGrid).with_size(px(14.)))
+                    .child(
+                        Icon::new(project_icon.unwrap_or(IconName::LayoutGrid))
+                            .with_size(px(14.))
+                            .when_some(project_color, |icon, color| icon.text_color(color)),
+                    )
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.set_expanded(workspace, !expanded, cx)
                     }))
@@ -279,7 +289,7 @@ impl WorkspaceView {
                 self.hint(format!("workspace-{workspace}"), hint)
                     .test_support()
                     .role(Role::TreeItem)
-                    .aria_label(item.name.clone())
+                    .aria_label(display_name.clone())
                     .aria_selected(selected)
                     .aria_expanded(expanded)
                     .min_w_0()
@@ -298,7 +308,7 @@ impl WorkspaceView {
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .child(item.name.clone()),
+                            .child(display_name.clone()),
                     )
                     .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                     .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {

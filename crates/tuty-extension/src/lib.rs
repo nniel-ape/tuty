@@ -43,6 +43,7 @@ pub enum Intent {
     ShowChanges(PathBuf),
     FileSaved(PathBuf),
     DraftPaths(Vec<PathBuf>),
+    EditorExclusions(Vec<PathBuf>),
     Command(&'static str),
 }
 

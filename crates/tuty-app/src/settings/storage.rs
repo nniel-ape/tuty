@@ -40,7 +40,7 @@ fn parse(source: &str) -> Result<Appearance> {
 
 // Merge only explicitly edited keys, including edits from other GUI processes.
 #[derive(Default)]
-pub(super) struct Edit(std::collections::BTreeMap<Vec<String>, toml::Value>);
+pub(super) struct Edit(std::collections::BTreeMap<Vec<String>, Option<toml::Value>>);
 impl Edit {
     fn table(value: &Appearance) -> toml::Table {
         toml::Table::try_from(value).expect("settings consist of serializable sections")
@@ -74,13 +74,26 @@ impl Edit {
         next: &toml::Table,
         reset: bool,
     ) {
-        for (key, value) in next {
+        let empty = toml::Table::new();
+        for key in previous
+            .keys()
+            .chain(next.keys().filter(|key| !previous.contains_key(*key)))
+        {
             path.push(key.clone());
-            let before = &previous[key];
-            if let (Some(before), Some(after)) = (before.as_table(), value.as_table()) {
-                self.collect(path, before, after, reset);
-            } else if reset || before != value {
-                self.0.insert(path.clone(), value.clone());
+            let before = previous.get(key);
+            let after = next.get(key);
+            match (before, after) {
+                (Some(toml::Value::Table(before)), Some(toml::Value::Table(after))) => {
+                    self.collect(path, before, after, reset);
+                }
+                (None, Some(toml::Value::Table(after))) => self.collect(path, &empty, after, reset),
+                (Some(toml::Value::Table(before)), None) => {
+                    self.collect(path, before, &empty, reset)
+                }
+                _ if reset || before != after => {
+                    self.0.insert(path.clone(), after.cloned());
+                }
+                _ => {}
             }
             path.pop();
         }
@@ -95,10 +108,24 @@ impl Edit {
         for (path, value) in &self.0 {
             let (key, sections) = path.split_last().expect("settings edit has a field");
             let mut section = &mut table;
-            for part in sections {
-                section = section[part].as_table_mut().expect("settings section");
+            if let Some(value) = value {
+                for part in sections {
+                    section = section
+                        .entry(part.clone())
+                        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                        .as_table_mut()
+                        .expect("settings section");
+                }
+                section.insert(key.clone(), value.clone());
+            } else {
+                let mut target = Some(section);
+                for part in sections {
+                    target = target.and_then(|table| table.get_mut(part)?.as_table_mut());
+                }
+                if let Some(section) = target {
+                    section.remove(key);
+                }
             }
-            section.insert(key.clone(), value.clone());
         }
         table
     }

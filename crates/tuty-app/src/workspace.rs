@@ -8,6 +8,7 @@ mod dashboard;
 mod extensions;
 mod menus;
 mod palette;
+mod project_settings;
 mod rename;
 mod scratch;
 mod sidebar;
@@ -18,8 +19,8 @@ use crate::{
     CloseWindow, settings,
     terminal::{PaneEvent, TerminalView},
 };
-use commands::{Builtin, Origin};
-pub(crate) use commands::{NewTab, OpenSettings, Reconnect, Terminate, bind, menus};
+use commands::Origin;
+pub(crate) use commands::{Builtin, NewTab, OpenSettings, Reconnect, Terminate, bind, menus};
 use connection::{Command, Connection, ShellRestore, Update};
 use gpui_kit::{
     assets::IconName,
@@ -135,6 +136,7 @@ pub(super) struct WorkspaceView {
     socket: PathBuf,
     connection: Connection,
     layout: Option<Layout>,
+    project_settings: HashMap<WorkspaceId, settings::projects::Loaded>,
     expanded: HashSet<WorkspaceId>,
     pending_fold: Option<Task<()>>,
     panes: HashMap<SurfaceId, Pane>,
@@ -173,6 +175,7 @@ impl WorkspaceView {
     pub fn new(socket: PathBuf, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let connection = Connection::start(socket.clone(), cwd);
         Self::observe_bar_status(window, cx);
+        Self::watch_projects(window, cx);
         Self::with_connection(socket, connection, window, cx)
     }
 
@@ -236,6 +239,7 @@ impl WorkspaceView {
             socket,
             connection,
             layout: None,
+            project_settings: HashMap::new(),
             expanded: HashSet::new(),
             pending_fold: None,
             panes: HashMap::new(),
@@ -437,6 +441,7 @@ impl WorkspaceView {
             let previous_origin = self.origin();
             self.switch_history.observe(&layout.tree);
             self.layout = Some(layout);
+            self.sync_extension_preferences(window, cx);
             let current = self.origin();
             self.reconcile_switcher(window, cx);
             if previous_origin.workspace != current.workspace || previous_origin.tab != current.tab
@@ -971,7 +976,7 @@ impl WorkspaceView {
             )
             .child(
                 Button::new(id)
-                    .label(format!("{label}  {}", command.shortcut()))
+                    .label(format!("{label}  {}", command.shortcut(cx)))
                     .primary()
                     .disabled(!self.available(command, cx))
                     .on_click(
@@ -1112,7 +1117,7 @@ impl WorkspaceView {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let enabled = self.available(action, cx);
-        let shortcut = action.shortcut();
+        let shortcut = action.shortcut(cx);
         let hint = if !enabled && !self.connected {
             "Reconnect to use this action".to_owned()
         } else if !enabled && self.active().is_none() {
@@ -1165,7 +1170,7 @@ impl WorkspaceView {
         let split = tab.is_some_and(|t| t.right.is_some());
         let name = active
             .filter(|_| opts.workspace_name)
-            .map(|w| w.name.clone());
+            .map(|w| self.effective_workspace_name(w).to_owned());
         let dashboard = self.dashboard.is_some();
         let tool = self
             .fullscreen_surface()
@@ -1344,20 +1349,24 @@ impl WorkspaceView {
                             })),
                     )
             }))
-            .child(self.tool(
-                "toggle-scratch",
-                IconName::SquareTerminal,
-                "Scratch Terminal",
-                Builtin::ToggleScratch,
-                cx,
-            ))
-            .child(self.tool(
-                "toggle-dashboard",
-                IconName::LayoutGrid,
-                "Dashboard",
-                Builtin::Dashboard,
-                cx,
-            ))
+            .children(opts.scratch_button.then(|| {
+                self.tool(
+                    "toggle-scratch",
+                    IconName::SquareTerminal,
+                    "Scratch Terminal",
+                    Builtin::ToggleScratch,
+                    cx,
+                )
+            }))
+            .children(opts.dashboard_button.then(|| {
+                self.tool(
+                    "toggle-dashboard",
+                    IconName::LayoutGrid,
+                    "Dashboard",
+                    Builtin::Dashboard,
+                    cx,
+                )
+            }))
             .children(self.pinned_extension_items(viewport - leading, cx))
             .children((opts.split).then(|| {
                 let (id, label, action) = if let Some(t) = tab.filter(|_| split) {
@@ -1400,114 +1409,130 @@ impl Render for WorkspaceView {
         } else {
             self.sidebar_extent(window)
         };
-        let area = div()
-            .relative()
-            .min_w_0()
-            .h_full()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .children(self.recovery_notice(cx))
-            .children((!self.message.is_empty()).then(|| {
-                let connecting = self.message == "Connecting…";
-                self.notice("workspace-status", self.message.clone(), !connecting, cx)
-                    .children((!self.connected && !connecting).then(|| {
-                        Button::new("reconnect-workspaces")
-                            .small()
-                            .outline()
-                            .label("Reconnect")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.perform(Builtin::Reconnect, window, cx)
-                            }))
-                    }))
-                    .children(self.connected.then(|| {
-                        Button::new("dismiss-error")
+        let area =
+            div()
+                .relative()
+                .min_w_0()
+                .h_full()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .children(self.recovery_notice(cx))
+                .children((!self.message.is_empty()).then(|| {
+                    let connecting = self.message == "Connecting…";
+                    self.notice("workspace-status", self.message.clone(), !connecting, cx)
+                        .children((!self.connected && !connecting).then(|| {
+                            Button::new("reconnect-workspaces")
+                                .small()
+                                .outline()
+                                .label("Reconnect")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.perform(Builtin::Reconnect, window, cx)
+                                }))
+                        }))
+                        .children(self.connected.then(|| {
+                            Button::new("dismiss-error")
+                                .small()
+                                .ghost()
+                                .icon(IconName::X)
+                                .accessibility_label("Dismiss message")
+                                .tooltip("Dismiss message")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.message.clear();
+                                    cx.notify();
+                                }))
+                        }))
+                }))
+                .children(self.project_configuration_error().map(|message| {
+                    self.notice("project-config-error", message.to_owned(), true, cx)
+                }))
+                .children(self.custom.error.as_ref().map(|error| {
+                    self.notice("config-error", error.clone(), true, cx).child(
+                        Button::new("dismiss-config-error")
                             .small()
                             .ghost()
                             .icon(IconName::X)
-                            .accessibility_label("Dismiss message")
-                            .tooltip("Dismiss message")
+                            .accessibility_label("Dismiss configuration error")
+                            .tooltip("Dismiss configuration error")
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.message.clear();
+                                view.custom.error = None;
                                 cx.notify();
-                            }))
-                    }))
-            }))
-            .children(self.custom.error.as_ref().map(|error| {
-                self.notice("config-error", error.clone(), true, cx).child(
-                    Button::new("dismiss-config-error")
-                        .small()
-                        .ghost()
-                        .icon(IconName::X)
-                        .accessibility_label("Dismiss configuration error")
-                        .tooltip("Dismiss configuration error")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.custom.error = None;
-                            cx.notify();
-                        })),
-                )
-            }))
-            .child(
-                div()
-                    .min_h_0()
-                    .min_w_0()
-                    .flex_1()
-                    .relative()
-                    .children(self.fullscreen_surface().and_then(|id| {
-                        fullscreen.map(|tool| {
-                            div()
-                                .id(format!("pane-{id}"))
-                                .test_support()
-                                .role(Role::Group)
-                                .aria_label("Focused extension pane")
-                                .size_full()
-                                .flex()
-                                .flex_col()
-                                .child(tool.view())
-                        })
-                    }))
-                    .children(
-                        active
-                            .filter(|_| fullscreen.is_none())
-                            .map(|item| self.terminal_area(item, cx)),
+                            })),
                     )
-                    .children(
-                        (active.is_none() && self.connected).then(|| self.empty_area(None, cx)),
-                    ),
-            )
-            .children(self.scratch_panel(window, cx))
-            // Block the old PTY, leaving the sidebar available for the
-            // second click of a double-click on a previously inactive tab.
-            .children(self.navigation.as_ref().map(|pending| {
-                div()
-                    .id("switching-terminal")
-                    .test_support()
-                    .role(Role::Status)
-                    .aria_label("Switching terminal")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .flex()
-                    .justify_center()
-                    .items_start()
-                    .children(pending.show_progress.then(|| {
-                        div()
-                            .id("navigation-progress")
-                            .test_support()
-                            .role(Role::Status)
-                            .aria_label("Switching terminal…")
-                            .mt_2()
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(theme.popover)
-                            .text_color(theme.popover_foreground)
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_sm()
-                            .child("Switching terminal…")
-                    }))
-            }));
+                }))
+                .child(
+                    div()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex_1()
+                        .relative()
+                        .children(self.fullscreen_surface().and_then(|id| {
+                            fullscreen.map(|tool| {
+                                div()
+                                    .id(format!("pane-{id}"))
+                                    .test_support()
+                                    .role(Role::Group)
+                                    .aria_label("Focused extension pane")
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(tool.view())
+                                    .map(|pane| {
+                                        if settings::current(cx).interface.tool_animations {
+                                            pane.with_animation(
+                                                format!("fullscreen-tool-enter-{id}"),
+                                                Animation::new(Duration::from_millis(130)),
+                                                |pane, progress| pane.opacity(progress),
+                                            )
+                                            .into_any_element()
+                                        } else {
+                                            pane.into_any_element()
+                                        }
+                                    })
+                            })
+                        }))
+                        .children(
+                            active
+                                .filter(|_| fullscreen.is_none())
+                                .map(|item| self.terminal_area(item, cx)),
+                        )
+                        .children(
+                            (active.is_none() && self.connected).then(|| self.empty_area(None, cx)),
+                        ),
+                )
+                .children(self.scratch_panel(window, cx))
+                // Block the old PTY, leaving the sidebar available for the
+                // second click of a double-click on a previously inactive tab.
+                .children(self.navigation.as_ref().map(|pending| {
+                    div()
+                        .id("switching-terminal")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label("Switching terminal")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .flex()
+                        .justify_center()
+                        .items_start()
+                        .children(pending.show_progress.then(|| {
+                            div()
+                                .id("navigation-progress")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label("Switching terminal…")
+                                .mt_2()
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.popover)
+                                .text_color(theme.popover_foreground)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_sm()
+                                .child("Switching terminal…")
+                        }))
+                }));
         div()
             .relative()
             .size_full()

@@ -40,13 +40,13 @@ struct Tree {
 }
 
 impl Tree {
-    fn load(root: &Path, expanded: &HashSet<PathBuf>) -> (Self, Result<()>) {
+    fn load(root: &Path, expanded: &HashSet<PathBuf>, excluded: &[PathBuf]) -> (Self, Result<()>) {
         let mut tree = Self {
             rows: Vec::new(),
             git_batches: vec![(root.to_owned(), Vec::new())],
             git_dirs: Vec::new(),
         };
-        let result = tree.list(root, expanded, 0, 0);
+        let result = tree.list(root, expanded, excluded, 0, 0);
         if !tree.rows.is_empty()
             && let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -63,6 +63,7 @@ impl Tree {
         &mut self,
         path: &Path,
         expanded: &HashSet<PathBuf>,
+        excluded: &[PathBuf],
         depth: usize,
         mut batch: usize,
     ) -> Result<()> {
@@ -78,7 +79,9 @@ impl Tree {
                 }
                 continue;
             }
-            if child.file_name() == ".DS_Store" {
+            if child.file_name() == ".DS_Store"
+                || excluded.iter().any(|path| child.path().starts_with(path))
+            {
                 continue;
             }
             entries.push(Entry {
@@ -96,7 +99,7 @@ impl Tree {
             self.git_batches[batch].1.push(self.rows.len());
             self.rows.push(entry);
             if descend {
-                self.list(&path, expanded, depth + 1, batch)?;
+                self.list(&path, expanded, excluded, depth + 1, batch)?;
             }
         }
         Ok(())
@@ -248,6 +251,7 @@ pub(super) struct Project {
     pub show_tree: Option<bool>,
     rows: Vec<Entry>,
     pub(super) expanded: HashSet<PathBuf>,
+    pub(super) excluded: Vec<PathBuf>,
     pub(super) git_dirs: Vec<PathBuf>,
     tree_task: Option<Task<()>>,
     pub(super) tree_cursor: Option<PathBuf>,
@@ -261,7 +265,14 @@ pub(super) struct Project {
 
 impl Editor {
     pub(super) fn reveal_file(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if path == self.root || !path.starts_with(&self.root) {
+        if path == self.root
+            || !path.starts_with(&self.root)
+            || self
+                .project
+                .excluded
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+        {
             return;
         }
         self.project.tree_cursor = Some(path.to_path_buf());
@@ -353,9 +364,10 @@ impl Editor {
     pub(super) fn refresh_tree(&mut self, cx: &mut Context<Self>) {
         let root = self.root.clone();
         let expanded = self.project.expanded.clone();
+        let excluded = self.project.excluded.clone();
         let job = cx
             .background_executor()
-            .spawn(async move { Tree::load(&root, &expanded) });
+            .spawn(async move { Tree::load(&root, &expanded, &excluded) });
         self.project.tree_task = Some(cx.spawn(async move |view, cx| {
             let (tree, result) = job.await;
             let _ = view.update(cx, |view, cx| {
@@ -628,7 +640,8 @@ mod tests {
         git(repo, &["add", "src/both.txt", "src/staged.txt"]);
         fs::write(root.join("both.txt"), "working\n").unwrap();
         fs::write(untracked.join("unknown.txt"), "new\n").unwrap();
-        let (Tree { rows, .. }, result) = Tree::load(&root, &HashSet::from([untracked.clone()]));
+        let (Tree { rows, .. }, result) =
+            Tree::load(&root, &HashSet::from([untracked.clone()]), &[]);
         result.unwrap();
         let code = |path: &Path| rows.iter().find(|row| row.path == path).unwrap().git;
         assert_eq!(code(&root.join("both.txt")), Some(*b"AM"));
@@ -667,7 +680,7 @@ mod tests {
         let sub = linked.join("project");
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("note.txt"), "file").unwrap();
-        let (tree, result) = Tree::load(&sub, &HashSet::new());
+        let (tree, result) = Tree::load(&sub, &HashSet::new(), &[]);
         result.unwrap();
         let expected = source.join(".git/worktrees/linked").canonicalize().unwrap();
         assert_eq!(tree.git_dirs, vec![expected]);
@@ -698,7 +711,7 @@ mod tests {
             fs::write(root.join(path), "").unwrap();
         }
         git(&root, &["add", "-f", "--", "tracked.log"]);
-        let (Tree { rows, .. }, result) = Tree::load(&root, &HashSet::from([nested]));
+        let (Tree { rows, .. }, result) = Tree::load(&root, &HashSet::from([nested]), &[]);
         result.unwrap();
         let ignored = |path| {
             rows.iter()
@@ -715,7 +728,7 @@ mod tests {
         assert!(!ignored("keep.log"));
         assert!(!ignored("tracked.log"));
         fs::write(repo.join(".gitignore"), "").unwrap();
-        let (Tree { rows, .. }, result) = Tree::load(&root, &HashSet::new());
+        let (Tree { rows, .. }, result) = Tree::load(&root, &HashSet::new(), &[]);
         result.unwrap();
         assert!(rows.iter().all(|row| !row.ignored));
     }
@@ -724,7 +737,7 @@ mod tests {
     fn tree_lists_files_normally_outside_git() {
         let project = tempfile::tempdir().unwrap();
         fs::write(project.path().join("visible.txt"), "").unwrap();
-        let (Tree { rows, .. }, result) = Tree::load(project.path(), &HashSet::new());
+        let (Tree { rows, .. }, result) = Tree::load(project.path(), &HashSet::new(), &[]);
         result.unwrap();
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].ignored);

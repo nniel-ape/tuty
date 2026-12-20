@@ -311,7 +311,7 @@ impl WorkspaceView {
                         let workspace = tree.workspace(id)?;
                         (
                             format!("switch-workspace-{id}"),
-                            workspace.name.clone(),
+                            self.effective_workspace_name(workspace).to_owned(),
                             Some(workspace.root.to_string_lossy().into_owned()),
                             IconName::Folder,
                         )

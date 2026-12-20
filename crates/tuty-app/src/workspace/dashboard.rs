@@ -161,7 +161,7 @@ impl WorkspaceView {
         });
         self.dashboard = Some(Dashboard {
             search: search.clone(),
-            current_workspace: false,
+            current_workspace: crate::settings::current(cx).dashboard.current_workspace,
             filter: Filter::All,
             page: 0,
             selected: self.active().and_then(|workspace| workspace.focused()),
@@ -218,7 +218,10 @@ impl WorkspaceView {
             .filter_map(|(workspace, tab)| {
                 let title = self.tab_title(tab, cx);
                 if !title.to_lowercase().contains(&query)
-                    && !workspace.name.to_lowercase().contains(&query)
+                    && !self
+                        .effective_workspace_name(workspace)
+                        .to_lowercase()
+                        .contains(&query)
                 {
                     return None;
                 }
@@ -262,7 +265,7 @@ impl WorkspaceView {
                     });
                 included.then_some(Tile {
                     workspace: workspace.id,
-                    project: workspace.name.clone(),
+                    project: self.effective_workspace_name(workspace).to_owned(),
                     tab: tab.id,
                     title,
                     ratio: tab.ratio,

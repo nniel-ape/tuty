@@ -106,7 +106,7 @@ impl WorkspaceView {
         };
         for &builtin in Builtin::ALL {
             if self.available(builtin, cx) {
-                let keys = builtin.shortcut();
+                let keys = builtin.shortcut(cx);
                 let title = if palette
                     .origin
                     .surface
@@ -179,7 +179,7 @@ impl WorkspaceView {
             for workspace in &layout.tree.workspaces {
                 let path = workspace.root.to_string_lossy();
                 add(
-                    &workspace.name,
+                    self.effective_workspace_name(workspace),
                     format!("Workspace  ·  {path}"),
                     Some(&path),
                     IconName::Folder,
@@ -190,7 +190,11 @@ impl WorkspaceView {
                 for (n, tab) in workspace.tabs.iter().enumerate() {
                     add(
                         &self.tab_title(tab, cx),
-                        format!("Tab {}  ·  {}", n + 1, workspace.name),
+                        format!(
+                            "Tab {}  ·  {}",
+                            n + 1,
+                            self.effective_workspace_name(workspace)
+                        ),
                         Some(&path),
                         if tab.right.is_some() {
                             IconName::Columns2
@@ -276,7 +280,7 @@ impl WorkspaceView {
             .with_highlights(ranges.into_iter().map(|range| (range, highlight)));
         let id = row.target.element_id();
         let detail = match &row.target {
-            Target::Builtin(command) if compact => command.shortcut().to_owned(),
+            Target::Builtin(command) if compact => command.shortcut(cx),
             _ => row.detail.clone(),
         };
         crate::hint(id, row.hint)

@@ -1,6 +1,7 @@
 //! User-wide presentation settings and their dialog.
 use crate::terminal::colors::TerminalColors;
 pub(crate) mod extension_bar;
+pub(crate) mod projects;
 mod storage;
 mod themes;
 use gpui_kit::{assets::IconName, component::switch::Switch};
@@ -17,7 +18,7 @@ use gpui_kit::{
     *,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 use storage::{Edit, Writer, load};
 use themes::Catalog;
 
@@ -43,6 +44,10 @@ pub(crate) struct Appearance {
     pub terminal: Terminal,
     pub interface: Interface,
     pub extension_bar: extension_bar::ExtensionBar,
+    pub projects: projects::Projects,
+    pub extensions: projects::EnabledExtensions,
+    pub dashboard: Dashboard,
+    pub keybindings: Keybindings,
 }
 
 macro_rules! preferences {
@@ -105,6 +110,15 @@ pub(crate) enum Cursor {
     Beam,
     Underline,
 }
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct Keybindings {
+    pub commands: BTreeMap<String, String>,
+}
+
+preferences!(Dashboard {
+    current_workspace: bool = false,
+});
 preferences!(Interface {
     sidebar_toggle: bool = true,
     workspace_name: bool = true,
@@ -115,17 +129,23 @@ preferences!(Interface {
     workspace_icons: bool = true,
     session_icons: bool = true,
     activity: bool = true,
+    tool_animations: bool = true,
+    dashboard_button: bool = true,
+    scratch_button: bool = true,
     palette: bool = true,
 });
 
-pub(crate) fn edit_extension_bar(
+pub(crate) fn edit_project_bar(
     window: &mut Window,
     cx: &mut App,
-    edit: impl FnOnce(&mut extension_bar::ExtensionBar),
+    root: String,
+    panel: extension_bar::ExtensionBar,
 ) {
     let store = cx.global::<Settings>().0.clone();
     store.update(cx, |store, cx| {
-        store.change(window, cx, |appearance| edit(&mut appearance.extension_bar))
+        store.change(window, cx, |appearance| {
+            appearance.projects.overrides.entry(root).or_default().panel = Some(panel);
+        })
     });
 }
 
@@ -432,8 +452,13 @@ pub(super) fn show_page(
     cx: &mut App,
 ) {
     let store = cx.global::<Settings>().0.clone();
+    let root = workspace
+        .as_ref()
+        .and_then(|view| view.upgrade())
+        .and_then(|view| view.read(cx).project_root());
     let panel = cx.new(|cx| {
         let mut panel = Panel::new(store, window, cx);
+        panel.project_root = root;
         panel.page = page;
         panel
     });
@@ -465,7 +490,10 @@ pub(super) fn show_page(
 type FontSelect = SelectState<SearchableVec<SharedString>>;
 
 struct Panel {
-    pages: [FocusHandle; 4],
+    pages: [FocusHandle; 10],
+    recording_shortcut: Option<crate::workspace::Builtin>,
+    shortcut_error: Option<String>,
+    project_root: Option<PathBuf>,
     page: usize,
     themes: [Entity<FontSelect>; 3],
     store: Entity<Store>,
@@ -474,6 +502,147 @@ struct Panel {
 }
 
 impl Panel {
+    fn keybinding_settings(&self, cx: &Context<Self>) -> Div {
+        use crate::workspace::Builtin;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(self.shortcut_error.as_ref().map(|error| {
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(error.clone())
+            }))
+            .children(
+                Builtin::ALL
+                    .iter()
+                    .copied()
+                    .filter(|command| *command != Builtin::Settings)
+                    .map(|command| {
+                        let key = command.preference_key();
+                        let override_set = self
+                            .store
+                            .read(cx)
+                            .appearance
+                            .keybindings
+                            .commands
+                            .contains_key(key);
+                        let mut label = command.shortcut(cx);
+                        if label.is_empty() {
+                            label = "Set Shortcut".into();
+                        }
+                        if self.recording_shortcut == Some(command) {
+                            label = "Press a Shortcut".into();
+                        }
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().truncate().child(command.title()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(format!("shortcut-{key}"))
+                                            .small()
+                                            .outline()
+                                            .label(label)
+                                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                                panel.recording_shortcut = Some(command);
+                                                panel.shortcut_error = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .children(override_set.then(|| {
+                                        Button::new(format!("reset-shortcut-{key}"))
+                                            .small()
+                                            .ghost()
+                                            .label("Reset")
+                                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                                panel.store.update(cx, |store, cx| {
+                                                    store.change(window, cx, |appearance| {
+                                                        appearance.keybindings.commands.remove(key);
+                                                    })
+                                                });
+                                            }))
+                                    })),
+                            )
+                    }),
+            )
+    }
+
+    fn record_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::workspace::Builtin;
+        let Some(command) = self.recording_shortcut else {
+            return;
+        };
+        let stroke = &event.keystroke;
+        if stroke.key == "escape" && !stroke.modifiers.modified() {
+            self.recording_shortcut = None;
+            self.shortcut_error = None;
+            cx.notify();
+            return;
+        }
+        let name = stroke.unparse(OperatingSystem::Mac);
+        let reserved = [
+            "cmd-q",
+            "cmd-w",
+            "cmd-shift-w",
+            "cmd-,",
+            "cmd-shift-p",
+            "ctrl-tab",
+            "ctrl-cmd-tab",
+            "ctrl-shift-tab",
+            "ctrl-cmd-shift-tab",
+            "cmd-c",
+            "cmd-v",
+            "cmd-a",
+        ];
+        let conflict = Builtin::ALL.iter().copied().any(|other| {
+            other != command
+                && (!other.default_key().is_empty()
+                    && Keystroke::parse(other.default_key())
+                        .is_ok_and(|key| key.unparse(OperatingSystem::Mac) == name)
+                    || self
+                        .store
+                        .read(cx)
+                        .appearance
+                        .keybindings
+                        .commands
+                        .get(other.preference_key())
+                        .is_some_and(|key| key == &name))
+        });
+        if !stroke.modifiers.platform && !stroke.modifiers.control
+            || reserved.contains(&name.as_str())
+            || conflict
+        {
+            self.shortcut_error =
+                Some("Choose an unused key combination with Command or Control.".into());
+            cx.notify();
+            return;
+        }
+        self.store.update(cx, |store, cx| {
+            store.change(window, cx, |appearance| {
+                appearance
+                    .keybindings
+                    .commands
+                    .insert(command.preference_key().into(), name);
+            })
+        });
+        self.recording_shortcut = None;
+        self.shortcut_error = None;
+        cx.notify();
+    }
+
     fn theme_names(index: usize, cx: &App) -> Vec<SharedString> {
         let mut names: Vec<SharedString> = cx
             .global::<Catalog>()
@@ -590,6 +759,9 @@ impl Panel {
         });
         Self {
             pages: std::array::from_fn(|_| cx.focus_handle()),
+            project_root: None,
+            recording_shortcut: None,
+            shortcut_error: None,
             page: 1,
             themes,
             store,
@@ -819,7 +991,7 @@ impl Render for Panel {
                     .child(div().text_sm().text_color(theme.muted_foreground).child(SESSION_HELP));
                 body.child(mouse).child(sessions)
             }
-            1 => {
+            1 | 7 => {
                 let appearance_group = group("Appearance")
                     .child(setting("Theme", "System follows the light or dark appearance of macOS.").row(mode_control))
                     .child(setting("Dark theme", "The interface palette used in dark mode.").row(pick(0, "dark-theme")))
@@ -972,8 +1144,8 @@ impl Render for Panel {
                         |a| &mut a.appearance.inactive_mute,
                         cx,
                     ));
-                body.child(appearance_group)
-                    .child(terminals)
+                if self.page == 1 { body.child(appearance_group).child(sidebar) } else {
+                    body.child(terminals)
                     .child(
                         group("Scratch Terminal").child(
                             setting("Scope", "Choose where Scratch Terminal keeps its shell.")
@@ -994,7 +1166,7 @@ impl Render for Panel {
                                     .map(|error| div().text_sm().child(error.to_owned())),
                             ),
                     )
-                    .child(sidebar)
+                }
             }
             2 => {
                 let titlebar = group("Title bar")
@@ -1025,7 +1197,10 @@ impl Render for Panel {
                             "Show the button to split a tab or switch between its two panes.",
                         ),
                         |a| &mut a.interface.split,
-                    ));
+                    ))
+                    .child(toggle(setting("Dashboard button", "Show Dashboard in the title bar."), |a| &mut a.interface.dashboard_button))
+                    .child(toggle(setting("Scratch button", "Show Scratch Terminal in the title bar."), |a| &mut a.interface.scratch_button))
+                    .child(toggle(setting("Tool transitions", "Animate transitions into fullscreen tools."), |a| &mut a.interface.tool_animations));
                 let sidebar = group("Sidebar")
                     .child(toggle(
                         setting("New workspace", "Show the button to open a project folder in the sidebar."),
@@ -1061,13 +1236,32 @@ impl Render for Panel {
                     ));
                 body.child(titlebar).child(sidebar)
             }
-            _ => body.child(extension_bar::controls(appearance, group, cx)),
+            3 => body.child(extension_bar::controls(appearance, group, cx)),
+            4 => body.child(group("Personal project settings").child(projects::project_controls(appearance, self.project_root.as_deref(), cx))),
+            5 => body.child(group("Built-in extensions")
+                .child(toggle(setting("Editor", "Allow Editor by default in newly opened projects."), |a| &mut a.extensions.editor))
+                .child(toggle(setting("Git", "Allow Git by default in newly opened projects."), |a| &mut a.extensions.git))),
+            6 => body.child(group("Dashboard").child(toggle(
+                setting("Current Workspace", "Start Dashboard with the current workspace selected."),
+                |a| &mut a.dashboard.current_workspace,
+            ))),
+            8 => body.child(group("Workspace shortcuts").child(self.keybinding_settings(cx))),
+            _ => body.child(group("Automation").child(div().text_sm().child(
+                "Automation commands and hooks are configured in the user config.toml. Project settings describe the workspace interface.",
+            ))),
+
         };
         div()
             .id("appearance-settings")
             .test_support()
             .role(Role::Group)
             .aria_label("Settings")
+            .capture_key_down(cx.listener(|panel, event: &KeyDownEvent, window, cx| {
+                if panel.recording_shortcut.is_some() {
+                    panel.record_shortcut(event, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|panel, event: &KeyDownEvent, w, cx| {
                 if let Some(i) = panel.pages.iter().position(|f| f.is_focused(w)) {
                     let len = panel.pages.len();
@@ -1093,6 +1287,7 @@ impl Render for Panel {
                 div()
                     .flex()
                     .justify_center()
+                    .flex_wrap()
                     .gap_2()
                     .py_2()
                     .border_b_1()
@@ -1103,6 +1298,12 @@ impl Render for Panel {
                             ("Appearance", IconName::Palette),
                             ("Interface", IconName::AppWindow),
                             ("Extension Bar", IconName::LayoutGrid),
+                            ("Workspaces", IconName::Folder),
+                            ("Extensions", IconName::FileCode),
+                            ("Dashboard", IconName::LayoutGrid),
+                            ("Terminal", IconName::SquareTerminal),
+                            ("Keybindings", IconName::Command),
+                            ("Automation", IconName::Terminal),
                         ]
                         .into_iter()
                         .enumerate()

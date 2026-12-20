@@ -45,13 +45,15 @@ impl WorkspaceView {
             loop {
                 let query = view.update_in(cx, |host, _, cx| {
                     let workspace = host.active()?;
-                    let bar = &settings::current(cx).extension_bar;
+                    let bar = host.effective_bar(cx);
                     let git = bar.git;
                     let shown = git.location == ItemLocation::TitleBar
                         || (bar.position != BarPosition::Hidden
                             && git.location != ItemLocation::Hidden);
-                    (shown && git.visibility != ItemVisibility::Hidden)
-                        .then(|| (workspace.id, workspace.root.clone()))
+                    (shown
+                        && git.visibility != ItemVisibility::Hidden
+                        && host.extension_enabled(workspace, ExtensionItem::Git, cx))
+                    .then(|| (workspace.id, workspace.root.clone()))
                 });
                 match query {
                     Ok(Some((workspace, root))) => {
@@ -107,7 +109,10 @@ impl WorkspaceView {
                 .filter(|(workspace, _)| *workspace == active.id)
                 .map_or_else(BarStatus::default, |(_, status)| status.clone()),
         };
-        let preference = settings::current(cx).extension_bar.item(item);
+        if !self.extension_enabled(active, item, cx) {
+            return None;
+        }
+        let preference = self.effective_bar(cx).item(item);
         let visible = match preference.visibility {
             ItemVisibility::Always => true,
             ItemVisibility::Active => focused,
@@ -127,6 +132,25 @@ impl WorkspaceView {
         settings::show_page(Some(cx.weak_entity()), 3, window, cx);
     }
 
+    fn edit_bar_at(
+        &self,
+        workspace: WorkspaceId,
+        window: &mut Window,
+        cx: &mut App,
+        edit: impl FnOnce(&mut crate::settings::extension_bar::ExtensionBar),
+    ) {
+        let Some(root) = self
+            .active()
+            .filter(|active| active.id == workspace)
+            .and_then(|active| active.root.to_str())
+        else {
+            return;
+        };
+        let mut panel = self.effective_bar(cx);
+        edit(&mut panel);
+        settings::edit_project_bar(window, cx, root.to_owned(), panel);
+    }
+
     fn bar_item(
         &self,
         item: ExtensionItem,
@@ -136,7 +160,7 @@ impl WorkspaceView {
     ) -> Option<AnyElement> {
         let workspace = self.active()?.id;
         let (status, active) = self.item_status(item, cx)?;
-        let preference = settings::current(cx).extension_bar.item(item);
+        let preference = self.effective_bar(cx).item(item);
         let display = if compact {
             ItemDisplay::Badge
         } else {
@@ -242,25 +266,33 @@ impl WorkspaceView {
                             ItemLocation::Hidden => "Hide from Extension Bar".into(),
                             _ => format!("Move to {title}"),
                         };
+                        let owner = owner.clone();
                         menu = menu.item(
                             PopupMenuItem::new(title)
                                 .checked(preference.location == location)
                                 .on_click(move |_, window, cx| {
-                                    settings::edit_extension_bar(window, cx, |bar| {
-                                        bar.arrange(item, location, None)
+                                    let _ = owner.update(cx, |view, cx| {
+                                        view.edit_bar_at(workspace, window, cx, |bar| {
+                                            bar.arrange(item, location, None)
+                                        })
                                     });
                                 }),
                         );
                     }
+                    let display_owner = owner.clone();
+                    let visibility_owner = owner.clone();
                     let menu = menu
                         .submenu("Display", window, cx, move |menu, _, _| {
                             DISPLAYS.into_iter().fold(menu, |menu, (display, label)| {
+                                let owner = display_owner.clone();
                                 menu.item(
                                     PopupMenuItem::new(label)
                                         .checked(display == preference.display)
                                         .on_click(move |_, window, cx| {
-                                            settings::edit_extension_bar(window, cx, |bar| {
-                                                bar.item_mut(item).display = display
+                                            let _ = owner.update(cx, |view, cx| {
+                                                view.edit_bar_at(workspace, window, cx, |bar| {
+                                                    bar.item_mut(item).display = display
+                                                })
                                             });
                                         }),
                                 )
@@ -270,12 +302,15 @@ impl WorkspaceView {
                             VISIBILITY
                                 .into_iter()
                                 .fold(menu, |menu, (visibility, label)| {
+                                    let owner = visibility_owner.clone();
                                     menu.item(
                                         PopupMenuItem::new(label)
                                             .checked(visibility == preference.visibility)
                                             .on_click(move |_, window, cx| {
-                                                settings::edit_extension_bar(window, cx, |bar| {
-                                                    bar.item_mut(item).visibility = visibility
+                                                let _ = owner.update(cx, |view, cx| {
+                                                    view.edit_bar_at(workspace, window, cx, |bar| {
+                                                        bar.item_mut(item).visibility = visibility
+                                                    })
                                                 });
                                             }),
                                     )
@@ -300,7 +335,7 @@ impl WorkspaceView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let bar = &settings::current(cx).extension_bar;
+        let bar = self.effective_bar(cx);
         if bar.position != position || position == BarPosition::Hidden {
             return None;
         }
@@ -415,7 +450,7 @@ impl WorkspaceView {
         available: Pixels,
         cx: &Context<Self>,
     ) -> Option<Div> {
-        let bar = &settings::current(cx).extension_bar;
+        let bar = self.effective_bar(cx);
         let items: Vec<_> = bar
             .items(ItemLocation::TitleBar)
             .filter(|&item| self.item_status(item, cx).is_some())

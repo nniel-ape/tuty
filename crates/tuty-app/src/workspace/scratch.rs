@@ -42,9 +42,17 @@ impl Scratch {
 }
 
 impl WorkspaceView {
-    fn scratch_key(layout: &Layout, cx: &App) -> Option<AuxiliaryKey> {
+    fn scratch_key(&self, layout: &Layout, cx: &App) -> Option<AuxiliaryKey> {
         let project = layout.tree.active_workspace();
-        Some(match settings::current(cx).terminal.scratch_scope {
+        let appearance = settings::current(cx);
+        let scope = project.map_or(appearance.terminal.scratch_scope, |workspace| {
+            settings::projects::scratch_scope(
+                appearance,
+                &workspace.root,
+                self.project_config(workspace.id),
+            )
+        });
+        Some(match scope {
             ScratchScope::Application => AuxiliaryKey::ApplicationScratch,
             ScratchScope::Workspace => AuxiliaryKey::WorkspaceScratch {
                 workspace: project?.id,
@@ -67,7 +75,7 @@ impl WorkspaceView {
     pub(super) fn scratch_available(&self, cx: &App) -> bool {
         self.layout
             .as_ref()
-            .and_then(|layout| Self::scratch_key(layout, cx))
+            .and_then(|layout| self.scratch_key(layout, cx))
             .is_some()
     }
 
@@ -75,7 +83,7 @@ impl WorkspaceView {
         let Some(layout) = self.layout.clone() else {
             return;
         };
-        let Some(key) = Self::scratch_key(&layout, cx) else {
+        let Some(key) = self.scratch_key(&layout, cx) else {
             return;
         };
         if !self.scratch.shown.remove(&key) {
@@ -90,7 +98,11 @@ impl WorkspaceView {
                 self.navigate(
                     Request::OpenAuxiliary {
                         key,
-                        cwd: self.active().map(|project| project.root.clone()),
+                        cwd: self.active().map(|workspace| {
+                            self.project_config(workspace.id)
+                                .and_then(|config| config.scratch.directory.clone())
+                                .unwrap_or_else(|| workspace.root.clone())
+                        }),
                     },
                     window,
                     cx,
@@ -112,7 +124,8 @@ impl WorkspaceView {
         self.scratch.shown.retain(|key| {
             Some(*key) == self.scratch.opening || layout.tree.auxiliary(*key).is_some()
         });
-        let next = Self::scratch_key(layout, cx)
+        let next = self
+            .scratch_key(layout, cx)
             .filter(|key| self.scratch.shown.contains(key))
             .and_then(|key| {
                 let surface = layout.tree.auxiliary(key)?;

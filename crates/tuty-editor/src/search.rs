@@ -79,14 +79,15 @@ fn rank(path: &str, query: &str) -> Option<usize> {
     Some(cost)
 }
 
-fn files(root: &Path) -> ignore::Walk {
+fn files(root: &Path, excluded: &[PathBuf]) -> ignore::Walk {
+    let excluded = excluded.to_vec();
     ignore::WalkBuilder::new(root)
         .hidden(false)
-        .filter_entry(|e| {
+        .filter_entry(move |e| {
             !matches!(
                 e.file_name().to_str(),
                 Some(".git" | "node_modules" | "target" | ".DS_Store")
-            )
+            ) && !excluded.iter().any(|prefix| e.path().starts_with(prefix))
         })
         .sort_by_file_path(|a, b| a.cmp(b))
         .build()
@@ -111,6 +112,7 @@ fn quick_open(
     root: &Path,
     query: &str,
     recent: Vec<(PathBuf, bool)>,
+    excluded: &[PathBuf],
     cancelled: &AtomicBool,
 ) -> (Vec<Hit>, String) {
     let query = query.to_lowercase();
@@ -121,11 +123,12 @@ fn quick_open(
             recent
                 .into_iter()
                 .filter(|(path, live)| *live || path.is_file())
+                .filter(|(path, _)| !excluded.iter().any(|prefix| path.starts_with(prefix)))
                 .filter(|(path, _)| seen.insert(path.clone()))
                 .map(|(path, _)| file_hit(root, path, 0)),
         );
     }
-    for entry in files(root) {
+    for entry in files(root, excluded) {
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
@@ -288,11 +291,13 @@ fn search_text(
     root: &Path,
     query: &TextQuery,
     mut buffers: HashMap<PathBuf, Rope>,
+    excluded: &[PathBuf],
     cancelled: &AtomicBool,
 ) -> (Vec<Hit>, String) {
     let mut hits = Vec::new();
     let (mut oversized, mut skipped) = (0, 0);
-    for entry in files(root) {
+    buffers.retain(|path, _| !excluded.iter().any(|prefix| path.starts_with(prefix)));
+    for entry in files(root, excluded) {
         if hits.len() == LIMIT || cancelled.load(Ordering::Relaxed) {
             break;
         }
@@ -416,7 +421,7 @@ impl Editor {
         self.search(cx);
     }
 
-    fn search(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn search(&mut self, cx: &mut Context<Self>) {
         let Some(picker) = &mut self.project.picker else {
             return;
         };
@@ -441,7 +446,7 @@ impl Editor {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
                 .await;
-            let Ok((root, buffers, recent)) = view.read_with(cx, |view, _| {
+            let Ok((root, excluded, buffers, recent)) = view.read_with(cx, |view, _| {
                 let buffers = if text_spec.is_some() {
                     view.documents
                         .iter()
@@ -454,6 +459,7 @@ impl Editor {
                 };
                 (
                     view.root.clone(),
+                    view.project.excluded.clone(),
                     buffers,
                     if text_spec.is_none() && query.is_empty() {
                         view.tab_state
@@ -478,12 +484,14 @@ impl Editor {
                 .spawn(async move {
                     match text_spec {
                         None => {
-                            let (hits, feedback) = quick_open(&root, &query, recent, &flag);
+                            let (hits, feedback) =
+                                quick_open(&root, &query, recent, &excluded, &flag);
                             (hits, feedback, None)
                         }
                         Some((filter, options)) => match TextQuery::new(&query, &filter, options) {
                             Ok(query) => {
-                                let (hits, feedback) = search_text(&root, &query, buffers, &flag);
+                                let (hits, feedback) =
+                                    search_text(&root, &query, buffers, &excluded, &flag);
                                 (hits, feedback, Some(query))
                             }
                             Err(error) => (vec![], error, None),
@@ -773,12 +781,16 @@ mod tests {
         fs::write(&main, "").unwrap();
         fs::write(&later, "").unwrap();
         let cancelled = AtomicBool::new(false);
-        let (files, _) = quick_open(root, "", vec![(later, false)], &cancelled);
+        let (files, _) = quick_open(root, "", vec![(later, false)], &[], &cancelled);
         assert_eq!(files[0].label, "some_main.rs");
-        let (files, _) = quick_open(root, "main", vec![], &cancelled);
+        let (files, _) = quick_open(root, "main", vec![], &[], &cancelled);
         assert_eq!(files[0].location.path, main);
         cancelled.store(true, Ordering::Relaxed);
-        assert!(quick_open(root, "main", vec![], &cancelled).0.is_empty());
+        assert!(
+            quick_open(root, "main", vec![], &[], &cancelled)
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
@@ -799,7 +811,7 @@ mod tests {
         )
         .unwrap();
         let draft = Rope::from("first\n界😀 NEEDLE needle needlework");
-        let (hits, _) = search_text(root, &query, HashMap::from([(active, draft)]), &flag);
+        let (hits, _) = search_text(root, &query, HashMap::from([(active, draft)]), &[], &flag);
         assert_eq!(hits.len(), 2);
         for (hit, (column, expected)) in hits.iter().zip([(4, "NEEDLE"), (11, "needle")]) {
             assert!(hit.live);
@@ -867,7 +879,8 @@ mod tests {
             },
         )
         .unwrap();
-        let (hits, status) = search_text(root, &query, HashMap::new(), &AtomicBool::new(false));
+        let (hits, status) =
+            search_text(root, &query, HashMap::new(), &[], &AtomicBool::new(false));
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].location.position, Some((1, 1)));
         assert!(status.contains("1 skipped (over 4 MiB)"));

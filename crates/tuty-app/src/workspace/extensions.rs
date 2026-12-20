@@ -263,6 +263,44 @@ pub(super) struct PendingIntent {
 }
 
 impl WorkspaceView {
+    pub(super) fn extension_can_open(
+        &self,
+        workspace: &tuty_protocol::Workspace,
+        item: crate::settings::extension_bar::ExtensionItem,
+        cx: &App,
+    ) -> bool {
+        self.extension_enabled(workspace, item, cx)
+            || workspace.surfaces().any(|id| {
+                self.layout
+                    .as_ref()
+                    .and_then(|layout| layout.surface(id))
+                    .and_then(|info| info.extension.as_ref())
+                    .is_some_and(|kind| kind.key == item.key())
+            })
+    }
+
+    pub(super) fn sync_extension_preferences(&self, window: &mut Window, cx: &mut App) {
+        let Some(layout) = &self.layout else {
+            return;
+        };
+        for workspace in &layout.tree.workspaces {
+            let paths = self
+                .project_config(workspace.id)
+                .map_or_else(Vec::new, |config| config.extensions.editor.exclude.clone());
+            for id in workspace.surfaces() {
+                if layout
+                    .surface(id)
+                    .and_then(|info| info.extension.as_ref())
+                    .is_some_and(|kind| kind.key == Editor::KEY)
+                    && let Some(view) = self.extensions.get(&id)
+                {
+                    view.content
+                        .handle(Intent::EditorExclusions(paths.clone()), window, cx);
+                }
+            }
+        }
+    }
+
     fn update_git(
         &self,
         layout: &Layout,
@@ -562,6 +600,20 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.navigation.is_some() || !self.connected {
+            return;
+        }
+        let item = crate::settings::extension_bar::ExtensionItem::ALL
+            .into_iter()
+            .find(|item| item.key() == T::KEY);
+        if let Some(item) = item
+            && !self
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.tree.workspace(workspace))
+                .is_some_and(|workspace| self.extension_can_open(workspace, item, cx))
+        {
+            self.message = format!("{} is disabled in this workspace.", item.label());
+            cx.notify();
             return;
         }
         let invoked_from_scratch = self.scratch.surface().is_some();

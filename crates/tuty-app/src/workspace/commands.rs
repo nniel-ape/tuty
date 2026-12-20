@@ -14,12 +14,12 @@ macro_rules! commands {
         mod native { gpui_kit::actions!(workspace, [$($name),+]); }
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(super) enum Builtin { $($name),+ }
+        pub(crate) enum Builtin { $($name),+ }
 
         impl Builtin {
-            pub(super) const ALL: &[Self] = &[$(Self::$name),+];
+            pub(crate) const ALL: &[Self] = &[$(Self::$name),+];
 
-            pub(super) fn title(self) -> &'static str {
+            pub(crate) fn title(self) -> &'static str {
                 match self { $(Self::$name => $title),+ }
             }
 
@@ -27,8 +27,32 @@ macro_rules! commands {
                 match self { $(Self::$name => IconName::$icon),+ }
             }
 
-            pub(super) fn shortcut(self) -> &'static str {
-                match self { $(Self::$name => concat!($($hint)?)),+ }
+            pub(crate) fn preference_key(self) -> &'static str {
+                match self { $(Self::$name => stringify!($name)),+ }
+            }
+
+            pub(crate) fn default_key(self) -> &'static str {
+                match self { $(Self::$name => concat!($($key)?)),+ }
+            }
+
+            fn default_context(self) -> &'static str {
+                match self { $(Self::$name => concat!("Default", stringify!($name))),+ }
+            }
+
+            pub(crate) fn shortcut(self, cx: &App) -> String {
+                self.override_binding(cx)
+                    .as_ref()
+                    .and_then(super::custom::shortcut_label)
+                    .unwrap_or_else(|| match self { $(Self::$name => concat!($($hint)?).into()),+ })
+            }
+
+            pub(super) fn override_binding(self, cx: &App) -> Option<KeyBinding> {
+                if self == Self::Settings || !settings::installed(cx) {
+                    return None;
+                }
+                let keys = settings::current(cx).keybindings.commands.get(self.preference_key())?;
+                KeyBinding::load(keys, self.action(), None, false, None, cx).ok()
+                    .filter(|binding| binding.keystrokes().len() == 1)
             }
 
             pub(super) fn action(self) -> Box<dyn Action> {
@@ -37,7 +61,15 @@ macro_rules! commands {
         }
 
         pub(crate) fn bind(cx: &mut App) {
-            cx.bind_keys([$($(KeyBinding::new($key, native::$name, None),)?)+]);
+            $($(
+                let command = Builtin::$name;
+                let context = match command {
+                    Builtin::Settings => None,
+                    Builtin::NewTab => Some("DefaultNewTab || StandaloneTerminal"),
+                    _ => Some(command.default_context()),
+                };
+                cx.bind_keys([KeyBinding::new($key, native::$name, context)]);
+            )?)+
         }
 
         impl WorkspaceView {
@@ -53,7 +85,13 @@ macro_rules! commands {
                         }));
                     }
                 )+
-                root
+                let mut defaults = KeyContext::default();
+                for command in Builtin::ALL {
+                    if command.override_binding(cx).is_none() {
+                        defaults.add(command.default_context());
+                    }
+                }
+                root.key_context(defaults)
             }
         }
     };
@@ -325,6 +363,14 @@ impl WorkspaceView {
         }
         let tab = self.tab_at(target);
         match command {
+            OpenEditor | FindFile | SearchProject => self.extension_can_open(
+                workspace,
+                settings::extension_bar::ExtensionItem::Editor,
+                cx,
+            ),
+            OpenGit => {
+                self.extension_can_open(workspace, settings::extension_bar::ExtensionItem::Git, cx)
+            }
             ReturnFromTool | MoveToolToTab | CloseTool => fullscreen,
             MoveToolToSplit => fullscreen && tab.is_some_and(|tab| tab.right.is_none()),
             MoveToolToFullscreen => {

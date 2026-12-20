@@ -77,6 +77,22 @@ impl WorkspaceView {
                 window.dispatch_action(Box::new(OpenPalette), cx);
             }
             cx.stop_propagation();
+        } else if self.navigation.is_none()
+            && self.palette.is_none()
+            && self.rename.is_none()
+            && self.menu.is_none()
+            && event.keystroke.modifiers.modified()
+            && let Some(&command) = super::Builtin::ALL.iter().find(|command| {
+                self.available(**command, cx)
+                    && command
+                        .override_binding(cx)
+                        .is_some_and(|binding| binding.match_keystrokes(pressed) == Some(false))
+            })
+        {
+            if !event.is_held {
+                self.perform(command, window, cx);
+            }
+            cx.stop_propagation();
         } else if self.dashboard.is_none()
             && self.navigation.is_none()
             && self.connected

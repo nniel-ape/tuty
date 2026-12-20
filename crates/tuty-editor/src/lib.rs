@@ -452,6 +452,14 @@ impl Extension for Editor {
                 }
             }
             Intent::Command(name) => self.language_action(name, window, cx),
+            Intent::EditorExclusions(paths) => {
+                let excluded: Vec<_> = paths.into_iter().map(|path| self.root.join(path)).collect();
+                if self.project.excluded != excluded {
+                    self.project.excluded = excluded;
+                    self.refresh_tree(cx);
+                    self.search(cx);
+                }
+            }
             Intent::ShowChanges(_) | Intent::FileSaved(_) | Intent::DraftPaths(_) => {}
         }
     }

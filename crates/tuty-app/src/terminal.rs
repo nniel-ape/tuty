@@ -1145,7 +1145,11 @@ impl Render for TerminalView {
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))
                     .on_mouse_up(MouseButton::Right, cx.listener(Self::right_up))
                     .on_mouse_up_out(MouseButton::Right, cx.listener(Self::right_up))
-                    .key_context("Terminal")
+                    .key_context(if self.embedded {
+                        "Terminal"
+                    } else {
+                        "Terminal StandaloneTerminal"
+                    })
                     .track_focus(&self.focus)
                     .cursor(
                         if window.modifiers().platform

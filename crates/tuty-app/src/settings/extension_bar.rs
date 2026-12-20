@@ -32,8 +32,11 @@ pub(crate) enum ItemLocation {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ItemDisplay {
+    #[serde(alias = "icon-only")]
     Icon,
+    #[serde(alias = "icon-badge")]
     Badge,
+    #[serde(alias = "icon-status")]
     Status,
     Text,
 }
@@ -48,7 +51,7 @@ pub(crate) enum ItemVisibility {
     Hidden,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ExtensionItem {
     Editor,
