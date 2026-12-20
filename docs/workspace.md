@@ -62,3 +62,38 @@ The workspace service validates the workspace, placement, surface IDs and bound 
 When the window closes, its terminal attachments are released. Reopening the window reconnects to the saved workspace and live sessions. The split ratio, selected tab, and focused pane are stored by the workspace service.
 
 Tuty checkpoints the terminal's current working directory. Reopening the app reconnects to live session owners and keeps their IDs. If a session is lost, its surface can start a new shell in the saved directory or the workspace root. The replacement gets a new session ID. A naturally exited session retains its final viewport for reading and copying. Earlier scrollback is available while its terminal owner is running. Closing the terminal releases the saved viewport.
+
+## Project configuration
+
+A project starts with a working shell. To share interface preferences, place an optional `.tuty/config.toml` in its root.
+
+```toml
+[workspace]
+name = "Poll Backend"
+icon = "server"
+color = "#7895CB"
+
+[extensions]
+enabled = ["editor", "git"]
+
+[extensions.editor]
+display = "icon"
+exclude = ["vendor", "tmp"]
+
+[extensions.git]
+display = "status"
+
+[extension_bar]
+position = "bottom"
+leading = ["git", "editor"]
+
+[scratch]
+scope = "workspace"
+directory = "."
+```
+
+Tuty applies built-in defaults, application settings, the project file and personal project overrides in that order. Personal overrides are saved outside the repository. Open **Settings → Workspaces** to override enabled extensions, the bar position or Scratch scope for the project from which you opened Settings. The extension bar's item menu can also save a personal panel layout for that project. The display name, icon and color apply to workspace navigation. Extensions available in this build are Editor and Git.
+
+Editor exclusion paths are relative to the project and apply to the tree, Quick Open and project search. Scratch starts in the configured directory on its first launch, provided the directory exists inside the project. Changing the setting keeps the existing session and its working directory. Changes to `.tuty/config.toml` are reapplied while Tuty runs. An invalid file shows an error and keeps the last valid project settings. Removing it restores inherited values.
+
+A project file configures presentation and capabilities. User commands and hooks come from the separate user configuration described in [Automation](automation.md). Disabling an extension prevents new instances from opening. An existing instance remains available until its normal checked close.

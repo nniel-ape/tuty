@@ -50,6 +50,12 @@ For private-use prompt icons missing from the selected terminal font, Tuty uses 
 
 Preferences are written atomically to `~/Library/Application Support/Tuty/settings-v2.toml` under `[general]`, `[appearance]`, `[terminal]` and `[interface]`. The development build starts with fresh settings. It leaves the old `appearance.toml` untouched. Set `TUTY_SETTINGS` to isolate test settings.
 
+## Interface settings
+
+**Settings → Terminal** contains terminal display preferences, Scratch scope and the global Quick Terminal shortcut. **Settings → Dashboard** controls whether Dashboard initially shows all workspaces or the current workspace. **Settings → Extensions** sets the application defaults for Editor and Git.
+
+In **Settings → Keybindings**, click a workspace action's shortcut and press a Command or Control combination. Reset the action to restore its default. Application-level macOS shortcuts and the tab and workspace switcher gestures retain their system bindings. Settings still opens in the originating window.
+
 ## Extension Bar
 
 The Extension Bar shows Editor and Git in compact slots. It starts along the bottom. Open Settings → Extension Bar to choose an edge, hide the bar, change each item's display and visibility, and move items between Leading, Trailing, Title Bar and Hidden. Drag rows to reorder them or use **Move Earlier**. **Restore Extension Bar Defaults** resets this layout.
