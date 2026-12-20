@@ -44,10 +44,12 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use switcher::{History, Switcher};
 use tab_drag::TabDrag;
+use tokio::sync::Notify;
 use tuty_protocol::{
     Launch, Layout, LayoutAction, Placement, Request, SessionId, SurfaceId, Tab, TabId, Workspace,
     WorkspaceId,
@@ -138,6 +140,7 @@ pub(super) struct WorkspaceView {
     socket: PathBuf,
     connection: Connection,
     layout: Option<Layout>,
+    project_reload: Arc<Notify>,
     project_settings: HashMap<WorkspaceId, settings::projects::Loaded>,
     expanded: HashSet<WorkspaceId>,
     pending_fold: Option<Task<()>>,
@@ -179,7 +182,6 @@ impl WorkspaceView {
     pub fn new(socket: PathBuf, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let connection = Connection::start(socket.clone(), cwd);
         Self::observe_bar_status(window, cx);
-        Self::watch_projects(window, cx);
         Self::with_connection(socket, connection, window, cx)
     }
 
@@ -189,6 +191,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let project_reload = Arc::new(Notify::new());
+        Self::watch_projects(project_reload.clone(), window, cx);
         let updates = connection.update.clone();
         cx.spawn_in(window, async move |view, cx| {
             loop {
@@ -243,6 +247,7 @@ impl WorkspaceView {
             socket,
             connection,
             layout: None,
+            project_reload,
             project_settings: HashMap::new(),
             expanded: HashSet::new(),
             pending_fold: None,
@@ -468,6 +473,13 @@ impl WorkspaceView {
                 .retain(|id| layout.tree.workspace(*id).is_some());
             let previous_origin = self.origin();
             self.switch_history.observe(&layout.tree);
+            if layout.tree.workspaces.iter().any(|workspace| {
+                self.layout
+                    .as_ref()
+                    .is_none_or(|previous| previous.tree.workspace(workspace.id).is_none())
+            }) {
+                self.project_reload.notify_one();
+            }
             self.layout = Some(layout);
             self.sync_extension_preferences(window, cx);
             let current = self.origin();

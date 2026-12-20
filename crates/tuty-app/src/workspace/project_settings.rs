@@ -6,7 +6,8 @@ use crate::settings::{
     projects::{self, Loaded, ProjectConfig},
 };
 use gpui_kit::{component::WindowExt, *};
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::Notify;
 use tuty_protocol::{Workspace, WorkspaceId};
 
 impl WorkspaceView {
@@ -36,10 +37,14 @@ impl WorkspaceView {
         item: ExtensionItem,
         cx: &App,
     ) -> bool {
+        let Some(loaded) = self.project_settings.get(&workspace.id) else {
+            // The first background read must decide whether to create a tool.
+            return false;
+        };
         projects::enabled(
             settings::current(cx),
             &workspace.root,
-            self.project_config(workspace.id),
+            loaded.config.as_ref(),
             item,
         )
     }
@@ -50,7 +55,7 @@ impl WorkspaceView {
             .unwrap_or(&workspace.name)
     }
 
-    pub(super) fn watch_projects(window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn watch_projects(reload: Arc<Notify>, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |view, cx| {
             loop {
                 let projects = view.update_in(cx, |view, _, _| {
@@ -122,7 +127,10 @@ impl WorkspaceView {
                     Ok(None) => {}
                     Err(_) => break,
                 }
-                cx.background_executor().timer(Duration::from_secs(2)).await;
+                tokio::select! {
+                    _ = reload.notified() => {},
+                    _ = cx.background_executor().timer(Duration::from_secs(2)) => {},
+                }
             }
         })
         .detach();
