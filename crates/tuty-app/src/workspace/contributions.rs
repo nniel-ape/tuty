@@ -96,10 +96,10 @@ pub(crate) fn start(
     cx.spawn(async move |cx| {
         let executor = cx.background_executor().clone();
         let mut client = None;
-        let mut revision = None;
+        let mut revisions: Option<(u64, u64)> = None;
         loop {
             let path = socket.clone();
-            let (next, tree) = executor
+            let (next, layout) = executor
                 .spawn(async move {
                     let Some(mut client) =
                         client.or_else(|| tuty_client::Client::connect(&path).ok())
@@ -107,12 +107,10 @@ pub(crate) fn start(
                         return (None, None);
                     };
                     match client.request(tuty_protocol::Request::Tree {
-                        revision,
-                        activity_revision: None,
+                        revision: revisions.map(|(tree, _)| tree),
+                        activity_revision: revisions.map(|(_, activity)| activity),
                     }) {
-                        Ok(tuty_protocol::Response::Layout(layout)) => {
-                            (Some(client), Some(layout.tree))
-                        }
+                        Ok(tuty_protocol::Response::Layout(layout)) => (Some(client), Some(layout)),
                         Ok(_) => (Some(client), None),
                         Err(_) => (None, None),
                     }
@@ -120,11 +118,14 @@ pub(crate) fn start(
                 .await;
             client = next;
             if client.is_none() {
-                revision = None;
+                revisions = None;
             }
-            if let Some(tree) = tree {
-                revision = Some(tree.revision);
-                cx.update(|cx| cx.global_mut::<SharedContributions>().retain_tree(&tree));
+            if let Some(layout) = layout {
+                revisions = Some((layout.tree.revision, layout.activity_revision));
+                cx.update(|cx| {
+                    cx.global_mut::<SharedContributions>()
+                        .observe_tree(&layout.tree)
+                });
             }
             executor.timer(std::time::Duration::from_millis(250)).await;
         }
@@ -161,7 +162,10 @@ type Key = (&'static str, Owner);
 type Instances = HashMap<Key, Rc<dyn Hosted>>;
 
 #[derive(Default)]
-struct SharedContributions(Instances);
+struct SharedContributions {
+    instances: Instances,
+    revision: Option<u64>,
+}
 impl Global for SharedContributions {}
 impl SharedContributions {
     fn with_application(
@@ -173,15 +177,22 @@ impl SharedContributions {
         for entry in entries.filter(|entry| entry.scope == ContributionScope::Application) {
             if enabled.0.get(entry.key).copied().unwrap_or(true) {
                 instances
-                    .0
+                    .instances
                     .insert((entry.key, Owner::Application), (entry.create)(None, cx));
             }
         }
         instances
     }
 
-    fn retain_tree(&mut self, tree: &Tree) {
-        self.0.retain(|(_, owner), _| owner.exists(tree));
+    fn observe_tree(&mut self, tree: &Tree) {
+        if self
+            .revision
+            .is_some_and(|revision| tree.revision <= revision)
+        {
+            return;
+        }
+        self.revision = Some(tree.revision);
+        self.instances.retain(|(_, owner), _| owner.exists(tree));
     }
 }
 
@@ -215,6 +226,16 @@ impl WorkspaceView {
         if !cx.has_global::<SharedContributions>() {
             cx.set_global(SharedContributions::default());
         }
+        if let Some(layout) = &self.layout {
+            let shared = cx.global_mut::<SharedContributions>();
+            if shared
+                .revision
+                .is_some_and(|revision| layout.tree.revision < revision)
+            {
+                return;
+            }
+            shared.observe_tree(&layout.tree);
+        }
         let origin = self.origin();
         let wanted = registrations()
             .filter_map(|entry| {
@@ -236,7 +257,7 @@ impl WorkspaceView {
             let previous = if owner == Owner::Window {
                 self.contributions.window.get(&key)
             } else {
-                cx.global::<SharedContributions>().0.get(&key)
+                cx.global::<SharedContributions>().instances.get(&key)
             };
             let instance = previous.cloned().unwrap_or_else(|| {
                 let root = match owner {
@@ -250,7 +271,7 @@ impl WorkspaceView {
                     self.contributions.window.insert(key, instance.clone());
                 } else {
                     cx.global_mut::<SharedContributions>()
-                        .0
+                        .instances
                         .insert(key, instance.clone());
                 }
                 instance
@@ -432,7 +453,10 @@ mod tests {
                 &crate::settings::projects::EnabledExtensions::default(),
                 cx,
             );
-            let app = shared.0.get(&(COMMAND.key, Owner::Application)).unwrap();
+            let app = shared
+                .instances
+                .get(&(COMMAND.key, Owner::Application))
+                .unwrap();
             app.invoke("execute", None, cx);
             let workspace = WorkspaceId::new();
             let tab = TabId::new();
@@ -440,11 +464,64 @@ mod tests {
                 (Registration::of::<PanelFixture>().create)(Some(PathBuf::from("/project")), cx);
             let released = Rc::downgrade(&panel);
             shared
-                .0
+                .instances
                 .insert((PanelFixture::KEY, Owner::Tab(workspace, tab)), panel);
-            shared.retain_tree(&Tree::default());
+            shared.observe_tree(&Tree::default());
             assert!(released.upgrade().is_none());
-            assert!(shared.0.contains_key(&(COMMAND.key, Owner::Application)));
+            assert!(
+                shared
+                    .instances
+                    .contains_key(&(COMMAND.key, Owner::Application))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn older_layout_does_not_evict_a_tab_observed_by_the_window(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let workspace = WorkspaceId::new();
+            let tab = TabId::new();
+            let surface = tuty_protocol::SurfaceId::new();
+            let newer = Tree {
+                revision: 3,
+                workspaces: vec![tuty_protocol::Workspace {
+                    id: workspace,
+                    name: "Project".into(),
+                    root: "/project".into(),
+                    tabs: vec![tuty_protocol::Tab {
+                        id: tab,
+                        name: "B".into(),
+                        automatic_title: true,
+                        left: surface,
+                        right: None,
+                        focus: surface,
+                        ratio: 500,
+                    }],
+                    fullscreen_tools: Vec::new(),
+                    active_tab: Some(tab),
+                }],
+                ..Tree::default()
+            };
+            let mut shared = SharedContributions::default();
+            shared.observe_tree(&newer);
+            let key = (PanelFixture::KEY, Owner::Tab(workspace, tab));
+            let active = (Registration::of::<PanelFixture>().create)(None, cx);
+            let identity = Rc::downgrade(&active);
+            shared.instances.insert(key, active.clone());
+            shared.observe_tree(&Tree {
+                revision: 2,
+                ..Tree::default()
+            });
+            drop(active);
+            assert!(Rc::ptr_eq(
+                shared.instances.get(&key).unwrap(),
+                &identity.upgrade().unwrap()
+            ));
+            shared.observe_tree(&Tree {
+                revision: 4,
+                ..Tree::default()
+            });
+            assert!(identity.upgrade().is_none());
         });
     }
 
