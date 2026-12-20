@@ -1273,9 +1273,16 @@ impl Render for Panel {
             }
             3 => body.child(extension_bar::controls(appearance, group, cx)),
             4 => body.child(group("Personal project settings").child(projects::project_controls(appearance, self.project_root.as_deref(), cx))),
-            5 => body.child(group("Built-in extensions")
-                .child(toggle(setting("Editor", "Allow Editor by default in newly opened projects."), |a| &mut a.extensions.editor))
-                .child(toggle(setting("Git", "Allow Git by default in newly opened projects."), |a| &mut a.extensions.git))),
+            5 => body.child(group("Built-in extensions").children(crate::workspace::registered_extensions().map(|(id, title)| {
+                let enabled = appearance.extensions.0.get(id).copied().unwrap_or(true);
+                setting(title, "Allow this extension by default in newly opened projects.").row(
+                    Switch::new(format!("enabled-{id}")).checked(enabled).on_click(cx.listener(move |panel, value, window, cx| {
+                        panel.store.update(cx, |store, cx| store.change(window, cx, |appearance| {
+                            appearance.extensions.0.insert(id.into(), *value);
+                        }));
+                    })),
+                )
+            }))),
             6 => body.child(group("Dashboard").child(toggle(
                 setting("Current Workspace", "Start Dashboard with the current workspace selected."),
                 |a| &mut a.dashboard.current_workspace,

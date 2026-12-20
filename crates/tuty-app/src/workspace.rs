@@ -6,6 +6,7 @@ mod connection;
 mod custom;
 mod dashboard;
 mod extensions;
+pub(crate) use extensions::{registered_bar_items, registered_extensions};
 mod menus;
 mod palette;
 mod project_settings;

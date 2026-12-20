@@ -213,6 +213,14 @@ impl Extension for Editor {
     const KEY: &'static str = "editor";
     const TITLE: &'static str = "Editor";
     const ICON: IconName = IconName::FileCode;
+    const BAR_ITEMS: &'static [tuty_extension::BarItem] = &[tuty_extension::BarItem {
+        id: "editor",
+        label: "Editor",
+        icon: IconName::FileCode,
+        default_display: tuty_extension::BarDisplay::Icon,
+        popover: None,
+        read_status: None,
+    }];
     const COMMANDS: &'static [Command] = &[
         Command {
             id: "definition",

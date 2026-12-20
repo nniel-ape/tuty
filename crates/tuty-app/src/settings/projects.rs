@@ -65,11 +65,11 @@ impl WorkspaceIcon {
 }
 
 #[derive(Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(crate) struct ProjectExtensions {
-    pub enabled: Option<Vec<ExtensionItem>>,
-    pub editor: ToolPreferences,
-    pub git: ToolPreferences,
+    pub enabled: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub tools: BTreeMap<String, ToolPreferences>,
 }
 
 #[derive(Clone, PartialEq, Eq, Default, Deserialize)]
@@ -111,8 +111,7 @@ pub(crate) struct ScratchConfig {
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct PersonalOverride {
-    pub editor: Option<bool>,
-    pub git: Option<bool>,
+    pub enabled: BTreeMap<String, bool>,
     pub position: Option<BarPosition>,
     pub panel: Option<ExtensionBar>,
     pub scratch_scope: Option<ScratchScope>,
@@ -130,21 +129,9 @@ impl Projects {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub(crate) struct EnabledExtensions {
-    pub editor: bool,
-    pub git: bool,
-}
-
-impl Default for EnabledExtensions {
-    fn default() -> Self {
-        Self {
-            editor: true,
-            git: true,
-        }
-    }
-}
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct EnabledExtensions(pub BTreeMap<String, bool>);
 
 pub(crate) fn enabled(
     appearance: &Appearance,
@@ -152,20 +139,17 @@ pub(crate) fn enabled(
     config: Option<&ProjectConfig>,
     item: ExtensionItem,
 ) -> bool {
+    let owner = item.owner();
     let personal = appearance
         .projects
         .for_root(root)
-        .and_then(|personal| match item {
-            ExtensionItem::Editor => personal.editor,
-            ExtensionItem::Git => personal.git,
-        });
+        .and_then(|personal| personal.enabled.get(owner).copied());
     let shared = config
         .and_then(|config| config.extensions.enabled.as_ref())
-        .map(|items| items.contains(&item));
-    personal.or(shared).unwrap_or(match item {
-        ExtensionItem::Editor => appearance.extensions.editor,
-        ExtensionItem::Git => appearance.extensions.git,
-    })
+        .map(|extensions| extensions.iter().any(|id| id == owner));
+    personal
+        .or(shared)
+        .unwrap_or_else(|| appearance.extensions.0.get(owner).copied().unwrap_or(true))
 }
 
 pub(crate) fn bar(
@@ -187,17 +171,16 @@ pub(crate) fn bar(
         }
         let remaining: Vec<_> = bar
             .order
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|item| !order.contains(item))
             .collect();
         order.extend(remaining);
-        if let Ok(order) = order.try_into() {
-            bar.order = order;
-        }
-        for (item, preferences) in [
-            (ExtensionItem::Editor, &config.extensions.editor),
-            (ExtensionItem::Git, &config.extensions.git),
-        ] {
+        bar.order = order;
+        for item in ExtensionItem::all() {
+            let Some(preferences) = config.extensions.tools.get(item.owner()) else {
+                continue;
+            };
             let item = bar.item_mut(item);
             if let Some(display) = preferences.display {
                 item.display = display;
@@ -259,14 +242,23 @@ impl ProjectConfig {
         {
             return Err("Each extension bar item can appear in one group.".into());
         }
-        if self
-            .extensions
-            .editor
-            .exclude
-            .iter()
-            .any(|path| !relative(path) || path == Path::new("."))
-            || !self.extensions.git.exclude.is_empty()
+        let known = |id: &str| crate::workspace::registered_extensions().any(|(key, _)| key == id);
+        if self.extensions.tools.keys().any(|id| !known(id))
+            || self
+                .extensions
+                .enabled
+                .iter()
+                .flatten()
+                .any(|id| !known(id))
         {
+            return Err("Unknown project extension.".into());
+        }
+        if self.extensions.tools.iter().any(|(id, preferences)| {
+            preferences
+                .exclude
+                .iter()
+                .any(|path| id != "editor" || !relative(path) || path == Path::new("."))
+        }) {
             return Err("Editor exclusions must be relative paths inside the project.".into());
         }
         if let Some(directory) = &mut self.scratch.directory {
@@ -342,11 +334,8 @@ pub(super) fn project_controls(
         .cloned()
         .unwrap_or_default();
     let root = root.to_owned();
-    let editors = ExtensionItem::ALL.map(|item| {
-        let value = match item {
-            ExtensionItem::Editor => personal.editor,
-            ExtensionItem::Git => personal.git,
-        };
+    let editors = crate::workspace::registered_extensions().map(|(id, title)| {
+        let value = personal.enabled.get(id).copied();
         let root = root.clone();
         let controls = [
             ("Inherit", None),
@@ -355,7 +344,7 @@ pub(super) fn project_controls(
         ]
         .map(|(label, value_to_set)| {
             let root = root.clone();
-            Button::new(format!("project-{}-{label}", item.key()))
+            Button::new(format!("project-{}-{label}", id))
                 .small()
                 .outline()
                 .label(label)
@@ -369,15 +358,16 @@ pub(super) fn project_controls(
                                 .overrides
                                 .entry(root.clone())
                                 .or_default();
-                            match item {
-                                ExtensionItem::Editor => entry.editor = value_to_set,
-                                ExtensionItem::Git => entry.git = value_to_set,
+                            if let Some(value) = value_to_set {
+                                entry.enabled.insert(id.into(), value);
+                            } else {
+                                entry.enabled.remove(id);
                             }
                         })
                     });
                 }))
         });
-        setting(item.label(), "Set this project's extension availability.")
+        setting(title, "Set this project's extension availability.")
             .row(div().flex().flex_wrap().children(controls))
     });
     let roots = root.clone();
@@ -520,7 +510,7 @@ directory = "shell"
             Some(path.join("shell").as_path())
         );
         let mut appearance = Appearance::default();
-        appearance.extensions.editor = false;
+        appearance.extensions.0.insert("editor".into(), false);
         assert!(enabled(
             &appearance,
             &path,
@@ -534,13 +524,15 @@ directory = "shell"
             ExtensionItem::Git
         ));
         assert_eq!(
-            bar(&appearance, &path, Some(config)).editor.location,
+            bar(&appearance, &path, Some(config))
+                .item(ExtensionItem::Editor)
+                .location,
             ItemLocation::Trailing
         );
         appearance.projects.overrides.insert(
             path.to_string_lossy().into(),
             PersonalOverride {
-                git: Some(true),
+                enabled: [("git".into(), true)].into(),
                 position: Some(BarPosition::Hidden),
                 scratch_scope: Some(ScratchScope::Workspace),
                 ..Default::default()

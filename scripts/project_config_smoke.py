@@ -126,7 +126,7 @@ shortcut = "cmd-alt-8"
         command("click id:project-bar-Right")
         until(lambda: personal().get("position") == "right")
         assert persisted()["terminal"]["padding"] == 17
-        assert personal()["git"]
+        assert personal()["enabled"]["git"]
         command("key escape")
 
         shared.write_text('[workspace]\nname = "Invalid replacement"\n[[hooks]]\nprogram = "sh"\n')

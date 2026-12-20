@@ -18,7 +18,17 @@ use tuty_protocol::{
 
 struct Registration {
     key: &'static str,
+    title: &'static str,
     icon: IconName,
+    bar_items: &'static [tuty_extension::BarItem],
+    invoke: fn(
+        &mut WorkspaceView,
+        WorkspaceId,
+        Option<Intent>,
+        bool,
+        &mut Window,
+        &mut Context<WorkspaceView>,
+    ),
     create: fn(PathBuf, &mut Window, &mut Context<WorkspaceView>) -> Instance,
 }
 
@@ -26,16 +36,34 @@ impl Registration {
     const fn of<T: Extension>() -> Self {
         Self {
             key: T::KEY,
+            title: T::TITLE,
             icon: T::ICON,
+            bar_items: T::BAR_ITEMS,
+            invoke: WorkspaceView::invoke_extension::<T>,
             create: create::<T>,
         }
     }
 }
 
 const EXTENSIONS: &[Registration] = &[
-    Registration::of::<Editor>(),
     Registration::of::<tuty_git::Git>(),
+    Registration::of::<Editor>(),
 ];
+
+pub(crate) fn registered_extensions() -> impl Iterator<Item = (&'static str, &'static str)> {
+    EXTENSIONS
+        .iter()
+        .map(|extension| (extension.key, extension.title))
+}
+pub(crate) fn registered_bar_items()
+-> impl Iterator<Item = (&'static str, &'static tuty_extension::BarItem)> {
+    EXTENSIONS.iter().flat_map(|extension| {
+        extension
+            .bar_items
+            .iter()
+            .map(move |item| (extension.key, item))
+    })
+}
 
 /// Erase only at the host boundary. Extension implementations work with typed GPUI contexts.
 trait Hosted {
@@ -275,7 +303,7 @@ impl WorkspaceView {
                     .as_ref()
                     .and_then(|layout| layout.surface(id))
                     .and_then(|info| info.extension.as_ref())
-                    .is_some_and(|kind| kind.key == item.key())
+                    .is_some_and(|kind| kind.key == item.owner())
             })
     }
 
@@ -286,7 +314,8 @@ impl WorkspaceView {
         for workspace in &layout.tree.workspaces {
             let paths = self
                 .project_config(workspace.id)
-                .map_or_else(Vec::new, |config| config.extensions.editor.exclude.clone());
+                .and_then(|config| config.extensions.tools.get(Editor::KEY))
+                .map_or_else(Vec::new, |tool| tool.exclude.clone());
             for id in workspace.surfaces() {
                 if layout
                     .surface(id)
@@ -581,14 +610,20 @@ impl WorkspaceView {
         self.invoke_extension::<T>(workspace, intent, true, window, cx);
     }
 
-    pub(super) fn show_git(
+    pub(super) fn open_registered_tool(
         &mut self,
+        key: &str,
         workspace: WorkspaceId,
+        toggle: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_dashboard(cx);
-        self.invoke_extension::<tuty_git::Git>(workspace, None, false, window, cx);
+        if let Some(registration) = EXTENSIONS
+            .iter()
+            .find(|registration| registration.key == key)
+        {
+            (registration.invoke)(self, workspace, None, toggle, window, cx);
+        }
     }
 
     fn invoke_extension<T: Extension>(
@@ -602,9 +637,8 @@ impl WorkspaceView {
         if self.navigation.is_some() || !self.connected {
             return;
         }
-        let item = crate::settings::extension_bar::ExtensionItem::ALL
-            .into_iter()
-            .find(|item| item.key() == T::KEY);
+        let item =
+            crate::settings::extension_bar::ExtensionItem::all().find(|item| item.key() == T::KEY);
         if let Some(item) = item
             && !self
                 .layout

@@ -279,17 +279,17 @@ mod tests {
 
     #[test]
     fn extension_item_edits_merge_independently() {
-        use super::super::extension_bar::{ItemDisplay, ItemLocation};
+        use super::super::extension_bar::{ExtensionItem, ItemDisplay, ItemLocation};
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("settings.toml");
         let original = Appearance::default();
         let mut display = original.clone();
         let mut location = original.clone();
-        display.extension_bar.git.display = ItemDisplay::Text;
-        location.extension_bar.git.location = ItemLocation::TitleBar;
+        display.extension_bar.item_mut(ExtensionItem::Git).display = ItemDisplay::Text;
+        location.extension_bar.item_mut(ExtensionItem::Git).location = ItemLocation::TitleBar;
         save(&path, &Edit::between(&original, &display, false)).unwrap();
         save(&path, &Edit::between(&original, &location, false)).unwrap();
-        let saved = load(&path).unwrap().extension_bar.git;
+        let saved = load(&path).unwrap().extension_bar.item(ExtensionItem::Git);
         assert_eq!(saved.display, ItemDisplay::Text);
         assert_eq!(saved.location, ItemLocation::TitleBar);
     }
@@ -297,7 +297,7 @@ mod tests {
     #[test]
     fn resetting_a_personal_panel_preserves_an_independent_terminal_edit() {
         use super::super::{
-            extension_bar::{BarPosition, ExtensionBar, ItemDisplay},
+            extension_bar::{BarPosition, ExtensionBar, ExtensionItem, ItemDisplay},
             projects::PersonalOverride,
         };
 
@@ -309,7 +309,7 @@ mod tests {
             root.into(),
             PersonalOverride {
                 panel: Some(ExtensionBar::default()),
-                git: Some(false),
+                enabled: [("git".into(), false)].into(),
                 ..Default::default()
             },
         );
@@ -322,7 +322,7 @@ mod tests {
             .panel
             .as_mut()
             .unwrap()
-            .git
+            .item_mut(ExtensionItem::Git)
             .display = ItemDisplay::Text;
         let mut inherited = changed.clone();
         inherited.projects.overrides.get_mut(root).unwrap().panel = None;
@@ -349,7 +349,10 @@ mod tests {
         save(&path, &Edit::between(&inherited, &positioned, false)).unwrap();
         let saved = load(&path).unwrap();
         assert_eq!(saved.terminal.padding, 17);
-        assert_eq!(saved.projects.overrides[root].git, Some(false));
+        assert_eq!(
+            saved.projects.overrides[root].enabled.get("git"),
+            Some(&false)
+        );
         assert_eq!(
             saved.projects.overrides[root].position,
             Some(BarPosition::Right)

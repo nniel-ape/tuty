@@ -1,5 +1,5 @@
 //! Window chrome places extension items. Extension views keep their own layout.
-use super::{Builtin, WorkspaceView};
+use super::WorkspaceView;
 use crate::settings::{
     self,
     extension_bar::{
@@ -19,66 +19,76 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use std::time::Duration;
+use std::{collections::HashMap, rc::Rc, time::Duration};
 use tuty_extension::BarStatus;
 use tuty_protocol::WorkspaceId;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PopoverTrigger {
-    Git,
+    Item(ExtensionItem),
     PinnedOverflow,
 }
 
 #[derive(Default)]
 pub(super) struct Bar {
-    git: Option<(WorkspaceId, BarStatus)>,
+    statuses: HashMap<ExtensionItem, (WorkspaceId, BarStatus)>,
     pub(super) popover: Option<(WorkspaceId, PopoverTrigger)>,
-    overflow_git: bool,
+    overflow_item: Option<ExtensionItem>,
 }
 
 impl WorkspaceView {
     pub(super) fn observe_bar_status(window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(reader) = tuty_git::BarReader::start() else {
-            return;
-        };
-        cx.spawn_in(window, async move |view, cx| {
-            loop {
-                let query = view.update_in(cx, |host, _, cx| {
-                    let workspace = host.active()?;
-                    let bar = host.effective_bar(cx);
-                    let git = bar.git;
-                    let shown = git.location == ItemLocation::TitleBar
-                        || (bar.position != BarPosition::Hidden
-                            && git.location != ItemLocation::Hidden);
-                    (shown
-                        && git.visibility != ItemVisibility::Hidden
-                        && host.extension_enabled(workspace, ExtensionItem::Git, cx))
-                    .then(|| (workspace.id, workspace.root.clone()))
-                });
-                match query {
-                    Ok(Some((workspace, root))) => {
-                        let status = reader.read(root).await.unwrap_or_default();
-                        if view
-                            .update_in(cx, |host, _, cx| {
-                                if host.active().is_some_and(|active| active.id == workspace)
-                                    && host.bar.git.as_ref() != Some(&(workspace, status.clone()))
-                                {
-                                    host.bar.git = Some((workspace, status));
-                                    cx.notify();
-                                }
-                            })
-                            .is_err()
-                        {
-                            break;
+        for item in ExtensionItem::all() {
+            let Some(reader) = item.registration().1.read_status.and_then(|start| start()) else {
+                continue;
+            };
+            cx.spawn_in(window, async move |view, cx| {
+                loop {
+                    let query = view.update_in(cx, |host, _, cx| {
+                        let workspace = host.active()?;
+                        let bar = host.effective_bar(cx);
+                        let preference = bar.item(item);
+                        let shown = preference.location == ItemLocation::TitleBar
+                            || (bar.position != BarPosition::Hidden
+                                && preference.location != ItemLocation::Hidden);
+                        (shown
+                            && preference.visibility != ItemVisibility::Hidden
+                            && host.extension_enabled(workspace, item, cx))
+                        .then(|| {
+                            (
+                                workspace.id,
+                                workspace.root.clone(),
+                                reader(workspace.root.clone(), cx),
+                            )
+                        })
+                    });
+                    match query {
+                        Ok(Some((workspace, root, read))) => {
+                            let status = read.await;
+                            if view
+                                .update_in(cx, |host, _, cx| {
+                                    if host.active().is_some_and(|active| {
+                                        active.id == workspace && active.root == root
+                                    }) && host.bar.statuses.get(&item)
+                                        != Some(&(workspace, status.clone()))
+                                    {
+                                        host.bar.statuses.insert(item, (workspace, status));
+                                        cx.notify();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
+                        Ok(None) => {}
+                        Err(_) => break,
                     }
-                    Ok(None) => {}
-                    Err(_) => break,
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
                 }
-                cx.background_executor().timer(Duration::from_secs(2)).await;
-            }
-        })
-        .detach();
+            })
+            .detach();
+        }
     }
 
     fn item_status(&self, item: ExtensionItem, cx: &App) -> Option<(BarStatus, bool)> {
@@ -88,26 +98,26 @@ impl WorkspaceView {
                 .as_ref()
                 .and_then(|layout| layout.surface(surface))
                 .and_then(|info| info.extension.as_ref())
-                .is_some_and(|kind| kind.key == item.key())
+                .is_some_and(|kind| kind.key == item.owner())
         });
         let focused = instance.is_some_and(|id| Some(id) == self.presented_focus());
-        let status = match item {
-            ExtensionItem::Editor => instance
+        let status = if item.registration().1.read_status.is_some() {
+            self.bar
+                .statuses
+                .get(&item)
+                .filter(|(workspace, _)| *workspace == active.id)
+                .map_or_else(BarStatus::default, |(_, status)| status.clone())
+        } else {
+            instance
                 .and_then(|id| self.extensions.get(&id))
                 .map_or_else(
                     || BarStatus {
                         relevant: true,
-                        text: "Editor".into(),
+                        text: item.label().into(),
                         ..Default::default()
                     },
                     |view| view.bar_status(cx),
-                ),
-            ExtensionItem::Git => self
-                .bar
-                .git
-                .as_ref()
-                .filter(|(workspace, _)| *workspace == active.id)
-                .map_or_else(BarStatus::default, |(_, status)| status.clone()),
+                )
         };
         if !self.extension_enabled(active, item, cx) {
             return None;
@@ -166,10 +176,7 @@ impl WorkspaceView {
         } else {
             preference.display
         };
-        let icon = match item {
-            ExtensionItem::Editor => IconName::FileCode,
-            ExtensionItem::Git => IconName::GitBranch,
-        };
+        let icon = item.icon();
         let label = if status.detail.is_empty() {
             item.label().to_owned()
         } else {
@@ -237,22 +244,21 @@ impl WorkspaceView {
                             .bg(cx.theme().primary)
                     })),
             );
-        let opened = match item {
-            ExtensionItem::Editor => button
+        let opened = if let Some(render) = item.registration().1.popover {
+            let owner = cx.weak_entity();
+            self.extension_popover(PopoverTrigger::Item(item), workspace, anchor, button, cx)
+                .content(move |_, _, cx| {
+                    render(&status, Self::popover_action(item, workspace, &owner, cx))
+                })
+                .into_any_element()
+        } else {
+            button
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.active().is_some_and(|active| active.id == workspace) {
-                        view.perform(Builtin::OpenEditor, window, cx);
+                        view.open_registered_tool(item.owner(), workspace, true, window, cx);
                     }
                 }))
-                .into_any_element(),
-            ExtensionItem::Git => {
-                let owner = cx.weak_entity();
-                self.extension_popover(PopoverTrigger::Git, workspace, anchor, button, cx)
-                    .content(move |_, _, cx| {
-                        Self::git_popover_body(workspace, &status.detail, &owner, cx)
-                    })
-                    .into_any_element()
-            }
+                .into_any_element()
         };
         let owner = cx.weak_entity();
         Some(
@@ -390,8 +396,8 @@ impl WorkspaceView {
         let owner = cx.weak_entity();
         let current = (workspace, trigger);
         Popover::new(match trigger {
-            PopoverTrigger::Git => "git-bar-popover",
-            PopoverTrigger::PinnedOverflow => "pinned-tools-popover",
+            PopoverTrigger::Item(item) => format!("{}-bar-popover", item.key()),
+            PopoverTrigger::PinnedOverflow => "pinned-tools-popover".into(),
         })
         .anchor(anchor)
         .arrow(true)
@@ -400,7 +406,7 @@ impl WorkspaceView {
             let _ = owner.update(cx, |view, cx| {
                 if *open || view.bar.popover == Some(current) {
                     view.bar.popover = open.then_some(current);
-                    view.bar.overflow_git = false;
+                    view.bar.overflow_item = None;
                     cx.notify();
                 }
             });
@@ -408,41 +414,24 @@ impl WorkspaceView {
         .trigger(button)
     }
 
-    fn git_popover_body(
+    fn popover_action(
+        item: ExtensionItem,
         workspace: WorkspaceId,
-        detail: &str,
         owner: &WeakEntity<Self>,
         cx: &Context<PopoverState>,
-    ) -> impl IntoElement + use<> {
+    ) -> tuty_extension::BarAction {
         let owner = owner.clone();
-        div()
-            .id("git-bar-status")
-            .test_support()
-            .role(Role::Group)
-            .aria_label("Git status")
-            .w(px(236.))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(div().text_sm().child(if detail.is_empty() {
-                "Git status unavailable".into()
-            } else {
-                detail.to_owned()
-            }))
-            .child(
-                Button::new("open-git-from-bar")
-                    .outline()
-                    .small()
-                    .label("Open Git")
-                    .on_click(cx.listener(move |state, _, window, cx| {
-                        state.dismiss(window, cx);
-                        let _ = owner.update(cx, |host, cx| {
-                            if host.active().is_some_and(|active| active.id == workspace) {
-                                host.show_git(workspace, window, cx);
-                            }
-                        });
-                    })),
-            )
+        let state = cx.weak_entity();
+        Rc::new(move |window, cx| {
+            let _ = state.update(cx, |state, cx| state.dismiss(window, cx));
+            let _ = owner.update(cx, |host, cx| {
+                if host.active().is_some_and(|active| active.id == workspace)
+                    && host.item_status(item, cx).is_some()
+                {
+                    host.open_registered_tool(item.owner(), workspace, false, window, cx);
+                }
+            });
+        })
     }
 
     pub(super) fn pinned_extension_items(
@@ -477,10 +466,14 @@ impl WorkspaceView {
         }
         let owner = cx.weak_entity();
         let workspace = self.active()?.id;
-        let showing_git = self.bar.overflow_git && items.contains(&ExtensionItem::Git);
         let detail = self
-            .item_status(ExtensionItem::Git, cx)
-            .map_or_else(String::new, |(status, _)| status.detail);
+            .bar
+            .overflow_item
+            .filter(|item| items.contains(item))
+            .and_then(|item| {
+                let render = item.registration().1.popover?;
+                Some((item, render, self.item_status(item, cx)?.0))
+            });
         let trigger = Button::new("pinned-extension-overflow")
             .small()
             .ghost()
@@ -496,9 +489,8 @@ impl WorkspaceView {
                     cx,
                 )
                 .content(move |_, _, cx| {
-                    if showing_git {
-                        return Self::git_popover_body(workspace, &detail, &owner, cx)
-                            .into_any_element();
+                    if let Some((item, render, status)) = &detail {
+                        return render(status, Self::popover_action(*item, workspace, &owner, cx));
                     }
                     div()
                         .flex()
@@ -511,22 +503,27 @@ impl WorkspaceView {
                                 .ghost()
                                 .label(item.label())
                                 .on_click(cx.listener(move |state, _, window, cx| {
-                                    if item == ExtensionItem::Editor {
+                                    let has_popover = item.registration().1.popover.is_some();
+                                    if !has_popover {
                                         state.dismiss(window, cx);
                                     }
                                     let _ = owner.update(cx, |view, cx| {
                                         if view
                                             .active()
                                             .is_some_and(|active| active.id == workspace)
+                                            && view.item_status(item, cx).is_some()
                                         {
-                                            match item {
-                                                ExtensionItem::Editor => {
-                                                    view.perform(Builtin::OpenEditor, window, cx)
-                                                }
-                                                ExtensionItem::Git => {
-                                                    view.bar.overflow_git = true;
-                                                    cx.notify();
-                                                }
+                                            if has_popover {
+                                                view.bar.overflow_item = Some(item);
+                                                cx.notify();
+                                            } else {
+                                                view.open_registered_tool(
+                                                    item.owner(),
+                                                    workspace,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
                                             }
                                         }
                                     });

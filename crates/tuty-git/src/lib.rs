@@ -131,6 +131,40 @@ impl BarReader {
     }
 }
 
+fn bar_status_reader() -> Option<tuty_extension::BarStatusReader> {
+    let reader = std::rc::Rc::new(BarReader::start().ok()?);
+    Some(Box::new(move |root, cx| {
+        let reader = reader.clone();
+        cx.spawn(async move |_| reader.read(root).await.unwrap_or_default())
+    }))
+}
+
+fn bar_popover(status: &tuty_extension::BarStatus, open: tuty_extension::BarAction) -> AnyElement {
+    use gpui_kit::component::{Sizable, button::Button};
+    div()
+        .id("git-bar-status")
+        .test_support()
+        .role(Role::Group)
+        .aria_label("Git status")
+        .w(px(236.))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().text_sm().child(if status.detail.is_empty() {
+            "Git status unavailable".to_owned()
+        } else {
+            status.detail.clone()
+        }))
+        .child(
+            Button::new("open-git-from-bar")
+                .outline()
+                .small()
+                .label("Open Git")
+                .on_click(move |_, window, cx| open(window, cx)),
+        )
+        .into_any_element()
+}
+
 pub struct Git {
     project: PathBuf,
     focus: FocusHandle,
@@ -181,6 +215,14 @@ impl Extension for Git {
     const KEY: &'static str = "git";
     const TITLE: &'static str = "Git";
     const ICON: IconName = IconName::GitBranch;
+    const BAR_ITEMS: &'static [tuty_extension::BarItem] = &[tuty_extension::BarItem {
+        id: "git",
+        label: "Git",
+        icon: IconName::GitBranch,
+        default_display: tuty_extension::BarDisplay::Status,
+        popover: Some(bar_popover),
+        read_status: Some(bar_status_reader),
+    }];
     const COMMANDS: &'static [Command] = &[
         Command {
             id: "git-stage",

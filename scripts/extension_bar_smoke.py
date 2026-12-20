@@ -140,15 +140,15 @@ def main():
         until(lambda: tomllib.loads(settings.read_text())["extension_bar"]["position"] == "hidden")
         original = settings.read_text()
         # Simulate another settings writer changing a field that is already at its default in this window.
-        head, git_storage = original.split("[extension_bar.git]", 1)
+        head, git_storage = original.split("[extension_bar.preferences.git]", 1)
         assert 'display = "status"' in git_storage and "padding = 8" in original
-        settings.write_text((head + "[extension_bar.git]" +
+        settings.write_text((head + "[extension_bar.preferences.git]" +
                              git_storage.replace('display = "status"', 'display = "text"', 1))
                             .replace("padding = 8", "padding = 17", 1))
         command("click id:reset-extension-bar")
         until(lambda: tomllib.loads(settings.read_text())["extension_bar"]["position"] == "bottom")
         saved = tomllib.loads(settings.read_text())
-        assert saved["extension_bar"]["git"]["display"] == "status"
+        assert saved["extension_bar"]["preferences"]["git"]["display"] == "status"
         assert saved["terminal"]["padding"] == 17
         command("key escape")
         assert first("extension-bar")["bounds"]["y"] > 600

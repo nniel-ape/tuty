@@ -1,6 +1,6 @@
 //! The native host contract. Views own their content and ask the workspace to navigate.
 use gpui_kit::{assets::IconName, *};
-use std::path::PathBuf;
+use std::{path::PathBuf, rc::Rc};
 
 pub mod watch;
 
@@ -65,11 +65,37 @@ pub struct BarStatus {
     pub attention: bool,
 }
 
+/// Preferred host presentation for a contributed panel item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarDisplay {
+    Icon,
+    Badge,
+    Status,
+    Text,
+    Indicator,
+    Custom,
+}
+
+pub type BarAction = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type BarPopover = fn(&BarStatus, BarAction) -> AnyElement;
+pub type BarStatusReader = Box<dyn Fn(PathBuf, &App) -> Task<BarStatus>>;
+
+/// Stable presentation metadata. The host owns placement and visibility.
+pub struct BarItem {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub icon: IconName,
+    pub default_display: BarDisplay,
+    pub popover: Option<BarPopover>,
+    pub read_status: Option<fn() -> Option<BarStatusReader>>,
+}
+
 pub trait Extension: Render + Focusable + EventEmitter<Event> + Sized {
     const KEY: &'static str;
     const TITLE: &'static str;
     const ICON: IconName;
     const COMMANDS: &'static [Command];
+    const BAR_ITEMS: &'static [BarItem] = &[];
 
     fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self;
 

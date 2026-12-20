@@ -51,25 +51,63 @@ pub(crate) enum ItemVisibility {
     Hidden,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ExtensionItem {
-    Editor,
-    Git,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize)]
+#[serde(transparent)]
+pub(crate) struct ExtensionItem(&'static str);
+
+impl<'de> Deserialize<'de> for ExtensionItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let id = String::deserialize(deserializer)?;
+        Self::all()
+            .find(|item| item.key() == id)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown extension bar item {id}")))
+    }
 }
 
 impl ExtensionItem {
-    pub const ALL: [Self; 2] = [Self::Editor, Self::Git];
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Editor => "editor",
-            Self::Git => "git",
-        }
+    #[allow(non_upper_case_globals)]
+    pub const Editor: Self = Self("editor");
+    #[allow(non_upper_case_globals)]
+    pub const Git: Self = Self("git");
+
+    pub fn all() -> impl Iterator<Item = Self> {
+        crate::workspace::registered_bar_items().map(|(_, item)| Self(item.id))
     }
+
+    pub fn key(self) -> &'static str {
+        self.0
+    }
+
+    pub fn owner(self) -> &'static str {
+        self.registration().0
+    }
+
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Editor => "Editor",
-            Self::Git => "Git",
+        self.registration().1.label
+    }
+
+    pub fn icon(self) -> gpui_kit::assets::IconName {
+        self.registration().1.icon
+    }
+
+    pub(crate) fn registration(self) -> (&'static str, &'static tuty_extension::BarItem) {
+        crate::workspace::registered_bar_items()
+            .find(|(_, item)| item.id == self.0)
+            .expect("extension bar item comes from the registry")
+    }
+
+    fn preference(self) -> ItemPreference {
+        use tuty_extension::BarDisplay;
+        let display = match self.registration().1.default_display {
+            BarDisplay::Icon | BarDisplay::Indicator | BarDisplay::Custom => ItemDisplay::Icon,
+            BarDisplay::Badge => ItemDisplay::Badge,
+            BarDisplay::Status => ItemDisplay::Status,
+            BarDisplay::Text => ItemDisplay::Text,
+        };
+        ItemPreference {
+            location: ItemLocation::Leading,
+            display,
+            visibility: ItemVisibility::Always,
         }
     }
 }
@@ -85,54 +123,43 @@ pub(crate) struct ItemPreference {
 #[serde(default)]
 pub(crate) struct ExtensionBar {
     pub position: BarPosition,
-    pub editor: ItemPreference,
-    pub git: ItemPreference,
-    pub order: [ExtensionItem; 2],
+    pub preferences: std::collections::BTreeMap<ExtensionItem, ItemPreference>,
+    pub order: Vec<ExtensionItem>,
 }
 
 impl Default for ExtensionBar {
     fn default() -> Self {
         Self {
             position: BarPosition::Bottom,
-            editor: ItemPreference {
-                location: ItemLocation::Leading,
-                display: ItemDisplay::Icon,
-                visibility: ItemVisibility::Always,
-            },
-            git: ItemPreference {
-                location: ItemLocation::Leading,
-                display: ItemDisplay::Status,
-                visibility: ItemVisibility::Always,
-            },
-            order: [ExtensionItem::Git, ExtensionItem::Editor],
+            preferences: ExtensionItem::all()
+                .map(|item| (item, item.preference()))
+                .collect(),
+            order: ExtensionItem::all().collect(),
         }
     }
 }
 
 impl ExtensionBar {
     pub fn item(&self, item: ExtensionItem) -> ItemPreference {
-        match item {
-            ExtensionItem::Editor => self.editor,
-            ExtensionItem::Git => self.git,
-        }
+        self.preferences
+            .get(&item)
+            .copied()
+            .unwrap_or_else(|| item.preference())
     }
 
     pub fn item_mut(&mut self, item: ExtensionItem) -> &mut ItemPreference {
-        match item {
-            ExtensionItem::Editor => &mut self.editor,
-            ExtensionItem::Git => &mut self.git,
-        }
+        self.preferences
+            .entry(item)
+            .or_insert_with(|| item.preference())
     }
 
     pub fn items(&self, location: ItemLocation) -> impl Iterator<Item = ExtensionItem> + '_ {
-        let order = if self.order[0] == self.order[1] {
-            Self::default().order
-        } else {
-            self.order
-        };
-        order
-            .into_iter()
-            .filter(move |&item| self.item(item).location == location)
+        let mut seen = std::collections::HashSet::new();
+        self.order
+            .iter()
+            .copied()
+            .chain(ExtensionItem::all())
+            .filter(move |&item| self.item(item).location == location && seen.insert(item))
     }
 
     pub fn arrange(
@@ -142,15 +169,16 @@ impl ExtensionBar {
         before: Option<ExtensionItem>,
     ) {
         self.item_mut(item).location = location;
-        let other = ExtensionItem::ALL
-            .into_iter()
-            .find(|&other| other != item)
-            .expect("two built-in items");
-        self.order = if before == Some(other) {
-            [item, other]
-        } else {
-            [other, item]
-        };
+        for registered in ExtensionItem::all() {
+            if !self.order.contains(&registered) {
+                self.order.push(registered);
+            }
+        }
+        self.order.retain(|candidate| *candidate != item);
+        let index = before
+            .and_then(|before| self.order.iter().position(|candidate| *candidate == before))
+            .unwrap_or(self.order.len());
+        self.order.insert(index, item);
     }
 }
 
@@ -326,7 +354,7 @@ fn item_controls(
                             panel.store.update(cx, |store, cx| {
                                 store.change(window, cx, |appearance| {
                                     let other =
-                                        ExtensionItem::ALL.into_iter().find(|&other| other != item);
+                                        appearance.extension_bar.items(preference.location).next();
                                     appearance.extension_bar.arrange(
                                         item,
                                         preference.location,
