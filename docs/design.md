@@ -54,7 +54,7 @@ Preferences are written atomically to `~/Library/Application Support/Tuty/settin
 
 **Settings → Terminal** controls the font, colors, line height, padding and cursor, as well as Scratch scope and the global Quick Terminal shortcut. The terminal font defaults to 14 px Menlo. Terminal line height is a percentage with a minimum based on font metrics. **Settings → Dashboard** controls whether Dashboard initially shows all workspaces or the current workspace. **Settings → Extensions** sets the application defaults for Editor and Git.
 
-In **Settings → Keybindings**, click a workspace action's shortcut and press a Command or Control combination. Settings checks the workspace's Command Palette and trusted user command shortcuts before assigning the combination. Reset the action to restore its default. Application-level macOS shortcuts and the tab and workspace switcher gestures retain their system bindings. Settings still opens in the originating window.
+From a workspace window, open **Settings → Keybindings**, click a workspace action's shortcut and press a Command or Control combination. Settings checks the workspace's Command Palette and trusted user command shortcuts before assigning the combination. Reset the action to restore its default. Application-level macOS shortcuts and the tab and workspace switcher gestures retain their system bindings. Settings still opens in the originating window.
 
 ## Extension Bar
 
