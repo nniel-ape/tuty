@@ -164,6 +164,24 @@ def main():
         command("key escape")
         assert first("extension-bar")["bounds"]["y"] > 600
         assert first("extension-bar-editor")["bounds"]["y"] > 600
+
+        command("key cmd-,")
+        command('click id:"Extension Bar"')
+        command("click id:extension-bar-density-Comfortable")
+        command("key escape")
+        assert first("extension-bar")["bounds"]["height"] >= 32
+
+        def editor_placement():
+            data = tomllib.loads(settings.read_text())
+            overrides = data.get("projects", {}).get("overrides", {})
+            return overrides.get(str(project.resolve()), {}).get("panel", {}).get("preferences", {}).get("editor", {}).get("location")
+
+        command("drag id:extension-bar-editor id:drop-title-bar duration=320")
+        until(lambda: editor_placement() == "title_bar")
+        assert first("extension-bar-editor")["bounds"]["y"] < 50
+        command("drag id:extension-bar-editor id:drop-bar-trailing duration=320")
+        until(lambda: editor_placement() == "trailing")
+        assert first("extension-bar-editor")["bounds"]["x"] > 900
         live = wire.request("list")["value"]
         assert any(info["id"] == terminal["session"]["id"]
                    and info["pid"] == terminal["session"]["pid"] for info in live)

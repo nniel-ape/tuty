@@ -385,6 +385,8 @@ mod tests {
                 default_display: BarDisplay::Icon,
                 popover: None,
                 command: None,
+                indicator: false,
+                custom: None,
                 read_status: None,
             },
             BarItem {
@@ -394,6 +396,8 @@ mod tests {
                 default_display: BarDisplay::Text,
                 popover: None,
                 command: None,
+                indicator: false,
+                custom: None,
                 read_status: None,
             },
         ];

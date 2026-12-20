@@ -3,7 +3,7 @@ use super::{WorkspaceView, commands::Origin};
 use crate::settings::{
     self,
     extension_bar::{
-        BarPosition, DISPLAYS, ExtensionItem, ItemDisplay, ItemLocation, ItemVisibility, LOCATIONS,
+        BarPosition, ExtensionItem, ItemDisplay, ItemLocation, ItemVisibility, LOCATIONS,
         VISIBILITY,
     },
 };
@@ -29,11 +29,34 @@ pub(super) enum PopoverTrigger {
     PinnedOverflow,
 }
 
+#[derive(Clone, Copy)]
+struct BarDrag {
+    workspace: Option<WorkspaceId>,
+    item: ExtensionItem,
+}
+
+struct DragLabel(&'static str);
+
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded_md()
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().popover_foreground)
+            .border_1()
+            .border_color(cx.theme().border)
+            .px_2()
+            .py_1()
+            .child(self.0)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Bar {
     statuses: HashMap<ExtensionItem, (Origin, BarStatus)>,
     pub(super) popover: Option<(Origin, PopoverTrigger)>,
     overflow_item: Option<ExtensionItem>,
+    dragging: Option<BarDrag>,
 }
 
 impl WorkspaceView {
@@ -87,6 +110,40 @@ impl WorkspaceView {
             })
             .detach();
         }
+    }
+
+    pub(super) fn cancel_bar_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.bar.dragging.take().is_some() && cx.has_active_drag() {
+            cx.stop_active_drag(window);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn bar_drop_target(
+        &self,
+        id: impl Into<ElementId>,
+        location: ItemLocation,
+        before: Option<ExtensionItem>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let workspace = self.active().map(|active| active.id);
+        div()
+            .id(id)
+            .drag_over::<BarDrag>(|style, _, _, cx| style.bg(cx.theme().list_active))
+            .on_drop(cx.listener(move |view, drag: &BarDrag, window, cx| {
+                view.bar.dragging = None;
+                if drag.workspace == workspace
+                    && Some(drag.item) != before
+                    && view.bar_item_enabled(drag.item, cx)
+                {
+                    view.edit_bar_at(workspace, window, cx, |bar| {
+                        bar.arrange(drag.item, location, before)
+                    });
+                }
+                cx.notify();
+            }))
     }
 
     fn activate_bar_item(
@@ -192,7 +249,7 @@ impl WorkspaceView {
         let workspace = self.active().map(|active| active.id);
         let (status, active) = self.item_status(item, cx)?;
         let preference = self.effective_bar(cx).item(item);
-        let display = if compact {
+        let display = if compact || !item.supports(preference.display) {
             ItemDisplay::Badge
         } else {
             preference.display
@@ -203,6 +260,12 @@ impl WorkspaceView {
         } else {
             format!("{} · {}", item.label(), status.detail)
         };
+        let custom = item
+            .registration()
+            .1
+            .custom
+            .filter(|_| display == ItemDisplay::Custom)
+            .map(|render| render(&status));
         let badge = status.badge.map_or(String::new(), |n| {
             let count = if n > 99 { "99+".into() } else { n.to_string() };
             if status.approximate {
@@ -224,7 +287,13 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .children((display != ItemDisplay::Text).then(|| Icon::new(icon).small()))
+                    .children(
+                        (!matches!(
+                            display,
+                            ItemDisplay::Text | ItemDisplay::Indicator | ItemDisplay::Custom
+                        ))
+                        .then(|| Icon::new(icon).small()),
+                    )
                     .children(
                         matches!(display, ItemDisplay::Status | ItemDisplay::Text).then(|| {
                             div().w(px(130.)).truncate().text_xs().child(
@@ -236,6 +305,32 @@ impl WorkspaceView {
                             )
                         }),
                     )
+                    .children((display == ItemDisplay::Indicator).then(|| {
+                        let percent = status.progress.unwrap_or_default().min(100);
+                        div()
+                            .id(format!("bar-progress-{}", item.key()))
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(format!("{} {percent}%", item.label()))
+                            .w(px(32.))
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(cx.theme().border)
+                            .child(
+                                div()
+                                    .w(px(32. * f32::from(percent) / 100.))
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(cx.theme().primary),
+                            )
+                    }))
+                    .children(custom.map(|element| {
+                        div()
+                            .w(px(130.))
+                            .h(px(20.))
+                            .overflow_hidden()
+                            .child(element)
+                    }))
                     .children((display == ItemDisplay::Badge && !compact).then(|| {
                         div()
                             .w(px(20.))
@@ -282,34 +377,50 @@ impl WorkspaceView {
         };
         let owner = cx.weak_entity();
         Some(
-            div()
-                .id(format!("bar-item-{}", item.key()))
-                .child(opened)
-                .context_menu(move |menu, window, cx| {
-                    let mut menu = menu;
-                    for (location, title) in LOCATIONS {
-                        let title = match location {
-                            ItemLocation::Hidden => "Hide from Extension Bar".into(),
-                            _ => format!("Move to {title}"),
-                        };
-                        let owner = owner.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(title)
-                                .checked(preference.location == location)
-                                .on_click(move |_, window, cx| {
-                                    let _ = owner.update(cx, |view, cx| {
-                                        view.edit_bar_at(workspace, window, cx, |bar| {
-                                            bar.arrange(item, location, None)
-                                        })
-                                    });
-                                }),
-                        );
-                    }
-                    let display_owner = owner.clone();
-                    let visibility_owner = owner.clone();
-                    let menu = menu
-                        .submenu("Display", window, cx, move |menu, _, _| {
-                            DISPLAYS.into_iter().fold(menu, |menu, (display, label)| {
+            self.bar_drop_target(
+                format!("bar-item-{}", item.key()),
+                preference.location,
+                Some(item),
+                cx,
+            )
+            .on_drag(BarDrag { workspace, item }, {
+                let owner = owner.clone();
+                move |drag, _, _, cx| {
+                    let _ = owner.update(cx, |view, cx| {
+                        view.bar.dragging = Some(*drag);
+                        cx.notify();
+                    });
+                    cx.new(|_| DragLabel(drag.item.label()))
+                }
+            })
+            .child(opened)
+            .context_menu(move |menu, window, cx| {
+                let mut menu = menu;
+                for (location, title) in LOCATIONS {
+                    let title = match location {
+                        ItemLocation::Hidden => "Hide from Extension Bar".into(),
+                        _ => format!("Move to {title}"),
+                    };
+                    let owner = owner.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(title)
+                            .checked(preference.location == location)
+                            .on_click(move |_, window, cx| {
+                                let _ = owner.update(cx, |view, cx| {
+                                    view.edit_bar_at(workspace, window, cx, |bar| {
+                                        bar.arrange(item, location, None)
+                                    })
+                                });
+                            }),
+                    );
+                }
+                let display_owner = owner.clone();
+                let visibility_owner = owner.clone();
+                let menu = menu
+                    .submenu("Display", window, cx, move |menu, _, _| {
+                        item.displays()
+                            .into_iter()
+                            .fold(menu, |menu, (display, label)| {
                                 let owner = display_owner.clone();
                                 menu.item(
                                     PopupMenuItem::new(label)
@@ -323,35 +434,34 @@ impl WorkspaceView {
                                         }),
                                 )
                             })
-                        })
-                        .submenu("Visibility", window, cx, move |menu, _, _| {
-                            VISIBILITY
-                                .into_iter()
-                                .fold(menu, |menu, (visibility, label)| {
-                                    let owner = visibility_owner.clone();
-                                    menu.item(
-                                        PopupMenuItem::new(label)
-                                            .checked(visibility == preference.visibility)
-                                            .on_click(move |_, window, cx| {
-                                                let _ = owner.update(cx, |view, cx| {
-                                                    view.edit_bar_at(workspace, window, cx, |bar| {
-                                                        bar.item_mut(item).visibility = visibility
-                                                    })
-                                                });
-                                            }),
-                                    )
-                                })
-                        });
-                    let owner = owner.clone();
-                    menu.separator()
-                        .item(PopupMenuItem::new("Customize Extension Bar…").on_click(
-                            move |_, window, cx| {
-                                let _ =
-                                    owner.update(cx, |view, cx| view.open_bar_settings(window, cx));
-                            },
-                        ))
-                })
-                .into_any_element(),
+                    })
+                    .submenu("Visibility", window, cx, move |menu, _, _| {
+                        VISIBILITY
+                            .into_iter()
+                            .fold(menu, |menu, (visibility, label)| {
+                                let owner = visibility_owner.clone();
+                                menu.item(
+                                    PopupMenuItem::new(label)
+                                        .checked(visibility == preference.visibility)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = owner.update(cx, |view, cx| {
+                                                view.edit_bar_at(workspace, window, cx, |bar| {
+                                                    bar.item_mut(item).visibility = visibility
+                                                })
+                                            });
+                                        }),
+                                )
+                            })
+                    });
+                let owner = owner.clone();
+                menu.separator()
+                    .item(PopupMenuItem::new("Customize Extension Bar…").on_click(
+                        move |_, window, cx| {
+                            let _ = owner.update(cx, |view, cx| view.open_bar_settings(window, cx));
+                        },
+                    ))
+            })
+            .into_any_element(),
         )
     }
 
@@ -374,6 +484,26 @@ impl WorkspaceView {
             BarPosition::Hidden => return None,
         };
         let compact = vertical || window.viewport_size().width < px(510.);
+        let group = |location, id, label| {
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .when(vertical, |this| this.w_full().flex_col())
+                .when(!vertical, |this| this.h_full())
+                .children(
+                    bar.items(location)
+                        .filter_map(|item| self.bar_item(item, anchor, compact, cx)),
+                )
+                .child(
+                    self.bar_drop_target(id, location, None, cx)
+                        .test_support()
+                        .role(Role::Group)
+                        .aria_label(label)
+                        .when(vertical, |this| this.w_full().h(px(14.)))
+                        .when(!vertical, |this| this.w(px(14.)).h_full()),
+                )
+        };
         let theme = cx.theme();
         Some(
             div()
@@ -384,23 +514,32 @@ impl WorkspaceView {
                 .flex()
                 .flex_shrink_0()
                 .items_center()
-                .when(vertical, |this| this.w(px(38.)).h_full().flex_col().py_1())
-                .when(!vertical, |this| this.h(px(27.)).w_full().px_1())
+                .when(vertical, |this| {
+                    this.w(bar.density.thickness(true))
+                        .h_full()
+                        .flex_col()
+                        .py_1()
+                })
+                .when(!vertical, |this| {
+                    this.h(bar.density.thickness(false)).w_full().px_1()
+                })
                 .when(position == BarPosition::Bottom, |this| this.border_t_1())
                 .when(position == BarPosition::Top, |this| this.border_b_1())
                 .when(position == BarPosition::Left, |this| this.border_r_1())
                 .when(position == BarPosition::Right, |this| this.border_l_1())
                 .border_color(theme.border)
                 .bg(theme.sidebar)
-                .children(
-                    bar.items(ItemLocation::Leading)
-                        .filter_map(|item| self.bar_item(item, anchor, compact, cx)),
-                )
+                .child(group(
+                    ItemLocation::Leading,
+                    "drop-bar-leading",
+                    "Drop in Leading",
+                ))
                 .child(div().flex_1())
-                .children(
-                    bar.items(ItemLocation::Trailing)
-                        .filter_map(|item| self.bar_item(item, anchor, compact, cx)),
-                )
+                .child(group(
+                    ItemLocation::Trailing,
+                    "drop-bar-trailing",
+                    "Drop in Trailing",
+                ))
                 .into_any_element(),
         )
     }
@@ -486,17 +625,32 @@ impl WorkspaceView {
             .items(ItemLocation::TitleBar)
             .filter(|&item| self.item_status(item, cx).is_some())
             .collect();
-        if items.is_empty() {
-            return None;
-        }
         let group = div()
             .ml_1()
-            .pl_1()
-            .border_l_1()
-            .border_color(cx.theme().border)
             .flex()
             .items_center()
-            .flex_shrink_0();
+            .flex_shrink_0()
+            .children(
+                (!items.is_empty() || self.bar.dragging.is_some_and(|_| cx.has_active_drag()))
+                    .then(|| {
+                        div()
+                            .h(px(17.))
+                            .border_l_1()
+                            .border_color(cx.theme().border)
+                            .mr_1()
+                    }),
+            )
+            .child(
+                self.bar_drop_target("drop-title-bar", ItemLocation::TitleBar, None, cx)
+                    .test_support()
+                    .role(Role::Group)
+                    .aria_label("Drop in Title Bar")
+                    .w(px(14.))
+                    .h(px(24.)),
+            );
+        if items.is_empty() {
+            return Some(group);
+        }
         if available >= px(375.) {
             return Some(
                 group.children(

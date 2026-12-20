@@ -225,6 +225,8 @@ impl Extension for Git {
         default_display: tuty_extension::BarDisplay::Status,
         popover: Some(bar_popover),
         command: None,
+        indicator: false,
+        custom: None,
         read_status: Some(bar_status_reader),
     }];
     const COMMANDS: &'static [Command] = &[

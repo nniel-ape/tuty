@@ -63,6 +63,7 @@ pub struct BarStatus {
     pub approximate: bool,
     pub relevant: bool,
     pub attention: bool,
+    pub progress: Option<u8>,
 }
 
 /// Preferred host presentation for a contributed panel item.
@@ -88,6 +89,8 @@ pub struct BarItem {
     pub default_display: BarDisplay,
     pub popover: Option<BarPopover>,
     pub command: Option<&'static str>,
+    pub indicator: bool,
+    pub custom: Option<fn(&BarStatus) -> AnyElement>,
     pub read_status: Option<fn() -> Option<BarStatusReader>>,
 }
 

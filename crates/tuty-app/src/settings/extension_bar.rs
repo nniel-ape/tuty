@@ -20,6 +20,25 @@ pub(crate) enum BarPosition {
     Hidden,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BarDensity {
+    #[default]
+    Compact,
+    Comfortable,
+}
+
+impl BarDensity {
+    pub fn thickness(self, vertical: bool) -> Pixels {
+        px(match (self, vertical) {
+            (Self::Compact, false) => 27.,
+            (Self::Compact, true) => 38.,
+            (Self::Comfortable, false) => 32.,
+            (Self::Comfortable, true) => 44.,
+        })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ItemLocation {
@@ -39,6 +58,8 @@ pub(crate) enum ItemDisplay {
     #[serde(alias = "icon-status")]
     Status,
     Text,
+    Indicator,
+    Custom,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
@@ -96,10 +117,28 @@ impl ExtensionItem {
             .expect("extension bar item comes from the registry")
     }
 
+    pub fn supports(self, display: ItemDisplay) -> bool {
+        let registration = self.registration().1;
+        match display {
+            ItemDisplay::Indicator => registration.indicator,
+            ItemDisplay::Custom => registration.custom.is_some(),
+            _ => true,
+        }
+    }
+
+    pub fn displays(self) -> Vec<(ItemDisplay, &'static str)> {
+        DISPLAYS
+            .into_iter()
+            .filter(|(mode, _)| self.supports(*mode))
+            .collect()
+    }
+
     fn preference(self) -> ItemPreference {
         use tuty_extension::BarDisplay;
         let display = match self.registration().1.default_display {
-            BarDisplay::Icon | BarDisplay::Indicator | BarDisplay::Custom => ItemDisplay::Icon,
+            BarDisplay::Icon => ItemDisplay::Icon,
+            BarDisplay::Indicator => ItemDisplay::Indicator,
+            BarDisplay::Custom => ItemDisplay::Custom,
             BarDisplay::Badge => ItemDisplay::Badge,
             BarDisplay::Status => ItemDisplay::Status,
             BarDisplay::Text => ItemDisplay::Text,
@@ -123,6 +162,7 @@ pub(crate) struct ItemPreference {
 #[serde(default)]
 pub(crate) struct ExtensionBar {
     pub position: BarPosition,
+    pub density: BarDensity,
     pub preferences: std::collections::BTreeMap<ExtensionItem, ItemPreference>,
     pub order: Vec<ExtensionItem>,
 }
@@ -131,6 +171,7 @@ impl Default for ExtensionBar {
     fn default() -> Self {
         Self {
             position: BarPosition::Bottom,
+            density: BarDensity::default(),
             preferences: ExtensionItem::all()
                 .map(|item| (item, item.preference()))
                 .collect(),
@@ -203,11 +244,13 @@ pub(crate) const LOCATIONS: [(ItemLocation, &str); 4] = [
     (ItemLocation::Hidden, "Hidden"),
 ];
 
-pub(crate) const DISPLAYS: [(ItemDisplay, &str); 4] = [
+pub(crate) const DISPLAYS: [(ItemDisplay, &str); 6] = [
     (ItemDisplay::Icon, "Icon"),
     (ItemDisplay::Badge, "Icon & Badge"),
     (ItemDisplay::Status, "Icon & Status"),
     (ItemDisplay::Text, "Text"),
+    (ItemDisplay::Indicator, "Indicator"),
+    (ItemDisplay::Custom, "Custom"),
 ];
 
 pub(crate) const VISIBILITY: [(ItemVisibility, &str); 5] = [
@@ -256,6 +299,18 @@ pub(super) fn controls(
                 &POSITIONS,
                 bar.position,
                 |a, position| a.extension_bar.position = position,
+                cx,
+            )),
+        )
+        .child(
+            setting("Density", "Choose the thickness of the extension bar.").row(choices(
+                "extension-bar-density",
+                &[
+                    (BarDensity::Compact, "Compact"),
+                    (BarDensity::Comfortable, "Comfortable"),
+                ],
+                bar.density,
+                |a, density| a.extension_bar.density = density,
                 cx,
             )),
         )
@@ -382,7 +437,7 @@ fn item_controls(
         ))
         .child(choices(
             item.key(),
-            &DISPLAYS,
+            &item.displays(),
             preference.display,
             move |a, display| a.extension_bar.item_mut(item).display = display,
             cx,

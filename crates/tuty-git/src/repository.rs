@@ -208,6 +208,7 @@ pub(super) async fn bar_status(project: &Path) -> Result<tuty_extension::BarStat
         approximate: true,
         relevant: true,
         attention: !conflicts?.is_empty(),
+        progress: None,
     })
 }
 

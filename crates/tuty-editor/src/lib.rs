@@ -220,6 +220,8 @@ impl Extension for Editor {
         default_display: tuty_extension::BarDisplay::Icon,
         popover: None,
         command: None,
+        indicator: false,
+        custom: None,
         read_status: None,
     }];
     const COMMANDS: &'static [Command] = &[
