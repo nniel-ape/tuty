@@ -527,11 +527,15 @@ impl Connection {
                 };
                 (surface, cwd, None, Vec::new())
             } else if let Some(launch) = launch {
-                let cwd = next
-                    .workspace(launch.workspace)
-                    .map_err(invalid)?
-                    .root
-                    .clone();
+                let workspace = next.workspace(launch.workspace).map_err(invalid)?;
+                let cwd = if let Some(cwd) = &launch.cwd {
+                    if !cwd.is_absolute() || !cwd.is_dir() {
+                        return Err(invalid("Expected an existing absolute terminal directory"));
+                    }
+                    cwd.clone()
+                } else {
+                    workspace.root.clone()
+                };
                 let surface = next.add(&launch, cwd.clone()).map_err(invalid)?;
                 (surface, cwd, launch.program, launch.args)
             } else {

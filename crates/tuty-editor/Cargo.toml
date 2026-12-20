@@ -28,6 +28,9 @@ url.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 image.workspace = true
+nix.workspace = true
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["std", "NSError", "NSFileManager", "NSURL"] }
 objc2-core-foundation = { workspace = true, features = ["std", "CFURL", "CFCGTypes"] }
 objc2-core-graphics = { workspace = true, features = [
     "std", "CGAffineTransform", "CGBitmapContext", "CGColorSpace", "CGContext",

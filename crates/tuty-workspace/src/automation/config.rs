@@ -185,6 +185,7 @@ impl Config {
             .find(|command| command.id == id)
             .context("unknown user command")?;
         Ok(Launch {
+            cwd: None,
             workspace,
             placement: Placement::Tab,
             name: Some(command.title.clone()),

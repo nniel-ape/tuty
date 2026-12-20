@@ -126,6 +126,9 @@ pub struct Git {
     commits: UniformListScrollHandle,
     rows: Vec<Row>,
     selected: Option<usize>,
+    requested_file: Option<PathBuf>,
+    draft_paths: Vec<PathBuf>,
+    refresh_requested: bool,
     files: UniformListScrollHandle,
     diff: Option<Entity<DiffState>>,
     sections: sections::Sections,
@@ -242,6 +245,9 @@ impl Extension for Git {
             commits: UniformListScrollHandle::new(),
             rows: vec![],
             selected: None,
+            requested_file: None,
+            draft_paths: vec![],
+            refresh_requested: false,
             files: UniformListScrollHandle::new(),
             diff: None,
             sections: sections::Sections::default(),
@@ -295,6 +301,34 @@ impl Extension for Git {
     }
 
     fn handle(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Intent::DraftPaths(paths) = intent {
+            if self.draft_paths != paths {
+                self.draft_paths = paths;
+                cx.notify();
+            }
+            return;
+        }
+        if let Intent::FileSaved(path) = intent {
+            if self.shown
+                && path.starts_with(self.repo.as_ref().map_or(&self.project, |repo| &repo.root))
+            {
+                if self.pending.is_none() && self.navigation.is_none() && !self.writing(cx) {
+                    self.refresh(cx);
+                } else {
+                    self.refresh_requested = true;
+                }
+            }
+            return;
+        }
+        if let Intent::ShowChanges(path) = intent {
+            self.requested_file = Some(path);
+            if self.log.is_some() {
+                self.switch_browse(cx);
+            } else {
+                self.refresh(cx);
+            }
+            return;
+        }
         let Intent::Command(id) = intent else { return };
         if !self.available(id, cx) {
             return;
@@ -361,6 +395,15 @@ impl Extension for Git {
 }
 
 impl Git {
+    fn current_has_draft(&self) -> bool {
+        let (Some(repo), Some(change)) = (&self.repo, self.current()) else {
+            return false;
+        };
+        std::iter::once(&change.path)
+            .chain(change.original.as_ref())
+            .any(|path| self.draft_paths.contains(&repo.root.join(path)))
+    }
+
     fn switch_browse(&mut self, cx: &mut Context<Self>) {
         self.navigation = None;
         let show_history = self.log.is_none();
@@ -449,6 +492,7 @@ impl Git {
                             }
                             if kind == Request::Refresh {
                                 view.repo = None;
+                                view.requested_file = None;
                                 view.log = None;
                                 view.rows.clear();
                                 view.selected = None;
@@ -464,6 +508,7 @@ impl Git {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_requested = false;
         self.refresh_list(
             self.log.as_ref().map(|l| l.history.commits.len().max(200)),
             cx,
@@ -515,13 +560,29 @@ impl Git {
                     }
                     return;
                 }
-                let selected = view
-                    .current()
-                    .and_then(|current| {
-                        repo.changes
-                            .iter()
-                            .position(|c| c.area == current.area && c.path == current.path)
-                            .or_else(|| repo.changes.iter().position(|c| c.path == current.path))
+                let requested = view.requested_file.take();
+                let target = requested.as_ref().and_then(|path| {
+                    repo.changes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, change)| repo.root.join(&change.path) == *path)
+                        .min_by_key(|(_, change)| match change.area {
+                            Area::Worktree => 0,
+                            Area::Index => 1,
+                            _ => 2,
+                        })
+                        .map(|(index, _)| index)
+                });
+                let selected = target
+                    .or_else(|| {
+                        view.current().and_then(|current| {
+                            repo.changes
+                                .iter()
+                                .position(|c| c.area == current.area && c.path == current.path)
+                                .or_else(|| {
+                                    repo.changes.iter().position(|c| c.path == current.path)
+                                })
+                        })
                     })
                     .unwrap_or_else(|| {
                         view.selected
@@ -532,7 +593,14 @@ impl Git {
                 view.rows = files;
                 view.repo = Some(repo);
                 view.set_file_selection(selected);
+                view.sections.jump_on_refresh |= target.is_some();
                 view.load_patch(cx);
+                if target.is_none()
+                    && let Some(path) = requested
+                {
+                    view.write_feedback =
+                        Some((false, format!("No changes for {}", path.display())));
+                }
             },
             cx,
         );

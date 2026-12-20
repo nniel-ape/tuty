@@ -52,6 +52,15 @@ impl Focusable for Preview {
 }
 
 impl Preview {
+    pub(super) fn relocate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.path = path;
+        self.task = None;
+        if is_pdf(&self.path) && self.raster.is_none() {
+            self.load(self.page, cx);
+        }
+        cx.notify();
+    }
+
     pub fn new(path: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut preview = Self {
             focus: cx.focus_handle(),

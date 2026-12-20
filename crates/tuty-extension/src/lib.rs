@@ -26,6 +26,9 @@ impl From<PathBuf> for FileLocation {
 
 pub enum Event {
     Open(FileLocation),
+    OpenShell(PathBuf),
+    ShowChanges(PathBuf),
+    FileSaved(PathBuf),
     /// Ask the host to start a trusted executable in a new project terminal.
     OpenTerminal {
         name: &'static str,
@@ -37,6 +40,9 @@ pub enum Event {
 
 pub enum Intent {
     Open(FileLocation),
+    ShowChanges(PathBuf),
+    FileSaved(PathBuf),
+    DraftPaths(Vec<PathBuf>),
     Command(&'static str),
 }
 
@@ -60,6 +66,10 @@ pub trait Extension: Render + Focusable + EventEmitter<Event> + Sized {
     }
 
     fn visible(&mut self, _: bool, _: &mut Context<Self>) {}
+
+    fn draft_paths(&self) -> Vec<PathBuf> {
+        vec![]
+    }
 
     fn available(&self, command: &str, cx: &App) -> bool;
 

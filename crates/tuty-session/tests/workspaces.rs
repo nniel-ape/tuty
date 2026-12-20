@@ -45,6 +45,7 @@ fn workspace(client: &mut Client, root: &Path) -> WorkspaceId {
 fn launch(client: &mut Client, workspace: WorkspaceId, placement: Placement) -> LaunchInfo {
     let Response::Launched(info) = client
         .request(Request::Launch(Launch {
+            cwd: None,
             workspace,
             placement,
             name: Some("Build".into()),
@@ -214,6 +215,7 @@ async fn workspace_moves_preserve_identity_and_restart_restores_layout() {
         assert!(
             client
                 .request(Request::Launch(Launch {
+                    cwd: None,
                     workspace: a,
                     placement: Placement::Right { tab },
                     name: None,
@@ -469,6 +471,7 @@ async fn newly_started_shell_can_be_terminated_before_it_renders() {
         for _ in 0..5 {
             let Response::Launched(info) = client
                 .request(Request::Launch(Launch {
+                    cwd: None,
                     workspace,
                     placement: Placement::Tab,
                     name: None,
@@ -880,6 +883,7 @@ async fn confirmed_close_discards_an_already_archived_viewport() {
         let workspace = workspace(&mut client, socket.parent().unwrap());
         let Response::Launched(launched) = client
             .request(Request::Launch(Launch {
+                cwd: None,
                 workspace,
                 placement: Placement::Tab,
                 name: None,

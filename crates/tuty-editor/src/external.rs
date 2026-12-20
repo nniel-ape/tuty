@@ -256,6 +256,7 @@ impl Editor {
     fn watch_roots(&self) -> Vec<(PathBuf, RecursiveMode)> {
         let mut directories = vec![self.root.clone()];
         directories.extend(self.project.expanded.iter().cloned());
+        directories.extend(self.project.git_dirs.iter().cloned());
         for directory in self.documents.iter().filter_map(|doc| doc.path().parent()) {
             directories.push(directory.to_path_buf());
             if !directory.starts_with(&self.root) {

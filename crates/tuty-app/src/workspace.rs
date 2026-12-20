@@ -566,6 +566,7 @@ impl WorkspaceView {
     ) {
         self.navigate(
             Request::Launch(Launch {
+                cwd: None,
                 workspace,
                 placement,
                 name: None,

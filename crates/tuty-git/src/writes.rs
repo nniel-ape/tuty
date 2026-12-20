@@ -104,10 +104,22 @@ pub(super) fn observe(cx: &mut Context<Git>) {
                         && !view.writing(cx)
                     {
                         refresh = false;
+                        view.refresh_requested = false;
                         view.refresh(cx);
                     }
                 });
             }
+            let _ = view.update(cx, |view, cx| {
+                if view.refresh_requested
+                    && view.shown
+                    && view.pending.is_none()
+                    && view.navigation.is_none()
+                    && !view.writing(cx)
+                {
+                    view.refresh_requested = false;
+                    view.refresh(cx);
+                }
+            });
         }
     })
     .detach();
@@ -183,7 +195,46 @@ impl Git {
             }
             "git-stage" => {
                 if let Some(stage) = self.stage.clone() {
-                    self.write(Operation::Stage(stage), cx);
+                    if self.current_has_draft() {
+                        let repo = self.repo.clone();
+                        let answer = window.prompt(
+                            PromptLevel::Warning,
+                            "Stage the saved version?",
+                            Some("This file has unsaved edits in Editor."),
+                            &[
+                                PromptButton::cancel("Cancel"),
+                                PromptButton::new("Stage Disk Version"),
+                            ],
+                            cx,
+                        );
+                        cx.spawn(async move |git, cx| {
+                            if !matches!(answer.await, Ok(1)) {
+                                return;
+                            }
+                            let _ = git.update(cx, |view, cx| {
+                                if view.shown
+                                    && view.stage.as_ref() == Some(&stage)
+                                    && view.repo.as_ref().zip(repo.as_ref()).is_some_and(
+                                        |(current, expected)| {
+                                            current.root == expected.root
+                                                && current.head.name == expected.head.name
+                                                && current.head.oid == expected.head.oid
+                                                && current.head.upstream == expected.head.upstream
+                                        },
+                                    )
+                                    && view.write_available("git-stage", cx)
+                                {
+                                    view.write(Operation::Stage(stage), cx);
+                                } else {
+                                    view.write_feedback = Some((true, "The selected change moved while confirming. Review the refreshed Git changes.".into()));
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    } else {
+                        self.write(Operation::Stage(stage), cx);
+                    }
                 }
             }
             "git-unstage" => {

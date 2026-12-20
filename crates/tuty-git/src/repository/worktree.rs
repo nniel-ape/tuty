@@ -12,7 +12,7 @@ use std::{
 };
 
 /// The disk version authorized by a preview or change row.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stage {
     pub(super) change: Change,
     pub(super) versions: HashMap<PathBuf, WorktreeVersion>,

@@ -597,6 +597,20 @@ impl Git {
             return pane.child(note(label, cx));
         }
         pane = pane.child(self.patch_bar(cx));
+        if self.current_has_draft() {
+            pane = pane.child(
+                div()
+                    .id("git-editor-draft")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label("Editor has unsaved edits")
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().warning)
+                    .child("Editor has unsaved edits"),
+            );
+        }
         let Some(diff) = &self.diff else {
             return pane.child(note(
                 if self.loading(Request::Patch) {

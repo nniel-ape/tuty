@@ -268,6 +268,7 @@ fn main() -> Result<()> {
                 let workspace = selected_workspace(&tree(&mut client)?, workspace)?.id;
                 print_launch(
                     client.request(Request::Launch(Launch {
+                        cwd: None,
                         workspace,
                         placement: Placement::Tab,
                         name,
@@ -309,6 +310,7 @@ fn main() -> Result<()> {
             };
             print_launch(
                 client.request(Request::Launch(Launch {
+                    cwd: None,
                     workspace: workspace.id,
                     placement,
                     name: None,
@@ -482,6 +484,7 @@ fn terminal(client: &mut Client, command: TerminalOperation, json: bool) -> Resu
             let workspace = selected_workspace(&tree(client)?, workspace)?.id;
             return print_launch(
                 client.request(Request::Launch(Launch {
+                    cwd: None,
                     workspace,
                     name,
                     placement: if overlay {

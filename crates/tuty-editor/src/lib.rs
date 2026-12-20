@@ -1,5 +1,6 @@
 //! Native editor. Each open document owns its GPUI editing state for its whole lifetime.
 mod external;
+mod file_actions;
 mod files;
 mod link;
 mod lsp;
@@ -163,6 +164,7 @@ enum Target {
 pub struct Editor {
     root: PathBuf,
     focus: FocusHandle,
+    tree_focus: FocusHandle,
     project: Project,
     compact: bool,
     documents: Vec<Document>,
@@ -171,6 +173,7 @@ pub struct Editor {
     loading: Option<Task<()>>,
     shown: bool,
     check_disk: bool,
+    file_operation: bool,
     error: Option<String>,
 }
 
@@ -245,12 +248,23 @@ impl Extension for Editor {
             title: "Toggle project files",
             shortcut: "cmd-b",
         },
+        Command {
+            id: "reveal-file",
+            title: "Reveal Active File",
+            shortcut: "cmd-alt-r",
+        },
+        Command {
+            id: "show-changes",
+            title: "Show Changes",
+            shortcut: "cmd-alt-shift-d",
+        },
     ];
 
     fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut editor = Self {
             root,
             focus: cx.focus_handle(),
+            tree_focus: cx.focus_handle(),
             project: Project::default(),
             compact: false,
             documents: vec![],
@@ -259,6 +273,7 @@ impl Extension for Editor {
             loading: None,
             shown: true,
             check_disk: true,
+            file_operation: false,
             error: None,
         };
         editor.refresh_tree(cx);
@@ -287,6 +302,15 @@ impl Extension for Editor {
         }
     }
 
+    fn draft_paths(&self) -> Vec<PathBuf> {
+        self.documents
+            .iter()
+            .filter_map(Document::buffer)
+            .filter(|buffer| buffer.dirty)
+            .map(|buffer| buffer.source.path.clone())
+            .collect()
+    }
+
     fn available(&self, command: &str, cx: &App) -> bool {
         match command {
             "save" => self.current().is_some_and(|b| {
@@ -299,6 +323,9 @@ impl Extension for Editor {
                 .current_path()
                 .is_some_and(|p| language(p) == "markdown"),
             "tree" | "files" | "search" => true,
+            "reveal-file" | "show-changes" => self
+                .current_path()
+                .is_some_and(|path| path.starts_with(&self.root)),
             "definition" | "hover" => self
                 .current()
                 .and_then(|b| b.lsp.as_ref())
@@ -321,6 +348,18 @@ impl Extension for Editor {
                 self.project.show_tree = Some(!self.show_tree());
                 cx.notify();
             }
+            Intent::Command("reveal-file") => {
+                if let Some(path) = self.current_path().map(Path::to_path_buf) {
+                    self.project.show_tree = Some(true);
+                    self.reveal_file(&path, cx);
+                }
+            }
+            Intent::Command("show-changes") => {
+                if let Some(path) = self.current_path().map(Path::to_path_buf) {
+                    self.focus_handle(cx).focus(window, cx);
+                    cx.emit(Event::ShowChanges(path));
+                }
+            }
             Intent::Command("save") => {
                 if let Some(buffer) = self.current() {
                     // InputEditsEvent can still be queued when a shortcut follows
@@ -337,6 +376,7 @@ impl Extension for Editor {
                 }
             }
             Intent::Command(name) => self.language_action(name, window, cx),
+            Intent::ShowChanges(_) | Intent::FileSaved(_) | Intent::DraftPaths(_) => {}
         }
     }
 
@@ -348,6 +388,9 @@ impl Extension for Editor {
     }
 
     fn prepare_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        if self.file_operation {
+            return Task::ready(false);
+        }
         self.confirm(None, window, cx)
     }
 }
@@ -388,6 +431,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.file_operation {
+            return;
+        }
         self.error = None;
         self.project.picker = None;
         self.loading = None;
@@ -608,6 +654,9 @@ impl Editor {
             self.focus_handle(cx).focus(window, cx);
         }
         self.tabs.scroll_to_item(index);
+        if let Some(path) = self.current_path().map(Path::to_path_buf) {
+            self.reveal_file(&path, cx);
+        }
         self.changed(cx);
     }
 
@@ -621,6 +670,9 @@ impl Editor {
         destination: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
+        if self.file_operation {
+            return Task::ready(false);
+        }
         if let Some(path) = &destination
             && self.documents.iter().any(|doc| {
                 doc.path() == path
@@ -686,8 +738,10 @@ impl Editor {
                 }
                 let mut refresh_tree = false;
                 let mut rebind = None;
+                let mut saved_path = None;
                 match result {
                     Ok(source) => {
+                        saved_path = Some(source.path.clone());
                         refresh_tree = save_as
                             || source
                                 .path
@@ -731,6 +785,9 @@ impl Editor {
                 if refresh_tree {
                     view.refresh_tree(cx);
                 }
+                if let Some(path) = saved_path {
+                    cx.emit(Event::FileSaved(path));
+                }
                 view.changed(cx);
                 saved
             })
@@ -749,7 +806,7 @@ impl Editor {
             .documents
             .iter()
             .filter_map(Document::buffer)
-            .filter(|b| only.is_none_or(|id| b.input.entity_id() == id))
+            .filter(|b| only.is_none_or(|id| id == b.input.entity_id()))
         {
             if b.saving {
                 self.error = Some("Saving in progress. Try closing again when it finishes.".into());
@@ -796,7 +853,7 @@ impl Editor {
                     !v.documents
                         .iter()
                         .filter_map(Document::buffer)
-                        .any(|b| b.dirty && only.is_none_or(|id| b.input.entity_id() == id))
+                        .any(|b| b.dirty && only.is_none_or(|id| id == b.input.entity_id()))
                 })
                 .unwrap_or(false)
             }
@@ -806,6 +863,9 @@ impl Editor {
     }
 
     fn close_file(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_operation {
+            return;
+        }
         let confirm = self.confirm(Some(id), window, cx);
         cx.spawn_in(window, async move |view, cx| {
             if !confirm.await {
@@ -1077,6 +1137,21 @@ impl Render for Editor {
             .test_support()
             .role(Role::Group)
             .aria_label("Editor")
+            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                if let Some((x, width)) = view.project.tree_drag {
+                    view.project.tree_width =
+                        Some((width + event.position.x - x).clamp(px(140.), px(500.)));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| view.project.tree_drag = None),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| view.project.tree_drag = None),
+            )
             .track_focus(&self.focus)
             .relative()
             .size_full()

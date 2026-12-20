@@ -548,6 +548,7 @@ impl Model {
         let cwd = item.root.clone();
         let surface = self.add(
             &Launch {
+                cwd: None,
                 workspace,
                 placement: Placement::Tab,
                 name: None,
@@ -745,6 +746,7 @@ mod tests {
             .apply(LayoutAction::EnsureWorkspace { root: path.clone() })
             .unwrap();
         let mut launch = Launch {
+            cwd: None,
             workspace: model.tree.active.unwrap(),
             placement: Placement::Tab,
             name: None,

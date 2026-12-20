@@ -46,6 +46,7 @@ trait Hosted {
     fn available(&self, command: &str, cx: &App) -> bool;
     fn handle(&self, intent: Intent, window: &mut Window, cx: &mut App);
     fn needs_confirmation(&self, cx: &App) -> bool;
+    fn draft_paths(&self, cx: &App) -> Vec<PathBuf>;
     fn prepare_close(&self, window: &mut Window, cx: &mut App) -> Task<bool>;
 }
 
@@ -70,6 +71,10 @@ impl<T: Extension> Hosted for Entity<T> {
     }
     fn needs_confirmation(&self, cx: &App) -> bool {
         self.read(cx).needs_confirmation(cx)
+    }
+
+    fn draft_paths(&self, cx: &App) -> Vec<PathBuf> {
+        self.read(cx).draft_paths()
     }
     fn prepare_close(&self, window: &mut Window, cx: &mut App) -> Task<bool> {
         self.update(cx, |v, cx| v.prepare_close(window, cx))
@@ -128,7 +133,22 @@ fn create<T: Extension>(
 ) -> Instance {
     let view = cx.new(|cx| T::new(root, window, cx));
     let events = cx.subscribe_in(&view, window, move |host, source, event, window, cx| {
-        if matches!(event, Event::StatusChanged) {
+        if matches!(event, Event::StatusChanged | Event::FileSaved(_)) {
+            if let Some(layout) = &host.layout
+                && let Some(workspace) = layout.tree.workspaces.iter().find(|workspace| {
+                    workspace.tabs().flat_map(|tab| tab.surfaces()).any(|id| {
+                        host.extensions.get(&id).is_some_and(|instance| {
+                            instance.view().entity_id() == source.entity_id()
+                        })
+                    })
+                })
+            {
+                let intent = match event {
+                    Event::FileSaved(path) => Intent::FileSaved(path.clone()),
+                    _ => Intent::DraftPaths(source.read(cx).draft_paths()),
+                };
+                host.update_git(layout, workspace, intent, window, cx);
+            }
             cx.notify();
             return;
         }
@@ -162,12 +182,31 @@ fn create<T: Extension>(
                 window,
                 cx,
             ),
+            Event::ShowChanges(path) => host.open_extension::<tuty_git::Git>(
+                workspace,
+                Some(Intent::ShowChanges(path.clone())),
+                window,
+                cx,
+            ),
+            Event::OpenShell(directory) => host.navigate(
+                Request::Launch(Launch {
+                    workspace,
+                    cwd: Some(directory.clone()),
+                    placement: Placement::Tab,
+                    name: None,
+                    program: None,
+                    args: vec![],
+                }),
+                window,
+                cx,
+            ),
             Event::OpenTerminal {
                 name,
                 program,
                 args,
             } => host.navigate(
                 Request::Launch(Launch {
+                    cwd: None,
                     workspace,
                     placement: Placement::Tab,
                     name: Some((*name).into()),
@@ -177,7 +216,7 @@ fn create<T: Extension>(
                 window,
                 cx,
             ),
-            Event::StatusChanged => {}
+            Event::StatusChanged | Event::FileSaved(_) => {}
         }
     });
     let bindings = T::COMMANDS
@@ -206,6 +245,28 @@ pub(super) struct PendingIntent {
 }
 
 impl WorkspaceView {
+    fn update_git(
+        &self,
+        layout: &Layout,
+        workspace: &tuty_protocol::Workspace,
+        intent: Intent,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let instance = workspace
+            .tabs()
+            .flat_map(|tab| tab.surfaces())
+            .find_map(|id| {
+                let kind = layout.surface(id)?.extension.as_ref()?;
+                (kind.key == tuty_git::Git::KEY)
+                    .then(|| self.extensions.get(&id))
+                    .flatten()
+            });
+        if let Some(instance) = instance {
+            instance.content.handle(intent, window, cx);
+        }
+    }
+
     pub(super) fn extension_icon(&self, id: SurfaceId) -> Option<IconName> {
         let extension = self.layout.as_ref()?.surface(id)?.extension.as_ref()?;
         EXTENSIONS
@@ -292,6 +353,15 @@ impl WorkspaceView {
                     (registration.create)(info.directory.clone(), window, cx),
                 );
             }
+        }
+        if let Some(workspace) = layout.tree.active_workspace() {
+            let paths = workspace
+                .tabs()
+                .flat_map(|tab| tab.surfaces())
+                .filter_map(|id| self.extensions.get(&id))
+                .flat_map(|instance| instance.content.draft_paths(cx))
+                .collect();
+            self.update_git(layout, workspace, Intent::DraftPaths(paths), window, cx);
         }
     }
 

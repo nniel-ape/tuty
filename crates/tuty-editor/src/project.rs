@@ -1,6 +1,6 @@
 //! Project tree and bounded background search. Do not descend into unopened
 //! directories until the user actually searches the project.
-use super::{Editor, file_icon, name};
+use super::{Editor, file_actions::EntryAction, file_icon, name};
 use anyhow::{Context as _, Result};
 use gpui_kit::{
     assets::IconName,
@@ -8,12 +8,15 @@ use gpui_kit::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
+        menu::ContextMenuExt,
+        tooltip::Tooltip,
     },
     prelude::FluentBuilder,
     *,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
     fs,
     ops::Range,
     os::unix::ffi::OsStrExt,
@@ -33,18 +36,21 @@ struct Entry {
     depth: usize,
     directory: bool,
     ignored: bool,
+    git: Option<[u8; 2]>,
 }
 
 struct Tree {
     rows: Vec<Entry>,
     git_batches: Vec<(PathBuf, Vec<usize>)>,
+    git_dirs: Vec<PathBuf>,
 }
 
 impl Tree {
-    fn load(root: &Path, expanded: &HashSet<PathBuf>) -> (Vec<Entry>, Result<()>) {
+    fn load(root: &Path, expanded: &HashSet<PathBuf>) -> (Self, Result<()>) {
         let mut tree = Self {
             rows: Vec::new(),
             git_batches: vec![(root.to_owned(), Vec::new())],
+            git_dirs: Vec::new(),
         };
         let result = tree.list(root, expanded, 0, 0);
         if !tree.rows.is_empty()
@@ -53,10 +59,10 @@ impl Tree {
                 .build()
         {
             runtime.block_on(async {
-                let _ = timeout(Duration::from_secs(2), tree.mark_ignored()).await;
+                let _ = timeout(Duration::from_secs(2), tree.annotate_git()).await;
             });
         }
-        (tree.rows, result)
+        (tree, result)
     }
 
     fn list(
@@ -86,6 +92,7 @@ impl Tree {
                 directory: child.file_type()?.is_dir(),
                 depth,
                 ignored: false,
+                git: None,
             });
         }
         entries.sort_by_cached_key(|e| (!e.directory, name(&e.path).to_lowercase()));
@@ -101,7 +108,7 @@ impl Tree {
         Ok(())
     }
 
-    async fn mark_ignored(&mut self) {
+    async fn annotate_git(&mut self) {
         for (root, indices) in &self.git_batches {
             if indices.is_empty() {
                 continue;
@@ -117,19 +124,39 @@ impl Tree {
                 input.extend_from_slice(relative.as_os_str().as_bytes());
                 input.push(0);
             }
-            let Some(output) = check_ignore(root, &input).await else {
-                continue;
-            };
-            let ignored: HashSet<_> = output.split(|&byte| byte == 0).collect();
+            let (ignored, status, git_dir) = tokio::join!(
+                check_ignore(root, &input),
+                git_status(root),
+                git_directory(root)
+            );
+            self.git_dirs.extend(git_dir);
+            let ignored: HashSet<_> = ignored
+                .as_deref()
+                .unwrap_or_default()
+                .split(|&byte| byte == 0)
+                .collect();
+            let status = status.unwrap_or_default();
             for (&index, path) in indices.iter().zip(input.split(|&byte| byte == 0)) {
-                self.rows[index].ignored = ignored.contains(path);
+                let entry = &mut self.rows[index];
+                entry.ignored = ignored.contains(path);
+                let relative = entry.path.strip_prefix(root).unwrap_or(&entry.path);
+                entry.git = status.get(relative).copied().or_else(|| {
+                    if entry.ignored {
+                        return None;
+                    }
+                    relative
+                        .ancestors()
+                        .skip(1)
+                        .find_map(|dir| status.get(dir).copied().filter(|code| code == b"??"))
+                });
             }
         }
     }
 }
 
-async fn check_ignore(root: &Path, input: &[u8]) -> Option<Vec<u8>> {
-    let mut child = Command::new("git")
+fn git_command(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
         .current_dir(root)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -139,11 +166,77 @@ async fn check_ignore(root: &Path, input: &[u8]) -> Option<Vec<u8>> {
         .env_remove("GIT_GLOB_PATHSPECS")
         .env_remove("GIT_NOGLOB_PATHSPECS")
         .env_remove("GIT_ICASE_PATHSPECS")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_PREFIX")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+async fn git_status(root: &Path) -> Option<HashMap<PathBuf, [u8; 2]>> {
+    let mut status = git_command(root);
+    status.args([
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=normal",
+        "--",
+        ".",
+    ]);
+    let mut prefix = git_command(root);
+    prefix.args(["rev-parse", "--show-prefix"]);
+    let (result, prefix) = tokio::try_join!(status.output(), prefix.output()).ok()?;
+    if !result.status.success() || !prefix.status.success() {
+        return None;
+    }
+    let prefix = prefix.stdout.strip_suffix(b"\n").unwrap_or(&prefix.stdout);
+    Some(parse_git_status(
+        &result.stdout,
+        Path::new(OsStr::from_bytes(prefix)),
+    ))
+}
+
+async fn git_directory(root: &Path) -> Option<PathBuf> {
+    let result = git_command(root)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .await
+        .ok()?;
+    result
+        .status
+        .success()
+        .then(|| {
+            let bytes = result.stdout.strip_suffix(b"\n").unwrap_or(&result.stdout);
+            PathBuf::from(OsStr::from_bytes(bytes))
+        })
+        .filter(|dir| dir.is_absolute())
+}
+
+fn parse_git_status(output: &[u8], prefix: &Path) -> HashMap<PathBuf, [u8; 2]> {
+    let mut records = output.split(|&byte| byte == 0);
+    let mut status = HashMap::new();
+    while let Some(record) = records.next() {
+        let [index, worktree, b' ', path @ ..] = record else {
+            continue;
+        };
+        if matches!(index, b'R' | b'C') || matches!(worktree, b'R' | b'C') {
+            records.next();
+        }
+        let path = path.strip_suffix(b"/").unwrap_or(path);
+        if let Ok(relative) = Path::new(OsStr::from_bytes(path)).strip_prefix(prefix) {
+            status.insert(relative.to_path_buf(), [*index, *worktree]);
+        }
+    }
+    status
+}
+
+async fn check_ignore(root: &Path, input: &[u8]) -> Option<Vec<u8>> {
+    let mut child = git_command(root)
         .args(["check-ignore", "-z", "--stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
         .spawn()
         .ok()?;
     let mut stdin = child.stdin.take()?;
@@ -161,7 +254,13 @@ pub(super) struct Project {
     pub show_tree: Option<bool>,
     rows: Vec<Entry>,
     pub(super) expanded: HashSet<PathBuf>,
+    pub(super) git_dirs: Vec<PathBuf>,
     tree_task: Option<Task<()>>,
+    pub(super) tree_cursor: Option<PathBuf>,
+    tree_scroll: UniformListScrollHandle,
+    tree_reveal: Option<PathBuf>,
+    pub(super) tree_width: Option<Pixels>,
+    pub(super) tree_drag: Option<(Pixels, Pixels)>,
     pub picker: Option<Picker>,
 }
 
@@ -307,6 +406,96 @@ fn search(root: PathBuf, query: String, text: bool, cancelled: &AtomicBool) -> (
 }
 
 impl Editor {
+    pub(super) fn reveal_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if path == self.root || !path.starts_with(&self.root) {
+            return;
+        }
+        self.project.tree_cursor = Some(path.to_path_buf());
+        let mut expanded = false;
+        for parent in path
+            .ancestors()
+            .skip(1)
+            .take_while(|ancestor| *ancestor != self.root)
+        {
+            expanded |= self.project.expanded.insert(parent.to_path_buf());
+        }
+        if !expanded && let Some(index) = self.project.rows.iter().position(|row| row.path == path)
+        {
+            self.project
+                .tree_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+            cx.notify();
+            return;
+        }
+        self.project.tree_reveal = Some(path.to_path_buf());
+        self.refresh_tree(cx);
+    }
+
+    fn select_tree_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(entry) = self.project.rows.get(index) {
+            self.project.tree_cursor = Some(entry.path.clone());
+            self.project
+                .tree_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    fn tree_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tree_focus.is_focused(window) || event.keystroke.modifiers != Modifiers::default()
+        {
+            return;
+        }
+        let rows = &self.project.rows;
+        let Some(index) = rows
+            .iter()
+            .position(|entry| Some(&entry.path) == self.project.tree_cursor.as_ref())
+            .or_else(|| (!rows.is_empty()).then_some(0))
+        else {
+            return;
+        };
+        let path = rows[index].path.clone();
+        let directory = rows[index].directory;
+        let expanded = self.project.expanded.contains(&path);
+        match event.keystroke.key.as_str() {
+            "up" => self.select_tree_row(index.saturating_sub(1), cx),
+            "down" => self.select_tree_row((index + 1).min(rows.len() - 1), cx),
+            "home" => self.select_tree_row(0, cx),
+            "end" => self.select_tree_row(rows.len() - 1, cx),
+            "left" if expanded => {
+                self.project.expanded.remove(&path);
+                self.refresh_tree(cx);
+            }
+            "left" => {
+                if let Some(parent) = rows
+                    .iter()
+                    .position(|entry| Some(entry.path.as_path()) == path.parent())
+                {
+                    self.select_tree_row(parent, cx);
+                }
+            }
+            "right" if directory && expanded => {
+                if rows
+                    .get(index + 1)
+                    .is_some_and(|child| child.depth > rows[index].depth)
+                {
+                    self.select_tree_row(index + 1, cx);
+                }
+            }
+            "right" | "enter" if directory => self.toggle_directory(path, cx),
+            "enter" => self.open(path.into(), window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn toggle_directory(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !self.project.expanded.remove(&path) {
+            self.project.expanded.insert(path);
+        }
+        self.refresh_tree(cx);
+    }
+
     pub(super) fn refresh_tree(&mut self, cx: &mut Context<Self>) {
         let root = self.root.clone();
         let expanded = self.project.expanded.clone();
@@ -314,9 +503,19 @@ impl Editor {
             .background_executor()
             .spawn(async move { Tree::load(&root, &expanded) });
         self.project.tree_task = Some(cx.spawn(async move |view, cx| {
-            let (rows, result) = job.await;
+            let (tree, result) = job.await;
             let _ = view.update(cx, |view, cx| {
-                view.project.rows = rows;
+                view.project.rows = tree.rows;
+                view.project.git_dirs = tree.git_dirs;
+                if let Some(path) = view.project.tree_reveal.take()
+                    && let Some(index) = view
+                        .project
+                        .rows
+                        .iter()
+                        .position(|entry| entry.path == path)
+                {
+                    view.select_tree_row(index, cx);
+                }
                 if let Err(e) = result {
                     view.error = Some(format!("{e:#}"));
                 }
@@ -327,10 +526,14 @@ impl Editor {
 
     pub(super) fn tree(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
+        let width = self.project.tree_width.unwrap_or(px(208.));
         div()
             .id("editor-tree")
-            .w(px(208.))
-            .max_w(relative(0.35))
+            .track_focus(&self.tree_focus)
+            .on_key_down(cx.listener(Self::tree_key))
+            .relative()
+            .w(width)
+            .max_w(relative(0.55))
             .h_full()
             .flex_shrink_0()
             .bg(theme.sidebar)
@@ -348,12 +551,55 @@ impl Editor {
                     .pr_1()
                     .gap_1()
                     .child(
+                        Button::new("editor-collapse-all")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronsUpDown)
+                            .tooltip("Collapse All")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.project.expanded.clear();
+                                view.project.tree_cursor = None;
+                                view.project.tree_reveal = None;
+                                view.refresh_tree(cx);
+                            })),
+                    )
+                    .child(
                         div()
                             .truncate()
                             .flex_1()
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .child(name(&self.root)),
+                    )
+                    .child(
+                        Button::new("editor-new-file")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip("New File")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.name_entry(
+                                    EntryAction::NewFile,
+                                    view.root.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-new-folder")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::FolderPlus)
+                            .tooltip("New Folder")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.name_entry(
+                                    EntryAction::NewFolder,
+                                    view.root.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
                     )
                     .child(
                         Button::new("editor-refresh")
@@ -370,7 +616,8 @@ impl Editor {
                             .icon(IconName::Search)
                             .tooltip("Search project  ⇧⌘F")
                             .on_click(cx.listener(|v, _, w, cx| v.show_picker(true, w, cx))),
-                    ),
+                    )
+                    .context_menu(self.entry_menu(self.root.clone(), true, cx)),
             )
             .child(
                 uniform_list(
@@ -384,6 +631,13 @@ impl Editor {
                                 let is_dir = entry.directory;
                                 let expanded = view.project.expanded.contains(&path);
                                 let active = view.current_path() == Some(path.as_path());
+                                let cursor = view.project.tree_cursor.as_ref() == Some(&path);
+                                let dirty = view.documents.iter().any(|doc| {
+                                    doc.path() == path
+                                        && doc.buffer().is_some_and(|buffer| buffer.dirty)
+                                });
+                                let hint = path.display().to_string();
+                                let menu = view.entry_menu(path.clone(), is_dir, cx);
                                 let label = name(&path);
                                 let icon = if !is_dir {
                                     file_icon(&path)
@@ -393,6 +647,15 @@ impl Editor {
                                     IconName::Folder
                                 };
                                 let theme = cx.theme();
+                                let status = entry.git.map(|code| {
+                                    let kind = if code[1] == b' ' { code[0] } else { code[1] };
+                                    let color = match kind {
+                                        b'?' | b'A' => theme.success,
+                                        b'D' | b'U' => theme.danger,
+                                        _ => theme.warning,
+                                    };
+                                    (String::from_utf8_lossy(&code).trim().to_owned(), color)
+                                });
                                 Some(
                                     div()
                                         .id(("project-file", index))
@@ -400,6 +663,10 @@ impl Editor {
                                         .test_support()
                                         .role(Role::Button)
                                         .aria_label(label.clone())
+                                        .aria_selected(cursor)
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(hint.clone()).build(window, cx)
+                                        })
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
@@ -408,7 +675,7 @@ impl Editor {
                                         .pr_1()
                                         .text_sm()
                                         .cursor_pointer()
-                                        .when(active, |d| d.bg(theme.sidebar_accent))
+                                        .when(active || cursor, |d| d.bg(theme.sidebar_accent))
                                         .hover(|d| d.bg(theme.list_hover))
                                         .child(Icon::new(icon).small().text_color(if active {
                                             theme.primary
@@ -418,28 +685,65 @@ impl Editor {
                                         .child(
                                             div()
                                                 .truncate()
+                                                .flex_1()
                                                 .when(entry.ignored, |d| {
                                                     d.text_color(theme.muted_foreground)
                                                 })
                                                 .child(label),
                                         )
+                                        .when_some(status, |d, (code, color)| {
+                                            d.child(
+                                                div()
+                                                    .id(("project-git-status", index))
+                                                    .test_support()
+                                                    .role(Role::Status)
+                                                    .aria_label(format!("Git {code}"))
+                                                    .text_xs()
+                                                    .text_color(color)
+                                                    .child(code),
+                                            )
+                                        })
+                                        .when(dirty, |d| {
+                                            d.child(div().text_color(theme.primary).child("●"))
+                                        })
                                         .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.select_tree_row(index, cx);
+                                            view.tree_focus.focus(window, cx);
                                             if is_dir {
-                                                if !view.project.expanded.remove(&path) {
-                                                    view.project.expanded.insert(path.clone());
-                                                }
-                                                view.refresh_tree(cx);
+                                                view.toggle_directory(path.clone(), cx);
                                             } else {
                                                 view.open(path.clone().into(), window, cx);
                                             }
-                                        })),
+                                        }))
+                                        .context_menu(menu),
                                 )
                             })
                             .collect()
                     }),
                 )
+                .track_scroll(&self.project.tree_scroll)
                 .flex_1()
                 .min_h_0(),
+            )
+            .child(
+                div()
+                    .id("editor-tree-divider")
+                    .test_support()
+                    .role(Role::Splitter)
+                    .aria_label("File tree width")
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(4.))
+                    .cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                            view.project.tree_drag = Some((event.position.x, width));
+                            cx.stop_propagation();
+                        }),
+                    ),
             )
     }
 
@@ -661,6 +965,64 @@ mod tests {
     }
 
     #[test]
+    fn tree_marks_index_and_worktree_changes_below_repository_root() {
+        let project = tempfile::tempdir().unwrap();
+        let repo = project.path();
+        let root = repo.join("src");
+        let untracked = root.join("new folder");
+        fs::create_dir_all(&untracked).unwrap();
+        git(repo, &["init", "-q"]);
+        fs::write(root.join("both.txt"), "staged\n").unwrap();
+        fs::write(root.join("staged.txt"), "staged\n").unwrap();
+        git(repo, &["add", "src/both.txt", "src/staged.txt"]);
+        fs::write(root.join("both.txt"), "working\n").unwrap();
+        fs::write(untracked.join("unknown.txt"), "new\n").unwrap();
+        let (Tree { rows, .. }, result) = Tree::load(&root, &HashSet::from([untracked.clone()]));
+        result.unwrap();
+        let code = |path: &Path| rows.iter().find(|row| row.path == path).unwrap().git;
+        assert_eq!(code(&root.join("both.txt")), Some(*b"AM"));
+        assert_eq!(code(&root.join("staged.txt")), Some(*b"A "));
+        assert_eq!(code(&untracked.join("unknown.txt")), Some(*b"??"));
+    }
+
+    #[test]
+    fn tree_discovers_the_linked_worktree_git_directory_from_a_child() {
+        let project = tempfile::tempdir().unwrap();
+        let source = project.path().join("repo");
+        let linked = project.path().join("linked");
+        fs::create_dir(&source).unwrap();
+        git(&source, &["init", "-q"]);
+        git(
+            &source,
+            &[
+                "-c",
+                "user.name=Tree Test",
+                "-c",
+                "user.email=tree@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "Initial",
+            ],
+        );
+        git(
+            &source,
+            &["worktree", "add", "-qb", "linked", linked.to_str().unwrap()],
+        );
+        let sub = linked.join("project");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("note.txt"), "file").unwrap();
+        let (tree, result) = Tree::load(&sub, &HashSet::new());
+        result.unwrap();
+        let expected = source.join(".git/worktrees/linked").canonicalize().unwrap();
+        assert_eq!(tree.git_dirs, vec![expected]);
+    }
+
+    #[test]
     fn tree_keeps_ignored_rows_and_uses_each_worktree_index() {
         let project = tempfile::tempdir().unwrap();
         let repo = project.path().join("repo");
@@ -685,7 +1047,7 @@ mod tests {
             fs::write(root.join(path), "").unwrap();
         }
         git(&root, &["add", "-f", "--", "tracked.log"]);
-        let (rows, result) = Tree::load(&root, &HashSet::from([nested]));
+        let (Tree { rows, .. }, result) = Tree::load(&root, &HashSet::from([nested]));
         result.unwrap();
         let ignored = |path| {
             rows.iter()
@@ -702,7 +1064,7 @@ mod tests {
         assert!(!ignored("keep.log"));
         assert!(!ignored("tracked.log"));
         fs::write(repo.join(".gitignore"), "").unwrap();
-        let (rows, result) = Tree::load(&root, &HashSet::new());
+        let (Tree { rows, .. }, result) = Tree::load(&root, &HashSet::new());
         result.unwrap();
         assert!(rows.iter().all(|row| !row.ignored));
     }
@@ -711,7 +1073,7 @@ mod tests {
     fn tree_lists_files_normally_outside_git() {
         let project = tempfile::tempdir().unwrap();
         fs::write(project.path().join("visible.txt"), "").unwrap();
-        let (rows, result) = Tree::load(project.path(), &HashSet::new());
+        let (Tree { rows, .. }, result) = Tree::load(project.path(), &HashSet::new());
         result.unwrap();
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].ignored);

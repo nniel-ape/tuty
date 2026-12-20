@@ -212,6 +212,9 @@ pub enum LayoutAction {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Launch {
     pub workspace: WorkspaceId,
+    /// An explicit starting directory. Otherwise use the workspace root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
     pub placement: Placement,
     pub name: Option<String>,
     pub program: Option<String>,
