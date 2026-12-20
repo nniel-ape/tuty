@@ -384,6 +384,121 @@ def main():
         subprocess.run(["git", "-C", outer, "add", "--", "nested project/only-index.txt"], check=True, timeout=5)
         until(lambda: command('find label:"Git A" within=editor-files')["elements"])
         print("Rejected a replaced rename source, kept a Markdown draft editable after rename, and refreshed a badge on an index-only change.")
+
+        for directory in ("left", "right"):
+            (sub / directory).mkdir()
+            (sub / directory / "same.txt").write_text(f"{directory}\nsecond\n")
+        def editing(value):
+            return any(e["focused"] and (e["value"] or "").startswith(value) for e in inputs())
+
+        def tab(label):
+            return command(f'find label:"{label}" within=file-tabs')["elements"]
+
+        pick("left/same.txt")
+        until(lambda: editing("left"))
+        command("key cmd-up down right right")
+        until(lambda: shown("editor-position")[0]["label"] == "2:3")
+        pick("right/same.txt")
+        until(lambda: editing("right") and tab("same.txt · left") and tab("same.txt · right"))
+        command("key cmd-alt-[")
+        until(lambda: editing("left") and shown("editor-position")[0]["label"] == "2:3")
+        command("key cmd-alt-]")
+        until(lambda: editing("right"))
+        command("key ctrl-alt-tab")
+        until(lambda: shown("editor-document-switcher"))
+        command("key enter")
+        until(lambda: editing("left") and not shown("editor-document-switcher"))
+        command("type delay=2 LEFT")
+        command('click label:"same.txt · right" within=file-tabs')
+        until(lambda: editing("right"))
+        command("type delay=2 RIGHT")
+        command("key cmd-alt-s")
+        until(lambda: "LEFT" in (sub / "left/same.txt").read_text()
+              and "RIGHT" in (sub / "right/same.txt").read_text())
+
+        command('click label:"same.txt · right" within=file-tabs right')
+        command('click label:"Pin Tab" within=popup-menu')
+        until(lambda: tab("same.txt · right")[0]["bounds"]["x"] < tab("same.txt · left")[0]["bounds"]["x"])
+        command('click label:"same.txt · right" within=file-tabs right')
+        command('click label:"Unpin Tab" within=popup-menu')
+        target = tab("same.txt · left")[0]["bounds"]
+        command(f'drag label:"same.txt · right" within=file-tabs to '
+                f'{round(target["x"] + target["width"] / 2)} '
+                f'{round(target["y"] + target["height"] / 2)} duration=250')
+        until(lambda: tab("same.txt · left")[0]["bounds"]["x"] < tab("same.txt · right")[0]["bounds"]["x"])
+        command('click label:"same.txt · left" within=file-tabs right')
+        command('click label:"Close to Right" within=popup-menu')
+        until(lambda: not tab("same.txt · right"))
+        command("key cmd-shift-t")
+        until(lambda: editing("RIGHTright") and tab("same.txt · right"))
+        command('click label:"same.txt · left" within=file-tabs')
+        until(lambda: editing("left"))
+        command("key cmd-w")
+        until(lambda: editing("RIGHTright"))
+        # Reopening from the file picker removes that tab from closed history.
+        command("key cmd-w")
+        until(lambda: not inputs())
+        pick("right/same.txt")
+        until(lambda: editing("RIGHTright"))
+        command("key cmd-down")
+        until(lambda: shown("editor-position")[0]["label"] == "3:1")
+        command("key cmd-shift-t")
+        until(lambda: editing("left") and tab("same.txt · right"))
+        command('click label:"same.txt · right" within=file-tabs')
+        until(lambda: editing("RIGHTright") and shown("editor-position")[0]["label"] == "3:1")
+
+        command("key ctrl-alt-tab")
+        until(lambda: shown("editor-document-switcher"))
+        command("key up cmd-w")
+        until(lambda: not tab("same.txt · right") and shown("editor-document-switcher"))
+        command("key enter")
+        until(lambda: editing("left") and not shown("editor-document-switcher"))
+        command("type delay=2 retained keyboard focus")
+        until(lambda: any("retained keyboard focus" in e["value"] for e in inputs()))
+        command("key cmd-s")
+
+        for index in range(10):
+            filename = f"long-tab-{index}-exercise-horizontal-scroll.txt"
+            (sub / filename).write_text(f"long document {index}")
+            pick(filename)
+            until(lambda: editing(f"long document {index}"))
+
+        def active_tab_visible():
+            viewport = shown("file-tabs")[0]["bounds"]
+            row = tab(filename)[0]["bounds"]
+            return viewport["x"] <= row["x"] and row["x"] + row["width"] <= viewport["x"] + viewport["width"]
+
+        until(active_tab_visible)
+        command(f'click label:"{filename}" within=file-tabs right')
+        command('click label:"Pin Tab" within=popup-menu')
+        until(lambda: active_tab_visible() and tab(filename)[0]["bounds"]["x"] < tab("same.txt")[0]["bounds"]["x"])
+        assert editing("long document 9")
+        # Exercise path resolution without assuming a case-insensitive volume.
+        (sub / "earlier.txt").write_text("earlier closed tab\n")
+        alias = sub / "alias.txt"
+        alias.write_text("later closed tab\nsecond\n")
+        pick("earlier.txt")
+        until(lambda: editing("earlier closed tab"))
+        pick("alias.txt")
+        until(lambda: editing("later closed tab"))
+        command('click label:"earlier.txt" within=file-tabs')
+        command("key cmd-w")
+        until(lambda: not tab("earlier.txt"))
+        pick("alias.txt")
+        until(lambda: editing("later closed tab"))
+        command("key cmd-w")
+        until(lambda: not tab("alias.txt"))
+        alias.rename(sub / "renamed.txt")
+        alias.symlink_to("renamed.txt")
+        command("key cmd-shift-t")
+        until(lambda: editing("later closed tab") and tab("renamed.txt"))
+        command("key cmd-down")
+        until(lambda: shown("editor-position")[0]["label"] == "3:1")
+        command("key cmd-shift-t")
+        until(lambda: editing("earlier closed tab"))
+        command('click label:"renamed.txt" within=file-tabs')
+        until(lambda: editing("later closed tab") and shown("editor-position")[0]["label"] == "3:1")
+        print("Disambiguated duplicate tabs, restored navigation positions, switched recent tabs, saved both drafts, reordered and reopened a closed tab.")
     except Exception:
         if window and window.process.poll() is None:
             screenshot("failure")

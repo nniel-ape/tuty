@@ -748,6 +748,7 @@ impl Editor {
     }
 
     pub(super) fn show_picker(&mut self, text: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_document_switcher();
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(if text {
                 "Find text in project"

@@ -4,6 +4,8 @@ mod file_actions;
 mod files;
 mod link;
 mod lsp;
+mod navigation;
+mod tabs;
 pub use link::Link;
 pub use lsp::shutdown_language_servers;
 mod preview;
@@ -15,7 +17,7 @@ use files::{LineHistory, Replay, Source, language};
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Icon, Sizable,
+        ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
         input::{
             Editor as CodeEditor, EditorState, InputEditsEvent, Position, Redo, Rope, RopeExt, Undo,
@@ -25,6 +27,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
+use navigation::{Location, Navigation, Visit};
 use project::Project;
 use std::path::{Path, PathBuf};
 use tuty_extension::{Command, Event, Extension, FileLocation, Intent};
@@ -159,6 +162,7 @@ impl Document {
 enum Target {
     Point(usize, usize),
     Utf16(Position),
+    Stored(Position),
 }
 
 pub struct Editor {
@@ -170,6 +174,8 @@ pub struct Editor {
     documents: Vec<Document>,
     active: Option<usize>,
     tabs: ScrollHandle,
+    tab_state: tabs::Tabs,
+    navigation: Navigation,
     loading: Option<Task<()>>,
     shown: bool,
     check_disk: bool,
@@ -181,6 +187,9 @@ impl EventEmitter<Event> for Editor {}
 
 impl Focusable for Editor {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.document_switcher_open() {
+            return self.focus.clone();
+        }
         self.picker_focus(cx)
             .or_else(|| match self.document()? {
                 Document::Text(b) => Some(b.markdown.as_ref().map_or_else(
@@ -244,6 +253,31 @@ impl Extension for Editor {
             shortcut: "cmd-w",
         },
         Command {
+            id: "go-back",
+            title: "Editor: Go Back",
+            shortcut: "cmd-alt-[",
+        },
+        Command {
+            id: "go-forward",
+            title: "Editor: Go Forward",
+            shortcut: "cmd-alt-]",
+        },
+        Command {
+            id: "switch-document",
+            title: "Switch Recent Document",
+            shortcut: "ctrl-alt-tab",
+        },
+        Command {
+            id: "reopen-tab",
+            title: "Reopen Closed Tab",
+            shortcut: "cmd-shift-t",
+        },
+        Command {
+            id: "save-all",
+            title: "Save All Files",
+            shortcut: "cmd-alt-s",
+        },
+        Command {
             id: "tree",
             title: "Toggle project files",
             shortcut: "cmd-b",
@@ -270,6 +304,8 @@ impl Extension for Editor {
             documents: vec![],
             active: None,
             tabs: ScrollHandle::new(),
+            tab_state: tabs::Tabs::default(),
+            navigation: Navigation::default(),
             loading: None,
             shown: true,
             check_disk: true,
@@ -299,6 +335,8 @@ impl Extension for Editor {
         if shown {
             self.check_disk = true;
             self.refresh_tree(cx);
+        } else {
+            self.dismiss_document_switcher();
         }
     }
 
@@ -319,6 +357,9 @@ impl Extension for Editor {
                     && (b.dirty || b.input.read(cx).text() != &b.saved)
             }),
             "close" => self.document().is_some(),
+            "go-back" => self.navigation.available(Visit::Back),
+            "go-forward" => self.navigation.available(Visit::Forward),
+            "switch-document" | "reopen-tab" | "save-all" => self.tab_available(command, cx),
             "preview" => self
                 .current_path()
                 .is_some_and(|p| language(p) == "markdown"),
@@ -369,6 +410,11 @@ impl Extension for Editor {
                     cx.defer_in(window, move |editor, _, cx| editor.save(id, cx).detach());
                 }
             }
+            Intent::Command("go-back") => self.visit_history(Visit::Back, window, cx),
+            Intent::Command("go-forward") => self.visit_history(Visit::Forward, window, cx),
+            Intent::Command("switch-document") => self.switch_documents(window, cx),
+            Intent::Command("reopen-tab") => self.reopen_tab(window, cx),
+            Intent::Command("save-all") => self.save_all(window, cx),
             Intent::Command("preview") => self.toggle_markdown(window, cx),
             Intent::Command("close") => {
                 if let Some(document) = self.document() {
@@ -431,20 +477,33 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target = definition.map(Target::Utf16).or_else(|| {
+            location
+                .position
+                .map(|(line, column)| Target::Point(line, column))
+        });
+        self.open_at(location, target, Visit::Open, window, cx);
+    }
+
+    fn open_at(
+        &mut self,
+        location: FileLocation,
+        position: Option<Target>,
+        visit: Visit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.file_operation {
             return;
         }
+        let origin = self.location(cx);
         self.error = None;
         self.project.picker = None;
+        self.dismiss_document_switcher();
         self.loading = None;
         let FileLocation {
-            path,
-            directory,
-            position,
+            path, directory, ..
         } = location;
-        let position = definition
-            .map(Target::Utf16)
-            .or_else(|| position.map(|(line, column)| Target::Point(line, column)));
         let mut previous = None;
         if let Some(index) = self.documents.iter().position(|doc| doc.path() == path) {
             // A Git or search result refers to disk. Language servers already
@@ -454,10 +513,11 @@ impl Editor {
             {
                 previous = Some(buffer.source.original.clone());
             } else {
-                self.select(index, position, window, cx);
+                self.finish_visit(index, position, visit, origin, window, cx);
                 return;
             }
         }
+        let reopening = (visit == Visit::Reopen).then(|| path.clone());
         let root = self.root.clone();
         let job = cx.background_executor().spawn(async move {
             link::resolve(&path, directory.as_deref(), &root)
@@ -491,7 +551,7 @@ impl Editor {
                             cx.notify();
                             return;
                         }
-                        let index =
+                        let mut index =
                             if let Some(i) = view.documents.iter().position(|d| d.path() == path) {
                                 // Never replace edits or a newer save made during the read.
                                 if let Some(source) = source
@@ -513,14 +573,49 @@ impl Editor {
                                 view.documents.push(Document::Media(path, preview));
                                 view.documents.len() - 1
                             };
-                        view.select(index, position, window, cx);
+                        if let Some(path) = reopening.as_deref()
+                            && view
+                                .tab_state
+                                .take_closed(path)
+                                .is_some_and(|tab| tab.pinned)
+                        {
+                            let id = view.documents[index].id();
+                            view.set_tab_pin(id, true, cx);
+                            index = view
+                                .documents
+                                .iter()
+                                .position(|doc| doc.id() == id)
+                                .unwrap_or(index);
+                        }
+                        view.finish_visit(index, position, visit, origin, window, cx);
                     }
-                    Err(e) => view.error = Some(format!("{e:#}")),
+                    Err(e) => {
+                        if let Some(path) = reopening {
+                            view.tab_state.take_closed(&path);
+                        }
+                        view.navigation.forget_failed(visit);
+                        view.error = Some(format!("{e:#}"));
+                    }
                 }
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    fn finish_visit(
+        &mut self,
+        index: usize,
+        position: Option<Target>,
+        visit: Visit,
+        origin: Option<Location>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_state.take_closed(self.documents[index].path());
+        self.select(index, position, window, cx);
+        let current = self.location(cx);
+        self.navigation.record(visit, origin, current);
     }
 
     fn add(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) -> usize {
@@ -627,6 +722,7 @@ impl Editor {
         let owns_focus =
             self.focus.contains_focused(window, cx) || self.focus_handle(cx).is_focused(window);
         self.active = Some(index);
+        self.tab_state.remember(self.documents[index].id());
         if let Some(target) = position
             && let Some(buffer) = self.current_mut()
         {
@@ -645,6 +741,12 @@ impl Editor {
                         column.saturating_sub(1).min(u32::MAX as usize) as u32,
                     ),
                     Target::Utf16(position) => lsp::scalar(state.text(), position),
+                    Target::Stored(position) => Position::new(
+                        position
+                            .line
+                            .min(state.text().lines_len().saturating_sub(1) as u32),
+                        position.character,
+                    ),
                 };
                 let offset = state.text().position_to_offset(&at);
                 state.set_selected_range(offset..offset, cx);
@@ -797,7 +899,7 @@ impl Editor {
 
     fn confirm(
         &mut self,
-        only: Option<EntityId>,
+        only: Option<Vec<EntityId>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
@@ -806,7 +908,10 @@ impl Editor {
             .documents
             .iter()
             .filter_map(Document::buffer)
-            .filter(|b| only.is_none_or(|id| id == b.input.entity_id()))
+            .filter(|b| {
+                only.as_ref()
+                    .is_none_or(|ids| ids.contains(&b.input.entity_id()))
+            })
         {
             if b.saving {
                 self.error = Some("Saving in progress. Try closing again when it finishes.".into());
@@ -850,10 +955,12 @@ impl Editor {
                     }
                 }
                 view.update(cx, |v, _| {
-                    !v.documents
-                        .iter()
-                        .filter_map(Document::buffer)
-                        .any(|b| b.dirty && only.is_none_or(|id| id == b.input.entity_id()))
+                    !v.documents.iter().filter_map(Document::buffer).any(|b| {
+                        b.dirty
+                            && only
+                                .as_ref()
+                                .is_none_or(|ids| ids.contains(&b.input.entity_id()))
+                    })
                 })
                 .unwrap_or(false)
             }
@@ -861,96 +968,13 @@ impl Editor {
             _ => false,
         })
     }
-
-    fn close_file(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_operation {
-            return;
-        }
-        let confirm = self.confirm(Some(id), window, cx);
-        cx.spawn_in(window, async move |view, cx| {
-            if !confirm.await {
-                return;
-            }
-            let _ = view.update_in(cx, |view, w, cx| {
-                let Some(i) = view.documents.iter().position(|d| d.id() == id) else {
-                    return;
-                };
-                let active = view.active.unwrap_or_default();
-                view.documents.remove(i);
-                view.active = view.documents.len().checked_sub(1).map(|last| {
-                    if i < active {
-                        active - 1
-                    } else {
-                        active.min(last)
-                    }
-                });
-                view.focus_handle(cx).focus(w, cx);
-                view.changed(cx);
-            });
-        })
-        .detach();
-    }
-
-    fn tab(&self, index: usize, b: &Document, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let active = self.active == Some(index);
-        let id = b.id();
-        let label = name(b.path());
-        let path = b.path().display().to_string();
-        div()
-            .id(("file-tab", id))
-            .test_support()
-            .role(Role::Button)
-            .aria_label(label.clone())
-            .flex_shrink_0()
-            .flex()
-            .gap_1p5()
-            .px_2()
-            .items_center()
-            .h_full()
-            .cursor_pointer()
-            .border_r_1()
-            .border_color(theme.border)
-            .when(active, |d| {
-                d.bg(theme.background)
-                    .border_t_2()
-                    .border_color(theme.primary)
-                    .border_r_0()
-            })
-            .when(!active, |d| {
-                d.text_color(theme.muted_foreground)
-                    .hover(|d| d.bg(theme.list_hover))
-            })
-            .tooltip(move |w, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(path.clone()).build(w, cx)
-            })
-            .on_click(cx.listener(move |v, _, w, cx| {
-                v.loading = None;
-                v.select(index, None, w, cx);
-            }))
-            .child(Icon::new(file_icon(b.path())).small())
-            .child(div().max_w(px(180.)).truncate().text_sm().child(label))
-            .when(b.buffer().is_some_and(|b| b.dirty), |d| {
-                d.child(div().rounded_full().size(px(6.)).bg(theme.primary))
-            })
-            .child(
-                Button::new(("close-file", id))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::X)
-                    .accessibility_label("Close file")
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        cx.stop_propagation();
-                        v.close_file(id, w, cx);
-                    })),
-            )
-    }
 }
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let current = self.current();
+        let labels = self.tab_captions();
         let tabs = div()
             .h(px(32.))
             .flex_shrink_0()
@@ -970,6 +994,8 @@ impl Render for Editor {
             .child(
                 div()
                     .id("file-tabs")
+                    .test_support()
+                    .role(Role::Group)
                     .flex()
                     .flex_1()
                     .h_full()
@@ -979,7 +1005,7 @@ impl Render for Editor {
                         self.documents
                             .iter()
                             .enumerate()
-                            .map(|(i, b)| self.tab(i, b, cx)),
+                            .map(|(i, b)| self.file_tab(i, b, labels[i].clone(), cx)),
                     ),
             )
             .when(self.available("preview", cx), |d| {
@@ -1153,6 +1179,7 @@ impl Render for Editor {
                 cx.listener(|view, _, _, _| view.project.tree_drag = None),
             )
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::document_switch_key))
             .relative()
             .size_full()
             .flex()
@@ -1191,6 +1218,10 @@ impl Render for Editor {
                             )
                     }))
                     .child(div().flex_1().min_h_0().child(body)),
+            )
+            .children(
+                self.document_switcher(cx)
+                    .map(|element| deferred(element).with_priority(1)),
             )
             .children(self.picker(cx))
     }

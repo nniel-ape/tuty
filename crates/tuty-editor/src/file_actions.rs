@@ -70,7 +70,7 @@ fn destination(parent: &Path, value: &str) -> Result<PathBuf> {
     Ok(parent.join(value))
 }
 
-fn relocated(path: &Path, old: &Path, new: &Path) -> PathBuf {
+pub(super) fn relocated(path: &Path, old: &Path, new: &Path) -> PathBuf {
     path.strip_prefix(old).map_or_else(
         |_| path.to_path_buf(),
         |tail| {
@@ -576,6 +576,10 @@ impl Editor {
             {
                 buffer.lsp = binding;
             }
+        }
+        self.navigation.relocate(from, to);
+        for closed in &mut self.tab_state.closed {
+            closed.location.relocate(from, to);
         }
         self.project.expanded = self
             .project
