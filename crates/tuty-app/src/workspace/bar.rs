@@ -11,10 +11,11 @@ use gpui_kit::{
     assets::IconName,
     base::Selectable,
     component::{
-        ActiveTheme, Icon, Sizable,
+        ActiveTheme, Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
         menu::{ContextMenuExt, PopupMenuItem},
         popover::{Popover, PopoverState},
+        scroll::ScrollableElement,
     },
     prelude::FluentBuilder,
     *,
@@ -124,6 +125,26 @@ impl WorkspaceView {
                 }
             })
             .detach();
+        }
+    }
+
+    pub(super) fn close_overflow_for_resize(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bar.popover.is_some_and(|(_, trigger)| {
+            matches!(
+                trigger,
+                PopoverTrigger::TitleOverflow | PopoverTrigger::BarOverflow
+            )
+        }) {
+            self.bar.popover = None;
+            self.bar.overflow_item = None;
+            if !settings::is_open(window, cx) {
+                self.restore_focus(window, cx);
+            }
+            cx.notify();
         }
     }
 
@@ -755,39 +776,73 @@ impl WorkspaceView {
             .icon(IconName::Ellipsis)
             .accessibility_label(label);
         self.extension_popover(trigger, anchor, button, cx)
-            .content(move |_, _, cx| {
+            .content(move |_, window, cx| {
                 if let Some((item, render, status)) = &detail {
                     return render(status, Self::popover_action(*item, origin, &owner, cx));
                 }
                 div()
+                    .id("overflow-menu-scroll")
+                    .test_support()
+                    .role(Role::Group)
+                    .aria_label(label)
+                    .max_h((window.viewport_size().height - px(64.)).max(px(28.)))
+                    .overflow_y_scrollbar()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .children(items.iter().copied().map(|item| {
                         let owner = owner.clone();
-                        Button::new(format!("overflow-{}", item.key()))
-                            .small()
-                            .ghost()
-                            .label(item.label())
-                            .on_click(cx.listener(move |state, _, window, cx| {
-                                let has_popover = item.registration().1.popover.is_some();
-                                if !has_popover {
-                                    state.dismiss(window, cx);
-                                }
-                                let _ = owner.update(cx, |view, cx| {
-                                    if view.bar_item_origin(item)
-                                        == super::contributions::bar_origin(item.owner(), origin)
-                                        && view.bar_item_enabled(item, cx)
-                                    {
-                                        if has_popover {
-                                            view.bar.overflow_item = Some(item);
-                                            cx.notify();
-                                        } else {
-                                            view.activate_bar_item(item, origin, true, window, cx);
+                        let drag_owner = owner.clone();
+                        let popover = cx.weak_entity();
+                        div()
+                            .id(format!("overflow-drag-{}", item.key()))
+                            .on_drag(
+                                BarDrag {
+                                    workspace: origin.workspace,
+                                    item,
+                                },
+                                move |drag, _, window, cx| {
+                                    let _ =
+                                        popover.update(cx, |state, cx| state.dismiss(window, cx));
+                                    let _ = drag_owner.update(cx, |view, cx| {
+                                        view.bar.popover = None;
+                                        view.bar.overflow_item = None;
+                                        view.bar.dragging = Some(*drag);
+                                        cx.notify();
+                                    });
+                                    cx.new(|_| DragLabel(drag.item.label()))
+                                },
+                            )
+                            .child(
+                                Button::new(format!("overflow-{}", item.key()))
+                                    .small()
+                                    .ghost()
+                                    .label(item.label())
+                                    .on_click(cx.listener(move |state, _, window, cx| {
+                                        let has_popover = item.registration().1.popover.is_some();
+                                        if !has_popover {
+                                            state.dismiss(window, cx);
                                         }
-                                    }
-                                });
-                            }))
+                                        let _ = owner.update(cx, |view, cx| {
+                                            if view.bar_item_origin(item)
+                                                == super::contributions::bar_origin(
+                                                    item.owner(),
+                                                    origin,
+                                                )
+                                                && view.bar_item_enabled(item, cx)
+                                            {
+                                                if has_popover {
+                                                    view.bar.overflow_item = Some(item);
+                                                    cx.notify();
+                                                } else {
+                                                    view.activate_bar_item(
+                                                        item, origin, true, window, cx,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    })),
+                            )
                     }))
                     .children(
                         (!controls.is_empty() && !items.is_empty())
@@ -796,10 +851,14 @@ impl WorkspaceView {
                     .children(controls.iter().map(|control| {
                         let owner = owner.clone();
                         let action = control.command;
+                        let available = owner
+                            .upgrade()
+                            .is_some_and(|view| view.read(cx).available_at(action, origin, cx));
                         Button::new(format!("overflow-{}", control.id))
                             .small()
                             .ghost()
                             .label(control.label)
+                            .disabled(!available)
                             .on_click(cx.listener(move |state, _, window, cx| {
                                 state.dismiss(window, cx);
                                 let _ = owner.update(cx, |view, cx| {

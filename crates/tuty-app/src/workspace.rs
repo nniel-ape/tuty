@@ -231,6 +231,12 @@ impl WorkspaceView {
             }
         })
         .detach();
+        cx.observe_window_bounds(window, |view, window, cx| {
+            if view.viewport != window.viewport_size() {
+                view.close_overflow_for_resize(window, cx);
+            }
+        })
+        .detach();
         cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
                 view.dismiss_switcher(window, cx);

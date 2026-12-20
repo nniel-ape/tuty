@@ -207,6 +207,38 @@ def main():
         command("click id:overflow-toggle-dashboard")
         first("workspace-dashboard")
         command("key escape")
+
+        command("drag id:extension-bar-editor id:drop-title-bar duration=320")
+        until(lambda: editor_placement() == "title_bar")
+        command("click id:pinned-extension-overflow")
+        command("drag id:overflow-editor id:drop-bar-trailing duration=320")
+        until(lambda: editor_placement() == "trailing")
+        until(lambda: not shown("overflow-toggle-dashboard"))
+        command("click id:pinned-extension-overflow")
+        first("overflow-toggle-dashboard")
+        command("resize 1000 700")
+        window.type('printf "%s" "$TUTY_SESSION_ID" > after-overflow-resize')
+        mark = project / "after-overflow-resize"
+        assert until(lambda: mark.read_text() if mark.exists() else None) == terminal["session"]["id"]
+        command("resize 340 450")
+        assert not shown("overflow-toggle-dashboard")
+        command("resize 1000 700")
+
+        command("drag id:extension-bar-editor id:drop-title-bar duration=320")
+        until(lambda: editor_placement() == "title_bar")
+        command("click id:extension-bar-git right")
+        command('click role:menuitem label:"Move to Title Bar"')
+        until(lambda: first("extension-bar-git")["bounds"]["y"] < 50)
+        command("key cmd-alt-e")
+        first("project-editor")
+        command("resize 340 190")
+        command("click id:pinned-extension-overflow")
+        assert first("overflow-split-right")["disabled"]
+        menu = first("overflow-editor")["bounds"]
+        command(f'scroll {round(menu["x"] + menu["width"] / 2)} {round(menu["y"] + menu["height"] / 2)} 0 -14 line')
+        until(lambda: any(element["visible"] for element in shown("overflow-close-fullscreen-tool")))
+        command("click id:overflow-close-fullscreen-tool")
+        until(lambda: not shown("project-editor"))
         command("resize 1000 700")
         live = wire.request("list")["value"]
         assert any(info["id"] == terminal["session"]["id"]
