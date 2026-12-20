@@ -58,7 +58,7 @@ From a workspace window, open **Settings → Keybindings**, click a workspace ac
 
 ## Extension Bar
 
-The Extension Bar shows Editor and Git in compact slots. It starts along the bottom. Open Settings → Extension Bar to choose an edge, hide the bar, change each item's display and visibility, and move items between Leading, Trailing, Title Bar and Hidden. Drag rows to reorder them or use **Move Earlier**. **Restore Extension Bar Defaults** resets this layout.
+The Extension Bar shows Editor and Git in compact slots. It starts along the bottom. Open Settings → Extension Bar to choose an edge, change density, hide the bar, and set each item's display and visibility. Drag items between Leading, Trailing and Title Bar in the workspace chrome to save that project's layout. Escape cancels a drag. Use the item menu or the Settings rows to move or hide items by keyboard. **Restore Extension Bar Defaults** resets the application layout.
 
 Panel item preferences are stored by registration key under `extension_bar.preferences`. Development profiles using the earlier fixed Editor and Git fields start with the registered panel defaults. Reapply any personal panel changes in Settings.
 
