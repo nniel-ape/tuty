@@ -7832,6 +7832,7 @@ name = "tuty-editor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "globset",
  "gpui-kit",
  "ignore",
  "image",
@@ -7841,6 +7842,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "regex",
  "serde_json",
  "tempfile",
  "tokio",

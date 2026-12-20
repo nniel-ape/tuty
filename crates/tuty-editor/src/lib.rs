@@ -5,6 +5,7 @@ mod files;
 mod link;
 mod lsp;
 mod navigation;
+mod search;
 mod tabs;
 pub use link::Link;
 pub use lsp::shutdown_language_servers;
@@ -498,7 +499,7 @@ impl Editor {
         }
         let origin = self.location(cx);
         self.error = None;
-        self.project.picker = None;
+        self.remember_picker();
         self.dismiss_document_switcher();
         self.loading = None;
         let FileLocation {
@@ -722,7 +723,8 @@ impl Editor {
         let owns_focus =
             self.focus.contains_focused(window, cx) || self.focus_handle(cx).is_focused(window);
         self.active = Some(index);
-        self.tab_state.remember(self.documents[index].id());
+        self.tab_state
+            .remember(self.documents[index].id(), self.documents[index].path());
         if let Some(target) = position
             && let Some(buffer) = self.current_mut()
         {

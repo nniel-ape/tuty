@@ -578,6 +578,9 @@ impl Editor {
             }
         }
         self.navigation.relocate(from, to);
+        for path in &mut self.tab_state.recent_files {
+            *path = relocated(path, from, to);
+        }
         for closed in &mut self.tab_state.closed {
             closed.location.relocate(from, to);
         }

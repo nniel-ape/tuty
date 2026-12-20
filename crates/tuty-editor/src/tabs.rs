@@ -25,6 +25,7 @@ const CLOSED_LIMIT: usize = 32;
 pub(super) struct Tabs {
     pinned: HashSet<EntityId>,
     recent: Vec<EntityId>,
+    pub(super) recent_files: Vec<std::path::PathBuf>,
     pub closed: Vec<Closed>,
     switcher: Option<Switcher>,
 }
@@ -140,7 +141,10 @@ impl Tabs {
         Some(self.closed.remove(index))
     }
 
-    pub fn remember(&mut self, id: EntityId) {
+    pub fn remember(&mut self, id: EntityId, path: &Path) {
+        self.recent_files.retain(|file| file != path);
+        self.recent_files.insert(0, path.to_path_buf());
+        self.recent_files.truncate(64);
         self.recent.retain(|tab| *tab != id);
         self.recent.insert(0, id);
     }

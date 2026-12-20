@@ -499,6 +499,65 @@ def main():
         command('click label:"renamed.txt" within=file-tabs')
         until(lambda: editing("later closed tab") and shown("editor-position")[0]["label"] == "3:1")
         print("Disambiguated duplicate tabs, restored navigation positions, switched recent tabs, saved both drafts, reordered and reopened a closed tab.")
+
+        search_draft = sub / "search-live.rs"
+        search_draft.write_text("disk only\n")
+        (sub / "search-ignored.txt").write_text("seekneedle")
+        with (sub / "search-oversized.rs").open("wb") as file:
+            file.truncate(4 * 1024 * 1024 + 1)
+        pick(search_draft.name)
+        until(lambda: editing("disk only"))
+        command("key cmd-a")
+        command("type delay=1 " + "seekneedle SEEKNEEDLE seekneedlework")
+        for _ in range(10):
+            command("key enter")
+            command("type delay=1 seekneedle")
+        command("key cmd-shift-f")
+        until(lambda: command('find label:"Search query"')["elements"])
+        command("type delay=1 seekneedle")
+        command('click label:"File filter"')
+        command("type delay=1 *.rs")
+        command('click label:"Whole Word"')
+        command('click label:"Case Sensitive"')
+
+        def search_row(location):
+            return command(f'find label:"search-live.rs:{location}"')["elements"]
+
+        def position():
+            return shown("editor-position")[0]["label"]
+
+        assert search_draft.read_text() == "disk only\n"
+        command('click label:"Search query"')
+        until(lambda: search_row("1:1"))
+        assert not search_row("1:12") and not search_row("1:23")
+        command("key " + "down " * 9 + "enter")
+        until(lambda: editing("seekneedle") and position() == "10:1")
+        command("key cmd-shift-f")
+        until(lambda: search_row("10:1"))
+        command("key down enter")
+        until(lambda: editing("seekneedle") and position() == "11:1")
+        command("key cmd-p")
+        until(lambda: shown("editor-match-0"))
+        assert "search-live.rs" == shown("editor-match-0")[0]["label"]
+        command("key escape")
+        command("key enter")
+        command("key cmd-shift-f")
+        until(lambda: search_row("11:1"))
+        command("key enter")
+        until(lambda: any("out of date" in row["label"] for row in shown("editor-search-status")))
+        assert position() == "12:1"
+        command('click label:"Refresh search"')
+        until(lambda: search_row("2:1"))
+        command("key escape")
+        search_draft.unlink()
+        until(lambda: shown("editor-disk-issue"))
+        command("key cmd-p")
+        until(lambda: shown("editor-match-0"))
+        assert "search-live.rs" == shown("editor-match-0")[0]["label"]
+        command("key enter")
+        until(lambda: any(e["focused"] and "seekneedle" in e["value"] for e in inputs()))
+        print("Project search reused its query and selected row, matched the unsaved draft, filtered paths and prioritized the recent file.")
+
     except Exception:
         if window and window.process.poll() is None:
             screenshot("failure")
