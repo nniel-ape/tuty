@@ -14,7 +14,7 @@ Keep three responsibilities separate.
 
 The workspace model stores IDs and placement independently of concrete GPUI views. Supply shared services through application and workspace context. Extensions should not need to navigate the window hierarchy.
 
-A surface registration can contribute multiple Extension Bar items. Each item has a stable key, its own display defaults and optional background status reader or popover. The extension supplies the popover content. The host chooses the slot and anchor, closes the popover on context changes and validates the workspace before opening the tool.
+A surface registration can contribute multiple Extension Bar items. Each item has a stable key, its own display defaults and optional background status reader or popover. An item meets **When Active** when it reports activity in its status or its work surface has focus. The extension supplies the popover content. The host chooses the slot and anchor, closes the popover on context changes and validates the workspace before opening the tool.
 
 A native contribution can register commands, panel items, or both without creating a surface. Application contributions start with the app and share one instance across windows. Window contributions follow the window. Workspace and tab contributions are created on first use and follow their corresponding layout IDs. Switching panels preserves the instance. The application observes layout changes even while its windows are closed and releases instances whose owners disappear. The command palette and panel recheck the contribution's scope before dispatch.
 
