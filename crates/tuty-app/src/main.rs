@@ -192,6 +192,8 @@ fn main() -> Result<()> {
     app.on_reopen(enqueue_workspace);
     app.run(move |cx| {
         init(cx);
+        let startup = settings::Startup::load();
+        workspace::contributions::start(path.clone(), startup.enabled_extensions(), cx);
         cx.set_global(LocalApp {
             path,
             requests,
@@ -200,7 +202,7 @@ fn main() -> Result<()> {
             quitting: false,
             service: Some(service),
         });
-        quick::init(settings::Startup::load().quick_shortcut(), cx);
+        quick::init(startup.quick_shortcut(), cx);
         if background_test() {
             cx.set_prompt_builder(fallback_prompt_renderer);
         }

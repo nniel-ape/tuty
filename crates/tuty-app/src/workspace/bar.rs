@@ -31,8 +31,8 @@ pub(super) enum PopoverTrigger {
 
 #[derive(Default)]
 pub(super) struct Bar {
-    statuses: HashMap<ExtensionItem, (WorkspaceId, BarStatus)>,
-    pub(super) popover: Option<(WorkspaceId, PopoverTrigger)>,
+    statuses: HashMap<ExtensionItem, (Origin, BarStatus)>,
+    pub(super) popover: Option<(Origin, PopoverTrigger)>,
     overflow_item: Option<ExtensionItem>,
 }
 
@@ -45,34 +45,32 @@ impl WorkspaceView {
             cx.spawn_in(window, async move |view, cx| {
                 loop {
                     let query = view.update_in(cx, |host, _, cx| {
-                        let workspace = host.active()?;
-                        let bar = host.effective_bar(cx);
-                        let preference = bar.item(item);
+                        let preference = host.effective_bar(cx).item(item);
                         let shown = preference.location == ItemLocation::TitleBar
-                            || (bar.position != BarPosition::Hidden
+                            || (host.effective_bar(cx).position != BarPosition::Hidden
                                 && preference.location != ItemLocation::Hidden);
                         (shown
                             && preference.visibility != ItemVisibility::Hidden
-                            && host.extension_enabled(workspace, item, cx))
+                            && host.bar_item_enabled(item, cx))
                         .then(|| {
-                            (
-                                workspace.id,
-                                workspace.root.clone(),
-                                reader(workspace.root.clone(), cx),
-                            )
+                            let origin = host.bar_item_origin(item);
+                            let root = host
+                                .active()
+                                .filter(|_| origin.workspace.is_some())
+                                .map(|workspace| workspace.root.clone());
+                            (origin, reader(root, cx))
                         })
                     });
                     match query {
-                        Ok(Some((workspace, root, read))) => {
+                        Ok(Some((origin, read))) => {
                             let status = read.await;
                             if view
                                 .update_in(cx, |host, _, cx| {
-                                    if host.active().is_some_and(|active| {
-                                        active.id == workspace && active.root == root
-                                    }) && host.bar.statuses.get(&item)
-                                        != Some(&(workspace, status.clone()))
+                                    if host.bar_item_origin(item) == origin
+                                        && host.bar.statuses.get(&item)
+                                            != Some(&(origin, status.clone()))
                                     {
-                                        host.bar.statuses.insert(item, (workspace, status));
+                                        host.bar.statuses.insert(item, (origin, status));
                                         cx.notify();
                                     }
                                 })
@@ -94,58 +92,56 @@ impl WorkspaceView {
     fn activate_bar_item(
         &mut self,
         item: ExtensionItem,
-        workspace: WorkspaceId,
+        origin: Origin,
         toggle: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.bar_item_origin(item) != super::contributions::bar_origin(item.owner(), origin)
+            || !self.bar_item_enabled(item, cx)
+        {
+            return;
+        }
         if let Some(command) = item.registration().1.command {
-            self.invoke_contribution(item.owner(), command, self.origin(), window, cx);
-        } else {
+            self.invoke_contribution(item.owner(), command, origin, window, cx);
+        } else if let Some(workspace) = origin.workspace {
             self.open_registered_tool(item.owner(), workspace, toggle, window, cx);
         }
     }
 
     fn item_status(&self, item: ExtensionItem, cx: &App) -> Option<(BarStatus, bool)> {
-        let contribution = self.contribution_status(item.owner(), item.key(), cx);
-        if contribution.is_none()
-            && super::contributions::registrations().any(|entry| entry.key == item.owner())
-        {
+        if !self.bar_item_enabled(item, cx) {
             return None;
         }
-        let is_contribution = contribution.is_some();
-        let active = self.active()?;
-        let instance = active.surfaces().find(|&surface| {
-            self.layout
-                .as_ref()
-                .and_then(|layout| layout.surface(surface))
-                .and_then(|info| info.extension.as_ref())
-                .is_some_and(|kind| kind.key == item.owner())
+        let instance = self.active().and_then(|active| {
+            active.surfaces().find(|&surface| {
+                self.layout
+                    .as_ref()
+                    .and_then(|layout| layout.surface(surface))
+                    .and_then(|info| info.extension.as_ref())
+                    .is_some_and(|kind| kind.key == item.owner())
+            })
         });
         let focused = instance.is_some_and(|id| Some(id) == self.presented_focus());
-        let status = if let Some(status) = contribution {
-            status
-        } else if item.registration().1.read_status.is_some() {
+        let status = if item.registration().1.read_status.is_some() {
             self.bar
                 .statuses
                 .get(&item)
-                .filter(|(workspace, _)| *workspace == active.id)
+                .filter(|(origin, _)| *origin == self.bar_item_origin(item))
                 .map_or_else(BarStatus::default, |(_, status)| status.clone())
         } else {
-            instance
-                .and_then(|id| self.extensions.get(&id))
-                .map_or_else(
-                    || BarStatus {
-                        relevant: true,
-                        text: item.label().into(),
-                        ..Default::default()
-                    },
-                    |view| view.bar_status(cx),
-                )
+            self.contribution_status(item.owner(), item.key(), cx)
+                .or_else(|| {
+                    instance
+                        .and_then(|id| self.extensions.get(&id))
+                        .map(|view| view.bar_status(cx))
+                })
+                .unwrap_or_else(|| BarStatus {
+                    relevant: true,
+                    text: item.label().into(),
+                    ..Default::default()
+                })
         };
-        if !is_contribution && !self.extension_enabled(active, item, cx) {
-            return None;
-        }
         let preference = self.effective_bar(cx).item(item);
         let visible = match preference.visibility {
             ItemVisibility::Always => true,
@@ -168,21 +164,22 @@ impl WorkspaceView {
 
     fn edit_bar_at(
         &self,
-        workspace: WorkspaceId,
+        workspace: Option<WorkspaceId>,
         window: &mut Window,
         cx: &mut App,
         edit: impl FnOnce(&mut crate::settings::extension_bar::ExtensionBar),
     ) {
-        let Some(root) = self
-            .active()
-            .filter(|active| active.id == workspace)
-            .and_then(|active| active.root.to_str())
-        else {
+        let active = self.active();
+        if active.map(|active| active.id) != workspace {
             return;
-        };
+        }
         let mut panel = self.effective_bar(cx);
         edit(&mut panel);
-        settings::edit_project_bar(window, cx, root.to_owned(), panel);
+        if let Some(root) = active.and_then(|active| active.root.to_str()) {
+            settings::edit_project_bar(window, cx, root.to_owned(), panel);
+        } else if workspace.is_none() {
+            settings::edit_global_bar(window, cx, panel);
+        }
     }
 
     fn bar_item(
@@ -192,7 +189,7 @@ impl WorkspaceView {
         compact: bool,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let workspace = self.active()?.id;
+        let workspace = self.active().map(|active| active.id);
         let (status, active) = self.item_status(item, cx)?;
         let preference = self.effective_bar(cx).item(item);
         let display = if compact {
@@ -271,20 +268,15 @@ impl WorkspaceView {
         let origin = self.origin();
         let opened = if let Some(render) = item.registration().1.popover {
             let owner = cx.weak_entity();
-            self.extension_popover(PopoverTrigger::Item(item), workspace, anchor, button, cx)
+            self.extension_popover(PopoverTrigger::Item(item), anchor, button, cx)
                 .content(move |_, _, cx| {
-                    render(
-                        &status,
-                        Self::popover_action(item, workspace, origin, &owner, cx),
-                    )
+                    render(&status, Self::popover_action(item, origin, &owner, cx))
                 })
                 .into_any_element()
         } else {
             button
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.active().is_some_and(|active| active.id == workspace) {
-                        view.activate_bar_item(item, workspace, true, window, cx);
-                    }
+                    view.activate_bar_item(item, origin, true, window, cx);
                 }))
                 .into_any_element()
         };
@@ -416,13 +408,12 @@ impl WorkspaceView {
     fn extension_popover(
         &self,
         trigger: PopoverTrigger,
-        workspace: WorkspaceId,
         anchor: Anchor,
         button: Button,
         cx: &Context<Self>,
     ) -> Popover {
         let owner = cx.weak_entity();
-        let current = (workspace, trigger);
+        let current = (self.popover_origin(trigger), trigger);
         Popover::new(match trigger {
             PopoverTrigger::Item(item) => format!("{}-bar-popover", item.key()),
             PopoverTrigger::PinnedOverflow => "pinned-tools-popover".into(),
@@ -432,7 +423,9 @@ impl WorkspaceView {
         .open(self.bar.popover == Some(current))
         .on_open_change(move |open, _, cx| {
             let _ = owner.update(cx, |view, cx| {
-                if *open || view.bar.popover == Some(current) {
+                if (*open && view.popover_origin(trigger) == current.0)
+                    || (!*open && view.bar.popover == Some(current))
+                {
                     view.bar.popover = open.then_some(current);
                     view.bar.overflow_item = None;
                     cx.notify();
@@ -442,9 +435,33 @@ impl WorkspaceView {
         .trigger(button)
     }
 
+    fn popover_origin(&self, trigger: PopoverTrigger) -> Origin {
+        match trigger {
+            PopoverTrigger::Item(item) => self.bar_item_origin(item),
+            PopoverTrigger::PinnedOverflow => {
+                let origin = self.origin();
+                Origin {
+                    workspace: origin.workspace,
+                    tab: origin.tab,
+                    ..Origin::default()
+                }
+            }
+        }
+    }
+
+    pub(super) fn revalidate_bar_popover(&mut self) {
+        if self
+            .bar
+            .popover
+            .is_some_and(|(origin, trigger)| self.popover_origin(trigger) != origin)
+        {
+            self.bar.popover = None;
+            self.bar.overflow_item = None;
+        }
+    }
+
     fn popover_action(
         item: ExtensionItem,
-        workspace: WorkspaceId,
         origin: Origin,
         owner: &WeakEntity<Self>,
         cx: &Context<PopoverState>,
@@ -454,15 +471,7 @@ impl WorkspaceView {
         Rc::new(move |window, cx| {
             let _ = state.update(cx, |state, cx| state.dismiss(window, cx));
             let _ = owner.update(cx, |host, cx| {
-                if host.active().is_some_and(|active| active.id == workspace)
-                    && host.item_status(item, cx).is_some()
-                {
-                    if let Some(command) = item.registration().1.command {
-                        host.invoke_contribution(item.owner(), command, origin, window, cx);
-                    } else {
-                        host.activate_bar_item(item, workspace, false, window, cx);
-                    }
-                }
+                host.activate_bar_item(item, origin, false, window, cx)
             });
         })
     }
@@ -498,7 +507,6 @@ impl WorkspaceView {
             );
         }
         let owner = cx.weak_entity();
-        let workspace = self.active()?.id;
         let origin = self.origin();
         let detail = self
             .bar
@@ -517,17 +525,13 @@ impl WorkspaceView {
             group.child(
                 self.extension_popover(
                     PopoverTrigger::PinnedOverflow,
-                    workspace,
                     Anchor::TopRight,
                     trigger,
                     cx,
                 )
                 .content(move |_, _, cx| {
                     if let Some((item, render, status)) = &detail {
-                        return render(
-                            status,
-                            Self::popover_action(*item, workspace, origin, &owner, cx),
-                        );
+                        return render(status, Self::popover_action(*item, origin, &owner, cx));
                     }
                     div()
                         .flex()
@@ -545,17 +549,19 @@ impl WorkspaceView {
                                         state.dismiss(window, cx);
                                     }
                                     let _ = owner.update(cx, |view, cx| {
-                                        if view
-                                            .active()
-                                            .is_some_and(|active| active.id == workspace)
-                                            && view.item_status(item, cx).is_some()
+                                        if view.bar_item_origin(item)
+                                            == super::contributions::bar_origin(
+                                                item.owner(),
+                                                origin,
+                                            )
+                                            && view.bar_item_enabled(item, cx)
                                         {
                                             if has_popover {
                                                 view.bar.overflow_item = Some(item);
                                                 cx.notify();
                                             } else {
                                                 view.activate_bar_item(
-                                                    item, workspace, true, window, cx,
+                                                    item, origin, true, window, cx,
                                                 );
                                             }
                                         }

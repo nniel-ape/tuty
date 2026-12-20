@@ -149,6 +149,17 @@ pub(crate) fn edit_project_bar(
     });
 }
 
+pub(crate) fn edit_global_bar(
+    window: &mut Window,
+    cx: &mut App,
+    panel: extension_bar::ExtensionBar,
+) {
+    let store = cx.global::<Settings>().0.clone();
+    store.update(cx, |store, cx| {
+        store.change(window, cx, |appearance| appearance.extension_bar = panel)
+    });
+}
+
 pub(super) fn installed(cx: &App) -> bool {
     cx.try_global::<Settings>().is_some()
 }
@@ -192,6 +203,10 @@ pub(super) struct Startup {
 }
 
 impl Startup {
+    pub(crate) fn enabled_extensions(&self) -> &projects::EnabledExtensions {
+        &self.appearance.extensions
+    }
+
     pub fn quick_shortcut(&self) -> crate::quick::Shortcut {
         self.appearance.terminal.quick_shortcut
     }

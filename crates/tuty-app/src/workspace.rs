@@ -3,7 +3,7 @@ mod bar;
 mod close;
 mod commands;
 mod connection;
-mod contributions;
+pub(crate) mod contributions;
 mod custom;
 mod dashboard;
 mod extensions;
@@ -488,6 +488,7 @@ impl WorkspaceView {
                 self.project_reload.notify_one();
             }
             self.layout = Some(layout);
+            self.revalidate_bar_popover();
             self.sync_extension_preferences(window, cx);
             self.sync_contributions(cx);
             let current = self.origin();

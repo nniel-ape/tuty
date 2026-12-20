@@ -134,6 +134,9 @@ impl BarReader {
 fn bar_status_reader() -> Option<tuty_extension::BarStatusReader> {
     let reader = std::rc::Rc::new(BarReader::start().ok()?);
     Some(Box::new(move |root, cx| {
+        let Some(root) = root else {
+            return Task::ready(tuty_extension::BarStatus::default());
+        };
         let reader = reader.clone();
         cx.spawn(async move |_| reader.read(root).await.unwrap_or_default())
     }))

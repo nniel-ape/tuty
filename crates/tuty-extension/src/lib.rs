@@ -78,7 +78,7 @@ pub enum BarDisplay {
 
 pub type BarAction = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type BarPopover = fn(&BarStatus, BarAction) -> AnyElement;
-pub type BarStatusReader = Box<dyn Fn(PathBuf, &App) -> Task<BarStatus>>;
+pub type BarStatusReader = Box<dyn Fn(Option<PathBuf>, &App) -> Task<BarStatus>>;
 
 /// Stable presentation metadata. The host owns placement and visibility.
 pub struct BarItem {
@@ -119,7 +119,7 @@ pub trait Contribution: Sized + 'static {
         true
     }
 
-    fn invoke(&mut self, _: &str, _: &mut Window, _: &mut Context<Self>) {}
+    fn invoke(&mut self, _: &str, _: Option<&mut Window>, _: &mut Context<Self>) {}
 }
 
 pub trait Extension: Render + Focusable + EventEmitter<Event> + Sized {

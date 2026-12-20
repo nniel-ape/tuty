@@ -65,10 +65,77 @@ pub(super) fn registrations() -> impl Iterator<Item = &'static Registration> {
     CONTRIBUTIONS.iter()
 }
 
+pub(super) fn bar_origin(key: &str, origin: Origin) -> Origin {
+    match registrations()
+        .find(|entry| entry.key == key)
+        .map(|entry| entry.scope)
+    {
+        Some(ContributionScope::Application | ContributionScope::Window) => Origin::default(),
+        Some(ContributionScope::Tab) => Origin {
+            workspace: origin.workspace,
+            tab: origin.tab,
+            ..Origin::default()
+        },
+        Some(ContributionScope::Workspace) | None => Origin {
+            workspace: origin.workspace,
+            ..Origin::default()
+        },
+    }
+}
+
+pub(crate) fn start(
+    socket: PathBuf,
+    enabled: &crate::settings::projects::EnabledExtensions,
+    cx: &mut App,
+) {
+    if CONTRIBUTIONS.is_empty() {
+        return;
+    }
+    let instances = SharedContributions::with_application(registrations(), enabled, cx);
+    cx.set_global(instances);
+    cx.spawn(async move |cx| {
+        let executor = cx.background_executor().clone();
+        let mut client = None;
+        let mut revision = None;
+        loop {
+            let path = socket.clone();
+            let (next, tree) = executor
+                .spawn(async move {
+                    let Some(mut client) =
+                        client.or_else(|| tuty_client::Client::connect(&path).ok())
+                    else {
+                        return (None, None);
+                    };
+                    match client.request(tuty_protocol::Request::Tree {
+                        revision,
+                        activity_revision: None,
+                    }) {
+                        Ok(tuty_protocol::Response::Layout(layout)) => {
+                            (Some(client), Some(layout.tree))
+                        }
+                        Ok(_) => (Some(client), None),
+                        Err(_) => (None, None),
+                    }
+                })
+                .await;
+            client = next;
+            if client.is_none() {
+                revision = None;
+            }
+            if let Some(tree) = tree {
+                revision = Some(tree.revision);
+                cx.update(|cx| cx.global_mut::<SharedContributions>().retain_tree(&tree));
+            }
+            executor.timer(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .detach();
+}
+
 trait Hosted {
     fn status(&self, item: &str, cx: &App) -> BarStatus;
     fn available(&self, command: &str, cx: &App) -> bool;
-    fn invoke(&self, command: &str, window: &mut Window, cx: &mut App);
+    fn invoke(&self, command: &str, window: Option<&mut Window>, cx: &mut App);
     fn observe(&self, cx: &mut Context<WorkspaceView>) -> Subscription;
 }
 
@@ -81,7 +148,7 @@ impl<T: Contribution> Hosted for Entity<T> {
         self.read(cx).available(command, cx)
     }
 
-    fn invoke(&self, command: &str, window: &mut Window, cx: &mut App) {
+    fn invoke(&self, command: &str, window: Option<&mut Window>, cx: &mut App) {
         self.update(cx, |state, cx| state.invoke(command, window, cx));
     }
 
@@ -96,6 +163,27 @@ type Instances = HashMap<Key, Rc<dyn Hosted>>;
 #[derive(Default)]
 struct SharedContributions(Instances);
 impl Global for SharedContributions {}
+impl SharedContributions {
+    fn with_application(
+        entries: impl Iterator<Item = &'static Registration>,
+        enabled: &crate::settings::projects::EnabledExtensions,
+        cx: &mut App,
+    ) -> Self {
+        let mut instances = Self::default();
+        for entry in entries.filter(|entry| entry.scope == ContributionScope::Application) {
+            if enabled.0.get(entry.key).copied().unwrap_or(true) {
+                instances
+                    .0
+                    .insert((entry.key, Owner::Application), (entry.create)(None, cx));
+            }
+        }
+        instances
+    }
+
+    fn retain_tree(&mut self, tree: &Tree) {
+        self.0.retain(|(_, owner), _| owner.exists(tree));
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Contributions {
@@ -127,12 +215,6 @@ impl WorkspaceView {
         if !cx.has_global::<SharedContributions>() {
             cx.set_global(SharedContributions::default());
         }
-        if let Some(layout) = &self.layout {
-            cx.global_mut::<SharedContributions>()
-                .0
-                .retain(|(_, owner), _| owner.exists(&layout.tree));
-        }
-
         let origin = self.origin();
         let wanted = registrations()
             .filter_map(|entry| {
@@ -180,6 +262,26 @@ impl WorkspaceView {
         }
     }
 
+    pub(super) fn bar_item_origin(
+        &self,
+        item: crate::settings::extension_bar::ExtensionItem,
+    ) -> Origin {
+        bar_origin(item.owner(), self.origin())
+    }
+
+    pub(super) fn bar_item_enabled(
+        &self,
+        item: crate::settings::extension_bar::ExtensionItem,
+        cx: &App,
+    ) -> bool {
+        if registrations().any(|entry| entry.key == item.owner()) {
+            self.contribution(item.owner(), self.origin(), cx).is_some()
+        } else {
+            self.active()
+                .is_some_and(|workspace| self.extension_enabled(workspace, item, cx))
+        }
+    }
+
     pub(super) fn contribution_status(&self, key: &str, item: &str, cx: &App) -> Option<BarStatus> {
         let (_, instance) = self.contribution(key, self.origin(), cx)?;
         Some(instance.status(item, cx))
@@ -215,7 +317,7 @@ impl WorkspaceView {
             return;
         };
         if entry.commands.iter().any(|command| command.id == id) && instance.available(id, cx) {
-            instance.clone().invoke(id, window, cx);
+            instance.clone().invoke(id, Some(window), cx);
         }
     }
 
@@ -239,9 +341,9 @@ impl WorkspaceView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Origin, Owner, Registration};
+    use super::{Origin, Owner, Registration, SharedContributions};
     use gpui_kit::{App, Context, TestAppContext, assets::IconName};
-    use std::path::PathBuf;
+    use std::{path::PathBuf, rc::Rc};
     use tuty_extension::{
         BarDisplay, BarItem, BarStatus, Command, Contribution, ContributionScope,
     };
@@ -318,6 +420,31 @@ mod tests {
             let command = Registration::of::<CommandFixture>();
             assert!(command.items.is_empty());
             assert!((command.create)(None, cx).available(command.commands[0].id, cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn application_start_and_layout_reaping_do_not_require_a_window(cx: &mut TestAppContext) {
+        static COMMAND: Registration = Registration::of::<CommandFixture>();
+        cx.update(|cx| {
+            let mut shared = SharedContributions::with_application(
+                std::iter::once(&COMMAND),
+                &crate::settings::projects::EnabledExtensions::default(),
+                cx,
+            );
+            let app = shared.0.get(&(COMMAND.key, Owner::Application)).unwrap();
+            app.invoke("execute", None, cx);
+            let workspace = WorkspaceId::new();
+            let tab = TabId::new();
+            let panel =
+                (Registration::of::<PanelFixture>().create)(Some(PathBuf::from("/project")), cx);
+            let released = Rc::downgrade(&panel);
+            shared
+                .0
+                .insert((PanelFixture::KEY, Owner::Tab(workspace, tab)), panel);
+            shared.retain_tree(&Tree::default());
+            assert!(released.upgrade().is_none());
+            assert!(shared.0.contains_key(&(COMMAND.key, Owner::Application)));
         });
     }
 
