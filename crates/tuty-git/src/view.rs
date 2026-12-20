@@ -234,17 +234,106 @@ impl Git {
             .px_2()
             .text_sm();
         match self.rows.get(row)? {
-            Row::Heading(area, count) => Some(
-                base.text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(group(area))
-                    .child(count.to_string())
-                    .into_any_element(),
-            ),
+            Row::Heading(area, count) => {
+                let heading = area.clone();
+                let group_area = area.clone();
+                let action = match area {
+                    Area::Worktree => Some(("git-stage-all", "Stage All", IconName::Plus)),
+                    Area::Index => Some(("git-unstage-all", "Unstage All", IconName::Minus)),
+                    _ => None,
+                };
+                let collapsed = self.change_collapsed(area);
+                Some(
+                    base.text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            div()
+                                .id(("git-group", row))
+                                .test_support()
+                                .role(Role::Button)
+                                .aria_label(group(area))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .flex_1()
+                                .h_full()
+                                .cursor_pointer()
+                                .when(self.log.is_none(), |row| {
+                                    row.child(
+                                        Icon::new(if collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .xsmall(),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |view, _, _, cx| {
+                                            view.toggle_change_group(heading.clone(), cx)
+                                        },
+                                    ))
+                                })
+                                .child(group(area))
+                                .child(count.to_string()),
+                        )
+                        .when_some(action, |row, (id, label, icon)| {
+                            row.child(
+                                Button::new(id)
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(icon)
+                                    .tooltip(label)
+                                    .accessibility_label(label)
+                                    .disabled(
+                                        collapsed
+                                            || !self.can_write_changes(cx)
+                                            || self.sections.deferred_diff,
+                                    )
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        let files = view.group_changes(&group_area);
+                                        view.apply_changes(group_area.clone(), files, window, cx);
+                                    })),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            }
             Row::Change(index) => {
                 let index = *index;
                 let file = self.changes().get(index)?;
-                let active = Some(index) == self.selected;
+                let preview = Some(index) == self.selected;
+                let active = if self.log.is_some() {
+                    preview
+                } else {
+                    self.change_row_selected(index, file)
+                };
+                let counts = self
+                    .log
+                    .is_none()
+                    .then(|| {
+                        self.change_list
+                            .counts
+                            .get(&super::changes::Key::from(file))
+                    })
+                    .flatten();
+                let file_for_action = file.clone();
+                let file_menu = file.clone();
+                let path = self.repo.as_ref().map(|repo| repo.root.join(&file.path));
+                let absolute = path.as_ref().map(|path| path.display().to_string());
+                let menu_editor = cx.weak_entity();
+                let action = match file.area {
+                    Area::Worktree => Some((
+                        "git-stage-row",
+                        format!("Stage {}", file.path.display()),
+                        IconName::Plus,
+                    )),
+                    Area::Index => Some((
+                        "git-unstage-row",
+                        format!("Unstage {}", file.path.display()),
+                        IconName::Minus,
+                    )),
+                    _ => None,
+                };
                 let color = match file.kind {
                     'A' | '?' => theme.success,
                     'D' | 'U' => theme.danger,
@@ -262,6 +351,9 @@ impl Git {
                         .aria_selected(active)
                         .cursor_pointer()
                         .when(active, |d| d.bg(theme.sidebar_accent))
+                        .when(preview && !active, |d| {
+                            d.border_l_2().border_color(theme.primary)
+                        })
                         .hover(|d| d.bg(theme.list_hover))
                         .child(
                             div()
@@ -272,7 +364,17 @@ impl Git {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(file.kind.to_string()),
                         )
-                        .child(div().truncate().child(name))
+                        .child(
+                            div()
+                                .truncate()
+                                .min_w_0()
+                                .when(parent.is_none(), |d| d.flex_1())
+                                .child(name),
+                        )
+                        .tooltip({
+                            let path = file.path.display().to_string();
+                            move |w, cx| Tooltip::new(path.clone()).build(w, cx)
+                        })
                         .when_some(parent, |d, path| {
                             d.child(
                                 div()
@@ -284,16 +386,75 @@ impl Git {
                                     .child(path.display().to_string()),
                             )
                         })
+                        .when_some(counts, |row, counts| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .flex_shrink_0()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("+{} −{}", counts.added, counts.removed)),
+                            )
+                        })
+                        .when_some(action, |row, (id, label, icon)| {
+                            row.child(
+                                Button::new((id, index))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(icon)
+                                    .tooltip(label.clone())
+                                    .accessibility_label(label)
+                                    .disabled(
+                                        !self.can_write_changes(cx) || self.sections.deferred_diff,
+                                    )
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        cx.stop_propagation();
+                                        view.apply_changes(
+                                            file_for_action.area.clone(),
+                                            vec![file_for_action.clone()],
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
                         .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
-                            view.focus.focus(window, cx);
-                            view.select(index, cx);
-                            if view.width < 590. {
-                                view.sidebar = Some(false);
-                            }
-                            if event.click_count() == 2 {
-                                view.open(None, cx);
-                            }
+                            view.click_change_row(index, event, window, cx);
                         }))
+                        .context_menu(move |menu, _, _| {
+                            let file = file_menu.clone();
+                            let editor = menu_editor.clone();
+                            let path = path.clone();
+                            let absolute = absolute.clone();
+                            menu.item(PopupMenuItem::new("Open").on_click(move |_, _, cx| {
+                                let _ = editor.update(cx, |view, cx| {
+                                    if let Some(index) =
+                                        view.changes().iter().position(|change| *change == file)
+                                    {
+                                        view.open_file(index, None, cx);
+                                    }
+                                });
+                            }))
+                            .item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
+                                if let Some(path) = absolute.clone() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(path));
+                                }
+                            }))
+                            .item(
+                                PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, cx| {
+                                    if let Some(path) = path.clone() {
+                                        cx.background_executor()
+                                            .spawn(async move {
+                                                #[cfg(target_os = "macos")]
+                                                let _ = std::process::Command::new("/usr/bin/open")
+                                                    .arg("-R")
+                                                    .arg(path)
+                                                    .status();
+                                            })
+                                            .detach();
+                                    }
+                                }),
+                            )
+                        })
                         .into_any_element(),
                 )
             }
@@ -417,7 +578,35 @@ impl Git {
                                 .small()
                                 .text_color(theme.muted_foreground),
                         )
-                        .child("Changes"),
+                        .child("Changes")
+                        .when(!self.change_list.counts.is_empty(), |bar| {
+                            let added: usize = self
+                                .change_list
+                                .counts
+                                .values()
+                                .map(|count| count.added)
+                                .sum();
+                            let removed: usize = self
+                                .change_list
+                                .counts
+                                .values()
+                                .map(|count| count.removed)
+                                .sum();
+                            bar.child(div().flex_1()).child(
+                                div()
+                                    .pr_2()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("+{added} −{removed}")),
+                            )
+                        }),
+                )
+                .child(
+                    div().p_1().child(
+                        Input::new(&self.change_list.filter)
+                            .small()
+                            .aria_label("Filter changed files"),
+                    ),
                 )
             })
             .child(
@@ -787,10 +976,24 @@ impl Git {
             return;
         }
         let current = self.selected.unwrap_or_default();
+        let sidebar = self.show_files();
         match event.keystroke.key.as_str() {
-            "up" if current > 0 => self.select(current - 1, cx),
-            "down" if current + 1 < self.changes().len() => self.select(current + 1, cx),
-            "enter" if self.show_files() && self.width < 590. => {
+            "up" | "down" => {
+                let forward = event.keystroke.key == "down";
+                let next = if sidebar {
+                    self.adjacent_visible_row(forward)
+                } else if forward {
+                    (current + 1 < self.changes().len()).then_some(current + 1)
+                } else {
+                    current.checked_sub(1)
+                };
+                if let Some(index) = next {
+                    self.reset_change_selection(Some(index));
+                    self.select(index, cx);
+                }
+            }
+            "enter" if sidebar && !self.row_is_visible(current) => return,
+            "enter" if sidebar && self.width < 590. => {
                 self.sidebar = Some(false);
                 cx.notify();
             }

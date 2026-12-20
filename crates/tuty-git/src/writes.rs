@@ -149,12 +149,25 @@ impl Git {
 
     pub(super) fn write_available(&self, command: &str, cx: &App) -> bool {
         let Some(repo) = &self.repo else { return false };
-        if self.log.is_some() || self.loading(Request::Refresh) || self.writing(cx) {
+        if self.log.is_some()
+            || self.loading(Request::Refresh)
+            || self.writing(cx)
+            || self.change_list.preparing.is_some()
+        {
             return false;
         }
         match command {
-            "git-stage" => self.stage.is_some(),
-            "git-unstage" => self.current().is_some_and(|file| file.area == Area::Index),
+            "git-stage" => {
+                let targets = self.selection_for_action(Area::Worktree);
+                !self.sections.deferred_diff
+                    && (targets.len() > 1
+                        || targets
+                            .first()
+                            .is_some_and(|target| self.stage_target_ready(target)))
+            }
+            "git-unstage" => {
+                !self.sections.deferred_diff && !self.selection_for_action(Area::Index).is_empty()
+            }
             "git-commit" => {
                 repo.changes.iter().any(|file| file.area == Area::Index)
                     && !repo.changes.iter().any(|file| file.area == Area::Conflict)
@@ -194,53 +207,20 @@ impl Git {
                 cx.focus_view(draft, window);
             }
             "git-stage" => {
-                if let Some(stage) = self.stage.clone() {
-                    if self.current_has_draft() {
-                        let repo = self.repo.clone();
-                        let answer = window.prompt(
-                            PromptLevel::Warning,
-                            "Stage the saved version?",
-                            Some("This file has unsaved edits in Editor."),
-                            &[
-                                PromptButton::cancel("Cancel"),
-                                PromptButton::new("Stage Disk Version"),
-                            ],
-                            cx,
-                        );
-                        cx.spawn(async move |git, cx| {
-                            if !matches!(answer.await, Ok(1)) {
-                                return;
-                            }
-                            let _ = git.update(cx, |view, cx| {
-                                if view.shown
-                                    && view.stage.as_ref() == Some(&stage)
-                                    && view.repo.as_ref().zip(repo.as_ref()).is_some_and(
-                                        |(current, expected)| {
-                                            current.root == expected.root
-                                                && current.head.name == expected.head.name
-                                                && current.head.oid == expected.head.oid
-                                                && current.head.upstream == expected.head.upstream
-                                        },
-                                    )
-                                    && view.write_available("git-stage", cx)
-                                {
-                                    view.write(Operation::Stage(stage), cx);
-                                } else {
-                                    view.write_feedback = Some((true, "The selected change moved while confirming. Review the refreshed Git changes.".into()));
-                                    cx.notify();
-                                }
-                            });
-                        })
-                        .detach();
-                    } else {
-                        self.write(Operation::Stage(stage), cx);
-                    }
-                }
+                self.apply_changes(
+                    Area::Worktree,
+                    self.selection_for_action(Area::Worktree),
+                    window,
+                    cx,
+                );
             }
             "git-unstage" => {
-                if let Some(file) = self.current().cloned() {
-                    self.write(Operation::Unstage(file), cx);
-                }
+                self.apply_changes(
+                    Area::Index,
+                    self.selection_for_action(Area::Index),
+                    window,
+                    cx,
+                );
             }
             "git-pull" => self.write(Operation::Pull, cx),
             "git-push" => self.write(Operation::Push, cx),
@@ -263,6 +243,16 @@ impl Git {
         let Some(repo) = self.repo.clone() else {
             return;
         };
+        self.write_on(repo, operation, vec![], cx);
+    }
+
+    pub(super) fn write_on(
+        &mut self,
+        repo: std::sync::Arc<Repository>,
+        operation: Operation,
+        next: Vec<super::changes::Key>,
+        cx: &mut Context<Self>,
+    ) {
         let key = repo.common_dir.clone();
         let root = repo.root.clone();
         let submitted_message = match &operation {
@@ -271,7 +261,9 @@ impl Git {
         };
         let success = match operation {
             Operation::Stage(_) => "File staged",
+            Operation::StageMany(_) => "Files staged",
             Operation::Unstage(_) => "File unstaged",
+            Operation::UnstageMany(_) => "Files unstaged",
             Operation::Commit(_) => "Commit created",
             Operation::Pull => "Pull complete",
             Operation::Push => "Push complete",
@@ -310,6 +302,9 @@ impl Git {
                 });
             }
             let succeeded = result.is_ok();
+            if succeeded && !next.is_empty() {
+                let _ = view.update(cx, |view, _| view.change_list.next = next);
+            }
             let feedback = match result {
                 Ok(()) => (false, success.into()),
                 Err(error) => (true, format!("{error:#}")),

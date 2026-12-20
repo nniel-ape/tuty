@@ -19,7 +19,7 @@ pub(super) struct Sections {
     pub follow_scroll: bool,
     pub jump_on_refresh: bool,
     viewport_sections: usize,
-    deferred_diff: bool,
+    pub(super) deferred_diff: bool,
     presented_selection: Option<usize>,
 }
 
@@ -28,6 +28,7 @@ pub(super) struct Section {
     pub change: Change,
     pub preview: Option<Preview>,
     pub fresh: bool,
+    pub shown_stage: Option<Option<Stage>>,
 }
 
 pub(super) struct Preview {
@@ -59,6 +60,7 @@ impl Sections {
                     change,
                     preview: None,
                     fresh: false,
+                    shown_stage: None,
                 });
                 self.next_key += 1;
             }
@@ -73,6 +75,14 @@ impl Sections {
             .parse::<usize>()
             .ok()?;
         self.entries.iter().position(|section| section.key == key)
+    }
+
+    fn mark_presented(&mut self) {
+        for section in &mut self.entries {
+            if let Some(preview) = &section.preview {
+                section.shown_stage = Some(preview.stage.clone());
+            }
+        }
     }
 
     fn documents(&self) -> Vec<DiffFile> {
@@ -355,11 +365,13 @@ impl Git {
             });
             if !self.sections.deferred_diff {
                 self.sections.presented_selection = Some(selected_key);
+                self.sections.mark_presented();
             }
             self.update_section_actions();
         } else {
             self.sections.deferred_diff = false;
             self.sections.presented_selection = Some(selected_key);
+            self.sections.mark_presented();
             let diff = cx.new(|cx| {
                 let mut state = DiffState::new(files, cx)
                     .with_mode(self.mode)

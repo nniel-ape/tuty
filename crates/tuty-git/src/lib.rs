@@ -1,4 +1,5 @@
 //! Native Git extension. Views own browsing state and commit drafts.
+mod changes;
 pub mod repository;
 mod sections;
 mod view;
@@ -51,6 +52,11 @@ enum Request {
     Refresh,
     Details,
     Patch,
+}
+
+struct RequestedFile {
+    path: PathBuf,
+    window: AnyWindowHandle,
 }
 
 struct Log {
@@ -117,6 +123,7 @@ pub struct Git {
     navigation: Option<Task<()>>,
     repo: Option<Arc<Repository>>,
     draft: Option<Entity<InputState>>,
+    change_list: changes::ChangeList,
     write_feedback: Option<(bool, String)>,
     seen_write: u64,
     shown: bool,
@@ -126,7 +133,7 @@ pub struct Git {
     commits: UniformListScrollHandle,
     rows: Vec<Row>,
     selected: Option<usize>,
-    requested_file: Option<PathBuf>,
+    requested_file: Option<RequestedFile>,
     draft_paths: Vec<PathBuf>,
     refresh_requested: bool,
     files: UniformListScrollHandle,
@@ -236,6 +243,7 @@ impl Extension for Git {
             navigation: None,
             repo: None,
             draft: None,
+            change_list: changes::ChangeList::new(window, cx),
             write_feedback: None,
             seen_write: 0,
             shown: true,
@@ -272,6 +280,7 @@ impl Extension for Git {
             // A late line lookup must not move focus after the user leaves.
             self.pending = None;
             self.navigation = None;
+            self.change_list.preparing = None;
         }
     }
 
@@ -321,7 +330,11 @@ impl Extension for Git {
             return;
         }
         if let Intent::ShowChanges(path) = intent {
-            self.requested_file = Some(path);
+            self.reset_change_selection(None);
+            self.requested_file = Some(RequestedFile {
+                path,
+                window: window.window_handle(),
+            });
             if self.log.is_some() {
                 self.switch_browse(cx);
             } else {
@@ -522,13 +535,13 @@ impl Git {
             Request::Refresh,
             async move {
                 let repo = Repository::open(&project).await?;
-                let (history, files) = match limit {
-                    Some(limit) => (Some(repo.history(limit).await?), Vec::new()),
-                    None => (None, rows(&repo.changes)),
+                let history = match limit {
+                    Some(limit) => Some(repo.history(limit).await?),
+                    None => None,
                 };
-                Ok((Arc::new(repo), history, files, lazygit()))
+                Ok((Arc::new(repo), history, lazygit()))
             },
-            move |view, (repo, history, files, lazygit), cx| {
+            move |view, (repo, history, lazygit), cx| {
                 if writes::publish(view, &repo, cx)
                     .is_some_and(|revision| revision > write_revision)
                 {
@@ -561,19 +574,29 @@ impl Git {
                     return;
                 }
                 let requested = view.requested_file.take();
-                let target = requested.as_ref().and_then(|path| {
+                let target = requested.as_ref().and_then(|request| {
                     repo.changes
                         .iter()
                         .enumerate()
-                        .filter(|(_, change)| repo.root.join(&change.path) == *path)
-                        .min_by_key(|(_, change)| match change.area {
-                            Area::Worktree => 0,
-                            Area::Index => 1,
-                            _ => 2,
+                        .filter(|(_, change)| repo.root.join(&change.path) == request.path)
+                        .min_by_key(|(_, change)| {
+                            (
+                                !view.change_matches_filter(change, cx),
+                                match change.area {
+                                    Area::Worktree => 0,
+                                    Area::Index => 1,
+                                    _ => 2,
+                                },
+                            )
                         })
                         .map(|(index, _)| index)
                 });
+                if let (Some(index), Some(request)) = (target, &requested) {
+                    view.reveal_requested_change(&repo.changes[index], request.window, cx);
+                }
+                let next = view.next_change_index(&repo);
                 let selected = target
+                    .or(next)
                     .or_else(|| {
                         view.current().and_then(|current| {
                             repo.changes
@@ -589,17 +612,23 @@ impl Git {
                             .unwrap_or(0)
                             .min(repo.changes.len().saturating_sub(1))
                     });
+                let next_changed = next.is_some_and(|index| {
+                    view.current()
+                        .zip(repo.changes.get(index))
+                        .is_none_or(|(a, b)| a.path != b.path || a.area != b.area)
+                });
                 view.log = None;
-                view.rows = files;
                 view.repo = Some(repo);
+                view.rebuild_change_rows(cx);
+                view.refresh_change_counts(cx);
                 view.set_file_selection(selected);
-                view.sections.jump_on_refresh |= target.is_some();
+                view.sections.jump_on_refresh |= target.is_some() || next_changed;
                 view.load_patch(cx);
                 if target.is_none()
-                    && let Some(path) = requested
+                    && let Some(request) = requested
                 {
                     view.write_feedback =
-                        Some((false, format!("No changes for {}", path.display())));
+                        Some((false, format!("No changes for {}", request.path.display())));
                 }
             },
             cx,

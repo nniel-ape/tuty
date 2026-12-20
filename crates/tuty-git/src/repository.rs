@@ -3,6 +3,8 @@ mod operations;
 mod parse;
 pub use operations::{Operation, PushTarget};
 mod process;
+mod stats;
+pub(crate) use stats::Counts;
 mod worktree;
 use anyhow::{Context, Result, ensure};
 use gpui_kit::component::diff::{DiffFile, DiffSide};
@@ -70,6 +72,7 @@ struct IndexEntry {
     index_mode: String,
     head_oid: String,
     index_oid: String,
+    worktree_mode: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -121,27 +124,54 @@ async fn status(root: &Path) -> Result<(Head, Vec<Change>)> {
 impl Repository {
     /// Capture the exact worktree version before showing a preview or offering Stage.
     pub async fn prepare_stage(&self, change: &Change) -> Result<Stage> {
+        let mut prepared = self.prepare_stages(std::slice::from_ref(change)).await?;
+        prepared.pop().context("Missing selected unstaged change")
+    }
+
+    /// Capture all requested rows in one pass over the selected worktree paths.
+    pub async fn prepare_stages(&self, changes: &[Change]) -> Result<Vec<Stage>> {
         ensure!(
-            change.area == Area::Worktree && self.changes.contains(change),
-            "Expected an unstaged change"
+            !changes.is_empty()
+                && changes.iter().all(|change| {
+                    change.area == Area::Worktree && self.changes.contains(change)
+                }),
+            "Expected unstaged changes"
         );
         ensure!(
-            !change.path.as_os_str().as_encoded_bytes().ends_with(b"/"),
+            changes.iter().all(|change| !change
+                .path
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(b"/")),
             "Stage this embedded repository from Lazygit or Git."
         );
-        let versions = worktree::versions(&self.root, std::slice::from_ref(change)).await?;
         ensure!(
-            versions.contains_key(&change.path)
-                && change
-                    .original
-                    .as_ref()
-                    .is_none_or(|path| versions.contains_key(path)),
-            "Could not read the worktree file. Refresh Git and try again."
+            changes
+                .iter()
+                .all(|change| !change.index.as_ref().is_some_and(|entry| {
+                    entry.worktree_mode.as_deref() == Some("160000") && entry.index_mode != "160000"
+                })),
+            "Stage a conversion to an embedded repository from Lazygit or Git."
         );
-        Ok(Stage {
-            change: change.clone(),
-            versions,
-        })
+        let observed = worktree::versions(&self.root, changes).await?;
+        changes
+            .iter()
+            .map(|change| {
+                let versions = std::iter::once(&change.path)
+                    .chain(change.original.as_ref())
+                    .map(|path| {
+                        let version = observed.get(path).context(
+                            "Could not read the worktree file. Refresh Git and try again.",
+                        )?;
+                        Ok((path.clone(), version.clone()))
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(Stage {
+                    change: change.clone(),
+                    versions,
+                })
+            })
+            .collect()
     }
 
     pub(crate) async fn verify_stage(&self, stage: &Stage) -> Result<()> {

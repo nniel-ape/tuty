@@ -241,8 +241,13 @@ test ! -e "{gate}" || exit 1
 exit {exit_code}
 """)
 
+    def submit_when_ready():
+        # Installing a hook triggers the repository watcher.
+        until(lambda: any(not row["disabled"] for row in shown("git-submit")))
+        command("click id:git-submit")
+
     gate_hook(1)
-    command("click id:git-submit")
+    submit_when_ready()
     until(ready.exists)
     active = next(w for w in tree()["tree"]["workspaces"] if w["id"] == workspace)
     tab = next(t for t in active["overlay"] if t["id"] == active["overlay_tab"])
@@ -277,7 +282,7 @@ exit {exit_code}
         second.command("click id:git-file-0")
         until(lambda: any(row["label"] == "other" for row in second_shown("git-path")))
         gate_hook(0)
-        command("click id:git-submit")
+        submit_when_ready()
         until(ready.exists)
         second.command("click id:git-stage")
         until(lambda: any("Another Tuty window" in row["label"] for row in second_shown("git-result")))
@@ -315,7 +320,7 @@ exit {exit_code}
     command("click id:git-commit")
     command("type delay=2 Commit during quit")
     gate_hook(0)
-    command("click id:git-submit")
+    submit_when_ready()
     until(ready.exists)
 
     def lease_is_held():
@@ -450,11 +455,182 @@ def continuous_viewport_workflow(root, wire, window):
     print("Diff kept a text selection, followed scrollbar dragging, and loaded a distant visible section.")
 
 
+
+def changes_list_workflow(root, wire, window):
+    project = root / "Changes list"
+    project.mkdir()
+    setup(project)
+    a, b = project / "a.keep", project / "z.keep"
+    a.write_text("original a\n")
+    b.write_text("original b\n")
+    (project / "old.txt").write_text("rename unchanged\n")
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "Initial")
+    a.write_text("reviewed a\n")
+    b.write_text("saved b\n")
+    for n in range(6):
+        (project / f"hidden-{n}.txt").write_text("".join(f"hidden {n} line {i}\n" for i in range(30)))
+    wire.request("layout", {"action": "create_workspace", "root": str(project)})
+    command = window.command
+    command("resize 1000 700")
+    def shown(name):
+        return command(f"find id:{name}")["elements"]
+
+    def labeled(label):
+        return command(f'find label:"{label}"')["elements"]
+
+    def file_row(label):
+        return command(f'find label:"{label}" within=git-files')["elements"]
+
+    def result(text):
+        return any(text in row["label"] for row in shown("git-result")) and not shown("git-loading")
+
+    def press(selector):
+        def click_when_enabled():
+            rows = command(f"find {selector}")["elements"]
+            if not any(row["visible"] and not row["disabled"] for row in rows):
+                return False
+            try:
+                command(f"click {selector}")
+            except AssertionError as error:
+                # The filesystem watcher can refresh between find and click.
+                if "is disabled" in str(error):
+                    return False
+                raise
+            return True
+
+        until(click_when_enabled)
+
+    def confirm_disk_version():
+        # GPUI's fallback prompt has no driver labels. At 1000 x 700 the
+        # lower button is centered at (500, 400) for this one-draft prompt.
+        command("frame 8")
+        command("click 500 400")
+
+    def index():
+        return git(project, "diff", "--cached", "--name-only")
+
+    def workspace_shell():
+        state = wire.request("tree", {"revision": None})["value"]
+        return next((row["id"] for row in state["surfaces"]
+                     if row.get("session") and Path(row["directory"]).resolve() == project.resolve()), None)
+
+    shell = until(workspace_shell)
+    until(lambda: shown(f"pane-{shell}") and shown("terminal") and not shown("switching-terminal"))
+    command("key cmd-p")
+    until(lambda: shown("editor-match-0"))
+    command("type delay=2 z.keep")
+    until(lambda: any(row["label"] == "z.keep" for row in shown("editor-match-0")))
+    command("key enter")
+    until(lambda: labeled("z.keep"))
+    command("key cmd-down")
+    command("type delay=2 local draft")
+    command("key cmd-alt-g")
+    until(lambda: shown("git-path") and shown("git-path")[0]["label"] == "a.keep" and not shown("git-loading"))
+    command('click label:"Filter changed files"')
+    command("type delay=2 .keep")
+    until(lambda: file_row("Unstaged · z.keep") and not file_row("Unstaged · hidden-0.txt"))
+    command('click label:"Unstaged"')
+    until(lambda: not file_row("Unstaged · z.keep"))
+    command('click label:"Unstaged"')
+    until(lambda: file_row("Unstaged · z.keep"))
+
+    press('label:"Stage All"')
+    a.write_text("external a\n")
+    confirm_disk_version()
+    until(lambda: result("changed on disk"))
+    assert not index()
+    assert shown("git-path")[0]["label"] == "a.keep"
+    press('label:"Stage All"')
+    confirm_disk_version()
+    until(lambda: result("Files staged"))
+    assert index() == "a.keep\nz.keep"
+    assert git(project, "show", ":a.keep") == "external a"
+    assert git(project, "show", ":z.keep") == "saved b"
+    press('label:"Unstage All"')
+    until(lambda: result("Files unstaged"))
+    assert not index()
+
+    command('click label:"Unstaged · a.keep" within=git-files')
+    command('click label:"Unstaged · z.keep" within=git-files mods=cmd')
+    until(lambda: file_row("Unstaged · a.keep")[0]["selected"] and file_row("Unstaged · z.keep")[0]["selected"])
+    press('label:"Stage a.keep"')
+    until(lambda: index() == "a.keep" and not shown("git-loading"))
+    press('label:"Unstage a.keep"')
+    until(lambda: not index() and not shown("git-loading"))
+    command('click label:"Unstaged · a.keep" within=git-files')
+    command('click label:"Unstaged · z.keep" within=git-files mods=shift')
+    until(lambda: file_row("Unstaged · a.keep")[0]["selected"] and file_row("Unstaged · z.keep")[0]["selected"])
+    press("id:git-stage")
+    confirm_disk_version()
+    until(lambda: result("Files staged"))
+    assert index() == "a.keep\nz.keep"
+    press('label:"Unstage All"')
+    until(lambda: result("Files unstaged") and not index())
+    command('click label:"Unstaged · a.keep" within=git-files')
+    command('click label:"Unstaged · z.keep" within=git-files mods=cmd')
+    command('click label:"Unstaged · z.keep" within=git-files mods=cmd')
+    until(lambda: file_row("Unstaged · a.keep")[0]["selected"] and not file_row("Unstaged · z.keep")[0]["selected"])
+    press("id:git-stage")
+    until(lambda: result("File staged") and index() == "a.keep")
+    press('label:"Unstage a.keep"')
+    until(lambda: result("File unstaged") and not index())
+
+    def editor_value(label, text):
+        inputs = command("find role:multilinetextinput within=project-editor")["elements"]
+        return any(row.get("focused") and row["label"] == label and text in row.get("value", "") for row in inputs)
+
+    command('click label:"Unstaged · a.keep" within=git-files count=1')
+    command('click label:"Unstaged · z.keep" within=git-files mods=cmd count=1')
+    until(lambda: any(row["selected"] for row in file_row("Unstaged · a.keep"))
+          and any(row["selected"] for row in file_row("Unstaged · z.keep")))
+    command("key cmd-alt-e")
+    until(lambda: shown("project-editor"))
+    command('click label:"hidden-0.txt" within=editor-files')
+    until(lambda: editor_value("hidden-0.txt", "hidden 0"))
+    command("key cmd-alt-shift-d")
+    until(lambda: not shown("git-loading") and any(row["label"] == "hidden-0.txt" for row in shown("git-path")))
+    assert file_row("Unstaged · hidden-0.txt")[0]["selected"]
+    assert not file_row("Unstaged · a.keep")[0]["selected"]
+    assert not file_row("Unstaged · z.keep")[0]["selected"]
+    press("id:git-stage")
+    until(lambda: result("File staged") and index() == "hidden-0.txt")
+
+    command('click label:"Filter changed files"')
+    command("type delay=2 .keep")
+    until(lambda: file_row("Unstaged · a.keep") and file_row("Unstaged · z.keep"))
+    command('click label:"Unstaged · a.keep" within=git-files count=1')
+    command("key down enter")
+    until(lambda: editor_value("z.keep", "local draft"))
+    command("key cmd-s")
+    until(lambda: "local draft" in b.read_text())
+    git(project, "reset", "-q", "--", "hidden-0.txt")
+    git(project, "add", "--", "a.keep")
+    git(project, "mv", "old.txt", "new.txt")
+    command("key cmd-alt-g")
+    until(lambda: not shown("git-loading") and labeled("Filter changed files"))
+    command('click label:"Filter changed files"')
+    command("key cmd-a")
+    command("type delay=2 old.txt")
+    until(lambda: file_row("Staged · new.txt") and not file_row("Staged · a.keep"))
+    command("key cmd-alt-e")
+    until(lambda: command('find label:"new.txt" within=editor-files')["elements"])
+    command('click label:"new.txt" within=editor-files')
+    until(lambda: editor_value("new.txt", "rename unchanged"))
+    command("key cmd-alt-shift-d")
+    until(lambda: not shown("git-loading") and any(row["label"] == "old.txt → new.txt" for row in shown("git-path")))
+    assert labeled("Filter changed files")[0]["value"] == "old.txt"
+    assert not file_row("Staged · a.keep")
+    press('label:"Unstage All"')
+    until(lambda: result("File unstaged") and index() == "a.keep")
+    print("Filtered and collapsed Git Changes, staged a fixed group, rejected an outdated member, preserved the Editor draft and used inline actions.")
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--lazygit", action="store_true", help="exercise the installed Lazygit in a Tuty tab")
     mode.add_argument("--native-writes", action="store_true", help="run only the native write workflow")
+    mode.add_argument("--changes", action="store_true", help="run only the Changes list workflow")
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix="tuty-git-", dir="/tmp"))
     print(f"Git artifacts: {root}", flush=True)
@@ -531,6 +707,9 @@ def main():
             return
         if args.native_writes:
             native_write_workflow(root, wire, window)
+            return
+        if args.changes:
+            changes_list_workflow(root, wire, window)
             return
         command("key cmd-alt-g")
         until(lambda: shown("git-error"))
@@ -791,6 +970,7 @@ def main():
         print("Git and Editor kept separate surfaces and returned to the same shell.")
         assert not regressions, regressions
         continuous_viewport_workflow(root, wire, window)
+        changes_list_workflow(root, wire, window)
         native_write_workflow(root, wire, window)
     except Exception:
         if window and window.process.poll() is None:

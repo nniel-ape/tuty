@@ -7,7 +7,7 @@ use nix::{
 };
 use std::{ffi::OsStr, io, path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
     time::timeout,
 };
@@ -48,6 +48,27 @@ pub(super) async fn run(
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     mode: Mode,
 ) -> Result<Vec<u8>> {
+    run_git(root, args, mode, None, None).await
+}
+
+pub(super) async fn write_input(
+    root: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    input: &[u8],
+) -> Result<()> {
+    run_git(root, args, Mode::Write, Some(input), None).await?;
+    Ok(())
+}
+
+type RecordVisitor<'a> = &'a mut (dyn FnMut(&[u8]) + Send);
+
+async fn run_git(
+    root: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    mode: Mode,
+    input: Option<&[u8]>,
+    visitor: Option<RecordVisitor<'_>>,
+) -> Result<Vec<u8>> {
     const LIMIT: usize = 8 * 1024 * 1024;
     let mut command = Command::new("git");
     for name in crate::REPOSITORY_ENV {
@@ -63,7 +84,11 @@ pub(super) async fn run(
             "-c",
             "core.quotePath=false",
         ])
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
@@ -77,13 +102,36 @@ pub(super) async fn run(
     }
     command.args(args);
     let mut child = Group(command.spawn().context("Start Git")?);
+    let stdin = child.0.stdin.take();
     let stdout = child.0.stdout.take().context("Missing Git output")?;
     let stderr = child.0.stderr.take().context("Missing Git diagnostics")?;
     let deadline = if mode == Mode::Write { 300 } else { 20 };
     let (status, out, err) = timeout(Duration::from_secs(deadline), async {
         // Keep the child ID reserved until helpers have closed both pipes.
         // On cancellation the entire process group can still be stopped.
-        let (out, err) = tokio::try_join!(capture(stdout, LIMIT), capture(stderr, 64 * 1024),)?;
+        let feed = async move {
+            if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                match stdin.write_all(input).await {
+                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+                    result => result?,
+                }
+            }
+            Ok::<_, io::Error>(())
+        };
+        let collect = async move {
+            if let Some(visitor) = visitor {
+                let mut stdout = BufReader::new(stdout);
+                let mut record = Vec::new();
+                while stdout.read_until(0, &mut record).await? > 0 {
+                    visitor(record.strip_suffix(&[0]).unwrap_or(&record));
+                    record.clear();
+                }
+                Ok(vec![])
+            } else {
+                capture(stdout, LIMIT).await
+            }
+        };
+        let (out, err, ()) = tokio::try_join!(collect, capture(stderr, 64 * 1024), feed)?;
         let status = child.0.wait().await?;
         Ok::<_, io::Error>((status, out, err))
     })
@@ -105,6 +153,15 @@ pub(super) async fn run(
         "Git output exceeds the 8 MiB viewer limit"
     );
     Ok(out)
+}
+
+pub(super) async fn visit_records(
+    root: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    mut visit: impl FnMut(&[u8]) + Send,
+) -> Result<()> {
+    run_git(root, args, Mode::Read, None, Some(&mut visit)).await?;
+    Ok(())
 }
 
 pub(super) async fn read(

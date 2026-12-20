@@ -547,3 +547,183 @@ async fn staging_an_embedded_repository_reports_its_limitation() {
     );
     assert!(git(root, &["ls-files"]).is_empty());
 }
+
+#[tokio::test]
+async fn stage_group_checks_every_version_and_preserves_unselected_paths() {
+    use tuty_git::repository::Operation;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root);
+    for file in ["modified", "removed", "already-staged"] {
+        fs::write(root.join(file), "original").unwrap();
+    }
+    git(root, &["add", "--", "."]);
+    commit(root, "Initial");
+    fs::write(root.join("already-staged"), "keep staged").unwrap();
+    git(root, &["add", "--", "already-staged"]);
+    fs::write(root.join("modified"), "edit").unwrap();
+    fs::remove_file(root.join("removed")).unwrap();
+    fs::create_dir(root.join("removed")).unwrap();
+    fs::write(root.join("removed/unselected"), "keep unstaged").unwrap();
+    fs::write(root.join("-binary"), b"\0a").unwrap();
+    let repo = Repository::open(root).await.unwrap();
+    let changes =
+        ["modified", "removed", "-binary"].map(|path| file(&repo, Area::Worktree, path).clone());
+    let stages = repo.prepare_stages(&changes).await.unwrap();
+    fs::write(root.join("-binary"), b"\0b").unwrap();
+    let error = repo.apply(Operation::StageMany(stages)).await.unwrap_err();
+    assert!(error.to_string().contains("changed on disk"), "{error:#}");
+    assert_eq!(
+        git(root, &["diff", "--cached", "--name-only"]),
+        "already-staged"
+    );
+
+    let stages = repo.prepare_stages(&changes).await.unwrap();
+    repo.apply(Operation::StageMany(stages)).await.unwrap();
+    assert_eq!(git(root, &["show", ":-binary"]), "\0b");
+    assert_eq!(git(root, &["show", ":modified"]), "edit");
+    assert_eq!(
+        git(root, &["ls-files", "--others", "--exclude-standard"]),
+        "removed/unselected"
+    );
+
+    let repo = Repository::open(root).await.unwrap();
+    let staged =
+        ["modified", "removed", "-binary"].map(|path| file(&repo, Area::Index, path).clone());
+    repo.apply(Operation::UnstageMany(staged.into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        git(root, &["diff", "--cached", "--name-only"]),
+        "already-staged"
+    );
+    assert_eq!(git(root, &["show", ":removed"]), "original");
+}
+
+#[tokio::test]
+async fn unstage_group_cannot_remove_an_unselected_namespace_entry() {
+    use tuty_git::repository::Operation;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root);
+    fs::write(root.join("file"), "original").unwrap();
+    git(root, &["add", "--", "file"]);
+    commit(root, "Initial");
+    fs::remove_file(root.join("file")).unwrap();
+    fs::create_dir(root.join("file")).unwrap();
+    fs::write(root.join("file/child"), "keep staged").unwrap();
+    git(root, &["add", "--", "file"]);
+    let repo = Repository::open(root).await.unwrap();
+    let removed = file(&repo, Area::Index, "file").clone();
+    assert!(
+        repo.apply(Operation::Unstage(removed.clone()))
+            .await
+            .is_err()
+    );
+    assert_eq!(git(root, &["ls-files"]), "file/child");
+    let child = file(&repo, Area::Index, "file/child").clone();
+    repo.apply(Operation::UnstageMany(vec![removed, child]))
+        .await
+        .unwrap();
+    assert_eq!(git(root, &["ls-files"]), "file");
+    assert_eq!(git(root, &["show", ":file"]), "original");
+}
+
+#[tokio::test]
+async fn unstage_preserves_an_unselected_intent_to_add_entry() {
+    use tuty_git::repository::Operation;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root);
+    fs::write(root.join("file"), "original").unwrap();
+    git(root, &["add", "--", "file"]);
+    commit(root, "Initial");
+    git(root, &["rm", "--", "file"]);
+    fs::create_dir(root.join("file")).unwrap();
+    fs::write(root.join("file/child"), "keep intent").unwrap();
+    git(root, &["add", "-N", "--", "file/child"]);
+    let repo = Repository::open(root).await.unwrap();
+    let removed = file(&repo, Area::Index, "file").clone();
+    assert!(repo.apply(Operation::Unstage(removed)).await.is_err());
+    assert_eq!(git(root, &["ls-files"]), "file/child");
+    assert_eq!(git(root, &["diff", "--cached", "--name-status"]), "D\tfile");
+}
+
+#[tokio::test]
+async fn stage_rejects_a_tracked_file_replaced_by_an_embedded_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root);
+    fs::write(root.join("file"), "original").unwrap();
+    git(root, &["add", "--", "file"]);
+    commit(root, "Initial");
+    let nested = root.join("file");
+    fs::remove_file(&nested).unwrap();
+    fs::create_dir(&nested).unwrap();
+    setup(&nested);
+    fs::write(nested.join("child"), "nested content").unwrap();
+    git(&nested, &["add", "--", "child"]);
+    commit(&nested, "Nested");
+    let repo = Repository::open(root).await.unwrap();
+    let change = file(&repo, Area::Worktree, "file");
+    assert_eq!(change.kind, 'T');
+    let err = repo
+        .prepare_stages(std::slice::from_ref(change))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("embedded repository"), "{err:#}");
+    assert_eq!(git(root, &["show", ":file"]), "original");
+}
+
+#[tokio::test]
+async fn unstage_restores_files_in_an_index_larger_than_the_viewer_output_limit() {
+    use std::{
+        io::Write as _,
+        process::{Command, Stdio},
+    };
+    use tuty_git::repository::Operation;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root);
+    fs::write(root.join("focus.txt"), "original").unwrap();
+    git(root, &["add", "--", "focus.txt"]);
+    let oid = git(root, &["hash-object", "focus.txt"]);
+    let fixture = "long-name-".repeat(19);
+    let mut entries = Vec::new();
+    let mut names = Vec::new();
+    for index in 0..45_000 {
+        let path = format!("{fixture}-{index:05}");
+        write!(entries, "100644 {oid}\t{path}\0").unwrap();
+        write!(names, "{path}\0").unwrap();
+    }
+    assert!(names.len() > 8 * 1024 * 1024);
+    for (args, input) in [
+        (&["update-index", "-z", "--index-info"][..], &entries),
+        (
+            &["update-index", "-z", "--skip-worktree", "--stdin"][..],
+            &names,
+        ),
+    ] {
+        let mut command = Command::new("git");
+        command.current_dir(root).args(args);
+        let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+    commit(root, "Large index");
+
+    fs::write(root.join("focus.txt"), "modified").unwrap();
+    git(root, &["add", "--", "focus.txt"]);
+    let repo = Repository::open(root).await.unwrap();
+    let modified = file(&repo, Area::Index, "focus.txt").clone();
+    assert_eq!(repo.changes.len(), 1);
+    repo.apply(Operation::Unstage(modified)).await.unwrap();
+    assert_eq!(git(root, &["show", ":focus.txt"]), "original");
+
+    git(root, &["rm", "-f", "--", "focus.txt"]);
+    let repo = Repository::open(root).await.unwrap();
+    let deleted = file(&repo, Area::Index, "focus.txt").clone();
+    repo.apply(Operation::Unstage(deleted)).await.unwrap();
+    assert_eq!(git(root, &["show", ":focus.txt"]), "original");
+}

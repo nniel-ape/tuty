@@ -155,6 +155,11 @@ pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
                         index_mode: std::str::from_utf8(row[4])?.into(),
                         head_oid: oid(row[6])?,
                         index_oid: oid(row[7])?,
+                        worktree_mode: if area == Area::Worktree {
+                            Some(std::str::from_utf8(row[5])?.into())
+                        } else {
+                            None
+                        },
                     }),
                     area,
                 });
