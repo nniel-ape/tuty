@@ -5,6 +5,7 @@ use tuty_protocol::{CommandList, Request, UserCommand, WorkspaceId};
 pub(super) struct Commands {
     pub items: Vec<(UserCommand, Option<KeyBinding>)>,
     palette: KeyBinding,
+    loaded: bool,
     pub palette_label: String,
     pub error: Option<String>,
 }
@@ -13,6 +14,7 @@ impl Default for Commands {
         Self {
             items: Vec::new(),
             palette: KeyBinding::new("cmd-shift-p", OpenPalette, None),
+            loaded: false,
             palette_label: "⇧⌘P".into(),
             error: None,
         }
@@ -20,22 +22,29 @@ impl Default for Commands {
 }
 
 impl WorkspaceView {
-    pub(crate) fn trusted_shortcut_owner(&self, stroke: &Keystroke) -> Option<&str> {
+    pub(crate) fn check_trusted_shortcut(&self, stroke: &Keystroke) -> Result<(), String> {
+        if !self.custom.loaded {
+            return Err("Workspace shortcuts are still loading. Try again in a moment.".into());
+        }
         let pressed = std::slice::from_ref(stroke);
         if self.custom.palette.match_keystrokes(pressed).is_some() {
-            return Some("Command Palette");
+            return Err("This shortcut is assigned to Command Palette.".into());
         }
-        self.custom.items.iter().find_map(|(command, binding)| {
+        if let Some(owner) = self.custom.items.iter().find_map(|(command, binding)| {
             binding
                 .as_ref()?
                 .match_keystrokes(pressed)
                 .map(|_| command.title.as_str())
-        })
+        }) {
+            return Err(format!("This shortcut is assigned to {owner}."));
+        }
+        Ok(())
     }
 
     pub(super) fn configure(&mut self, list: CommandList, cx: &App) {
         let mut commands = Commands {
             error: list.error,
+            loaded: true,
             ..Default::default()
         };
         if let Some(keys) = list.palette_shortcut {

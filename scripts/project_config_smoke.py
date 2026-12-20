@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Exercise optional project settings against live workspace state."""
+import json
 from pathlib import Path
+import subprocess
 import tempfile
 import tomllib
 
-from smoke import AppProcess, Window, Wire, until
+from smoke import AppProcess, BIN, Window, Wire, until
 
 
 def main():
@@ -178,6 +180,31 @@ position = "left"
         until(lambda: shown("project-editor"))
         command("key cmd-alt-7")
         until(lambda: not shown("project-editor"))
+
+        original, = command("windows")["windows"]
+        cli = [BIN / "tuty", "--socket", socket]
+        standalone = json.loads(subprocess.check_output(cli + ["session", "create", "--json", "--", "/bin/sh"], timeout=6))
+        subprocess.run(cli + ["open", "--session", standalone["id"]], check=True, timeout=6)
+        dedicated = until(lambda: next((item for item in command("windows")["windows"]
+                                       if item["id"] != original["id"]), None))
+        command(f"target {dedicated['id']}")
+        command("key cmd-,")
+        command("click id:Keybindings")
+        until(lambda: shown("workspace-keybindings-required"))
+        assert not shown("shortcut-OpenEditor")
+        assert not shown("reset-shortcut-OpenEditor")
+        before = persisted()["keybindings"]["commands"]
+        command("key cmd-alt-9")
+        command("key escape")
+        command("key cmd-shift-w")
+        until(lambda: len(command("windows")["windows"]) == 1)
+        command(f"target {original['id']}")
+        assert persisted()["keybindings"]["commands"] == before
+        command("key cmd-alt-7")
+        until(lambda: shown("project-editor"))
+        command("key cmd-alt-7")
+        until(lambda: not shown("project-editor"))
+
         live = wire.request("list")["value"]
         assert any(info["id"] == main_session["id"] and info["pid"] == main_session["pid"]
                    and info["status"]["state"] == "running" for info in live)

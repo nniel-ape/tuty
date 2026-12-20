@@ -504,8 +504,26 @@ struct Panel {
 }
 
 impl Panel {
+    const WORKSPACE_KEYBINDINGS_HINT: &str =
+        "Open Settings from a workspace window to change workspace shortcuts.";
+
     fn keybinding_settings(&self, cx: &Context<Self>) -> Div {
         use crate::workspace::Builtin;
+        if self
+            .workspace
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .is_none()
+        {
+            return div().child(
+                div()
+                    .id("workspace-keybindings-required")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(Self::WORKSPACE_KEYBINDINGS_HINT)
+                    .child(Self::WORKSPACE_KEYBINDINGS_HINT),
+            );
+        }
         div()
             .flex()
             .flex_col()
@@ -599,13 +617,13 @@ impl Panel {
             return;
         }
         let name = stroke.unparse(OperatingSystem::Mac);
-        if let Some(owner) = self
-            .workspace
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-            .and_then(|workspace| workspace.read(cx).trusted_shortcut_owner(stroke))
-        {
-            self.shortcut_error = Some(format!("This shortcut is assigned to {owner}."));
+        let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) else {
+            self.recording_shortcut = None;
+            cx.notify();
+            return;
+        };
+        if let Err(error) = workspace.read(cx).check_trusted_shortcut(stroke) {
+            self.shortcut_error = Some(error);
             cx.notify();
             return;
         }
