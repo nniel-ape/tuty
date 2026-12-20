@@ -196,6 +196,18 @@ def main():
         command("up id:drop-bar-leading")
         assert shown("workspace-dashboard") and editor_placement() == "trailing"
         command("key escape")
+        assert first("toggle-dashboard")["bounds"]["x"] < first("toggle-scratch")["bounds"]["x"]
+        command("key cmd-,")
+        command("click id:Interface")
+        command('click id:"title-action-Scratch Terminal-Earlier"')
+        command("key escape")
+        assert first("toggle-scratch")["bounds"]["x"] < first("toggle-dashboard")["bounds"]["x"]
+        command("resize 340 450")
+        command("click id:pinned-extension-overflow")
+        command("click id:overflow-toggle-dashboard")
+        first("workspace-dashboard")
+        command("key escape")
+        command("resize 1000 700")
         live = wire.request("list")["value"]
         assert any(info["id"] == terminal["session"]["id"]
                    and info["pid"] == terminal["session"]["pid"] for info in live)

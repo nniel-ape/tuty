@@ -1,5 +1,5 @@
 //! Window chrome places extension items. Extension views keep their own layout.
-use super::{WorkspaceView, commands::Origin};
+use super::{Builtin, WorkspaceView, commands::Origin};
 use crate::settings::{
     self,
     extension_bar::{
@@ -26,7 +26,8 @@ use tuty_protocol::WorkspaceId;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PopoverTrigger {
     Item(ExtensionItem),
-    PinnedOverflow,
+    TitleOverflow,
+    BarOverflow,
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +58,20 @@ pub(super) struct Bar {
     pub(super) popover: Option<(Origin, PopoverTrigger)>,
     overflow_item: Option<ExtensionItem>,
     dragging: Option<BarDrag>,
+}
+
+pub(super) struct TitleControl {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub icon: IconName,
+    pub command: Builtin,
+}
+
+fn visible_slots(length: Pixels, slot: Pixels, count: usize) -> usize {
+    if length >= slot * count as f32 {
+        return count;
+    }
+    ((length - px(36.)) / slot).floor().max(0.) as usize
 }
 
 impl WorkspaceView {
@@ -483,7 +498,29 @@ impl WorkspaceView {
             BarPosition::Right => Anchor::RightCenter,
             BarPosition::Hidden => return None,
         };
-        let compact = vertical || window.viewport_size().width < px(510.);
+        let groups = [ItemLocation::Leading, ItemLocation::Trailing];
+        let mut visible: Vec<_> = groups
+            .into_iter()
+            .flat_map(|location| bar.items(location))
+            .filter(|&item| self.item_status(item, cx).is_some())
+            .collect();
+        let size = window.viewport_size();
+        let length = if vertical {
+            size.height - px(super::TITLE_BAR_HEIGHT + 32.)
+        } else {
+            size.width - px(36.)
+        };
+        let expanded_width: f32 = visible
+            .iter()
+            .map(|&item| match bar.item(item).display {
+                ItemDisplay::Status | ItemDisplay::Text | ItemDisplay::Custom => 164.,
+                ItemDisplay::Indicator => 50.,
+                ItemDisplay::Icon | ItemDisplay::Badge => 44.,
+            })
+            .sum();
+        let compact = vertical || size.width < px(510.) || length < px(expanded_width);
+        let capacity = visible_slots(length, px(34.), visible.len()).min(visible.len());
+        let overflow = visible.split_off(capacity);
         let group = |location, id, label| {
             div()
                 .flex()
@@ -492,7 +529,10 @@ impl WorkspaceView {
                 .when(vertical, |this| this.w_full().flex_col())
                 .when(!vertical, |this| this.h_full())
                 .children(
-                    bar.items(location)
+                    visible
+                        .iter()
+                        .copied()
+                        .filter(|&item| bar.item(item).location == location)
                         .filter_map(|item| self.bar_item(item, anchor, compact, cx)),
                 )
                 .child(
@@ -540,6 +580,15 @@ impl WorkspaceView {
                     "drop-bar-trailing",
                     "Drop in Trailing",
                 ))
+                .children((!overflow.is_empty()).then(|| {
+                    self.overflow_menu(
+                        PopoverTrigger::BarOverflow,
+                        overflow,
+                        Vec::new(),
+                        anchor,
+                        cx,
+                    )
+                }))
                 .into_any_element(),
         )
     }
@@ -555,7 +604,8 @@ impl WorkspaceView {
         let current = (self.popover_origin(trigger), trigger);
         Popover::new(match trigger {
             PopoverTrigger::Item(item) => format!("{}-bar-popover", item.key()),
-            PopoverTrigger::PinnedOverflow => "pinned-tools-popover".into(),
+            PopoverTrigger::TitleOverflow => "pinned-tools-popover".into(),
+            PopoverTrigger::BarOverflow => "extension-items-overflow".into(),
         })
         .anchor(anchor)
         .arrow(true)
@@ -577,7 +627,7 @@ impl WorkspaceView {
     fn popover_origin(&self, trigger: PopoverTrigger) -> Origin {
         match trigger {
             PopoverTrigger::Item(item) => self.bar_item_origin(item),
-            PopoverTrigger::PinnedOverflow => {
+            PopoverTrigger::TitleOverflow | PopoverTrigger::BarOverflow => {
                 let origin = self.origin();
                 Origin {
                     workspace: origin.workspace,
@@ -615,31 +665,31 @@ impl WorkspaceView {
         })
     }
 
-    pub(super) fn pinned_extension_items(
+    pub(super) fn title_bar_controls(
         &self,
         available: Pixels,
+        controls: Vec<TitleControl>,
         cx: &Context<Self>,
-    ) -> Option<Div> {
+    ) -> Div {
         let bar = self.effective_bar(cx);
-        let items: Vec<_> = bar
+        let mut pinned: Vec<_> = bar
             .items(ItemLocation::TitleBar)
             .filter(|&item| self.item_status(item, cx).is_some())
             .collect();
-        let group = div()
-            .ml_1()
+        // Keep a readable title and the workspace return button within the chrome.
+        let budget = (available - px(200.)).max(px(0.));
+        let slots = visible_slots(budget, px(36.), pinned.len() + controls.len());
+        let system_slots = slots.min(controls.len());
+        let hidden_pins = pinned.split_off(slots.saturating_sub(system_slots).min(pinned.len()));
+        let mut controls = controls;
+        let hidden_controls = controls.split_off(system_slots);
+        let show_separator =
+            !pinned.is_empty() || self.bar.dragging.is_some_and(|_| cx.has_active_drag());
+        div()
             .flex()
             .items_center()
             .flex_shrink_0()
-            .children(
-                (!items.is_empty() || self.bar.dragging.is_some_and(|_| cx.has_active_drag()))
-                    .then(|| {
-                        div()
-                            .h(px(17.))
-                            .border_l_1()
-                            .border_color(cx.theme().border)
-                            .mr_1()
-                    }),
-            )
+            .gap_1()
             .child(
                 self.bar_drop_target("drop-title-bar", ItemLocation::TitleBar, None, cx)
                     .test_support()
@@ -647,19 +697,42 @@ impl WorkspaceView {
                     .aria_label("Drop in Title Bar")
                     .w(px(14.))
                     .h(px(24.)),
-            );
-        if items.is_empty() {
-            return Some(group);
-        }
-        if available >= px(375.) {
-            return Some(
-                group.children(
-                    items
-                        .into_iter()
-                        .filter_map(|item| self.bar_item(item, Anchor::TopRight, true, cx)),
-                ),
-            );
-        }
+            )
+            .children(
+                pinned
+                    .into_iter()
+                    .filter_map(|item| self.bar_item(item, Anchor::TopRight, true, cx)),
+            )
+            .children((show_separator && !controls.is_empty()).then(|| {
+                div()
+                    .h(px(17.))
+                    .border_l_1()
+                    .border_color(cx.theme().border)
+            }))
+            .children(controls.into_iter().map(|control| {
+                self.tool(control.id, control.icon, control.label, control.command, cx)
+            }))
+            .children(
+                (!hidden_pins.is_empty() || !hidden_controls.is_empty()).then(|| {
+                    self.overflow_menu(
+                        PopoverTrigger::TitleOverflow,
+                        hidden_pins,
+                        hidden_controls,
+                        Anchor::TopRight,
+                        cx,
+                    )
+                }),
+            )
+    }
+
+    fn overflow_menu(
+        &self,
+        trigger: PopoverTrigger,
+        items: Vec<ExtensionItem>,
+        controls: Vec<TitleControl>,
+        anchor: Anchor,
+        cx: &Context<Self>,
+    ) -> Popover {
         let owner = cx.weak_entity();
         let origin = self.origin();
         let detail = self
@@ -670,61 +743,87 @@ impl WorkspaceView {
                 let render = item.registration().1.popover?;
                 Some((item, render, self.item_status(item, cx)?.0))
             });
-        let trigger = Button::new("pinned-extension-overflow")
+        let (id, label) = match trigger {
+            PopoverTrigger::TitleOverflow => {
+                ("pinned-extension-overflow", "More title bar actions")
+            }
+            _ => ("extension-bar-overflow", "More extension items"),
+        };
+        let button = Button::new(id)
             .small()
             .ghost()
             .icon(IconName::Ellipsis)
-            .accessibility_label("Pinned extensions");
-        Some(
-            group.child(
-                self.extension_popover(
-                    PopoverTrigger::PinnedOverflow,
-                    Anchor::TopRight,
-                    trigger,
-                    cx,
-                )
-                .content(move |_, _, cx| {
-                    if let Some((item, render, status)) = &detail {
-                        return render(status, Self::popover_action(*item, origin, &owner, cx));
-                    }
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .children(items.iter().copied().map(|item| {
-                            let owner = owner.clone();
-                            Button::new(format!("overflow-{}", item.key()))
-                                .small()
-                                .ghost()
-                                .label(item.label())
-                                .on_click(cx.listener(move |state, _, window, cx| {
-                                    let has_popover = item.registration().1.popover.is_some();
-                                    if !has_popover {
-                                        state.dismiss(window, cx);
-                                    }
-                                    let _ = owner.update(cx, |view, cx| {
-                                        if view.bar_item_origin(item)
-                                            == super::contributions::bar_origin(
-                                                item.owner(),
-                                                origin,
-                                            )
-                                            && view.bar_item_enabled(item, cx)
-                                        {
-                                            if has_popover {
-                                                view.bar.overflow_item = Some(item);
-                                                cx.notify();
-                                            } else {
-                                                view.activate_bar_item(
-                                                    item, origin, true, window, cx,
-                                                );
-                                            }
+            .accessibility_label(label);
+        self.extension_popover(trigger, anchor, button, cx)
+            .content(move |_, _, cx| {
+                if let Some((item, render, status)) = &detail {
+                    return render(status, Self::popover_action(*item, origin, &owner, cx));
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(items.iter().copied().map(|item| {
+                        let owner = owner.clone();
+                        Button::new(format!("overflow-{}", item.key()))
+                            .small()
+                            .ghost()
+                            .label(item.label())
+                            .on_click(cx.listener(move |state, _, window, cx| {
+                                let has_popover = item.registration().1.popover.is_some();
+                                if !has_popover {
+                                    state.dismiss(window, cx);
+                                }
+                                let _ = owner.update(cx, |view, cx| {
+                                    if view.bar_item_origin(item)
+                                        == super::contributions::bar_origin(item.owner(), origin)
+                                        && view.bar_item_enabled(item, cx)
+                                    {
+                                        if has_popover {
+                                            view.bar.overflow_item = Some(item);
+                                            cx.notify();
+                                        } else {
+                                            view.activate_bar_item(item, origin, true, window, cx);
                                         }
-                                    });
-                                }))
-                        }))
-                        .into_any_element()
-                }),
-            ),
-        )
+                                    }
+                                });
+                            }))
+                    }))
+                    .children(
+                        (!controls.is_empty() && !items.is_empty())
+                            .then(|| div().border_t_1().border_color(cx.theme().border)),
+                    )
+                    .children(controls.iter().map(|control| {
+                        let owner = owner.clone();
+                        let action = control.command;
+                        Button::new(format!("overflow-{}", control.id))
+                            .small()
+                            .ghost()
+                            .label(control.label)
+                            .on_click(cx.listener(move |state, _, window, cx| {
+                                state.dismiss(window, cx);
+                                let _ = owner.update(cx, |view, cx| {
+                                    if view.origin() == origin {
+                                        view.perform(action, window, cx);
+                                    }
+                                });
+                            }))
+                    }))
+                    .into_any_element()
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_slots;
+    use gpui_kit::px;
+
+    #[test]
+    fn overflow_reserves_a_slot_only_when_needed() {
+        assert_eq!(visible_slots(px(108.), px(36.), 3), 3);
+        assert_eq!(visible_slots(px(107.), px(36.), 3), 1);
+        assert_eq!(visible_slots(px(36.), px(36.), 3), 0);
+        assert_eq!(visible_slots(px(36.), px(36.), 1), 1);
     }
 }

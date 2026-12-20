@@ -119,6 +119,33 @@ pub(crate) struct Keybindings {
 preferences!(Dashboard {
     current_workspace: bool = false,
 });
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TitleAction {
+    Dashboard,
+    Scratch,
+    Split,
+    ToolActions,
+}
+
+impl TitleAction {
+    pub(crate) const DEFAULT: [Self; 4] = [
+        Self::Dashboard,
+        Self::Scratch,
+        Self::Split,
+        Self::ToolActions,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dashboard",
+            Self::Scratch => "Scratch Terminal",
+            Self::Split => "Split controls",
+            Self::ToolActions => "Tool actions",
+        }
+    }
+}
+
 preferences!(Interface {
     sidebar_toggle: bool = true,
     workspace_name: bool = true,
@@ -132,8 +159,27 @@ preferences!(Interface {
     tool_animations: bool = true,
     dashboard_button: bool = true,
     scratch_button: bool = true,
+    tool_buttons: bool = true,
+    title_action_order: Vec<TitleAction> = TitleAction::DEFAULT.to_vec(),
     palette: bool = true,
 });
+
+impl Interface {
+    pub(crate) fn title_actions(&self) -> Vec<TitleAction> {
+        let mut order = Vec::new();
+        for action in self
+            .title_action_order
+            .iter()
+            .copied()
+            .chain(TitleAction::DEFAULT)
+        {
+            if !order.contains(&action) {
+                order.push(action);
+            }
+        }
+        order
+    }
+}
 
 pub(crate) fn edit_project_bar(
     window: &mut Window,
@@ -848,6 +894,48 @@ impl Panel {
 }
 
 impl Panel {
+    fn title_action_order(&self, cx: &Context<Self>) -> Div {
+        let order = self.store.read(cx).appearance.interface.title_actions();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(order.into_iter().enumerate().map(|(index, action)| {
+                let controls = [
+                    ("Earlier", index.checked_sub(1)),
+                    (
+                        "Later",
+                        (index + 1 < TitleAction::DEFAULT.len()).then_some(index + 1),
+                    ),
+                ];
+                setting(action.label(), "Set this action’s order in the title bar.").row(
+                    div()
+                        .flex()
+                        .children(controls.into_iter().map(|(label, target)| {
+                            Button::new(format!("title-action-{}-{label}", action.label()))
+                                .small()
+                                .outline()
+                                .label(label)
+                                .disabled(target.is_none())
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    let Some(target) = target else { return };
+                                    panel.store.update(cx, |store, cx| {
+                                        store.change(window, cx, |appearance| {
+                                            let mut order = appearance.interface.title_actions();
+                                            if let Some(current) =
+                                                order.iter().position(|&entry| entry == action)
+                                            {
+                                                order.swap(current, target);
+                                                appearance.interface.title_action_order = order;
+                                            }
+                                        })
+                                    });
+                                }))
+                        })),
+                )
+            }))
+    }
+
     fn toggle(
         &self,
         option: Setting,
@@ -1256,6 +1344,8 @@ impl Render for Panel {
                     ))
                     .child(toggle(setting("Dashboard button", "Show Dashboard in the title bar."), |a| &mut a.interface.dashboard_button))
                     .child(toggle(setting("Scratch button", "Show Scratch Terminal in the title bar."), |a| &mut a.interface.scratch_button))
+                    .child(toggle(setting("Tool action buttons", "Show placement and close actions for fullscreen tools."), |a| &mut a.interface.tool_buttons))
+                    .child(self.title_action_order(cx))
                     .child(toggle(setting("Tool transitions", "Animate opening fullscreen tools and returning to the workspace."), |a| &mut a.interface.tool_animations));
                 let sidebar = group("Sidebar")
                     .child(toggle(

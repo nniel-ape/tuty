@@ -1355,6 +1355,72 @@ impl WorkspaceView {
                     cx,
                 )
             }));
+        use settings::TitleAction;
+        let mut controls = Vec::new();
+        let mut add = |id, label, icon, command| {
+            controls.push(bar::TitleControl {
+                id,
+                label,
+                icon,
+                command,
+            })
+        };
+        for action in opts.title_actions() {
+            match action {
+                TitleAction::Dashboard if opts.dashboard_button => add(
+                    "toggle-dashboard",
+                    "Dashboard",
+                    IconName::LayoutGrid,
+                    Builtin::Dashboard,
+                ),
+                TitleAction::Scratch if opts.scratch_button => add(
+                    "toggle-scratch",
+                    "Scratch Terminal",
+                    IconName::SquareTerminal,
+                    Builtin::ToggleScratch,
+                ),
+                TitleAction::Split if opts.split => {
+                    if let Some(tab) = tab.filter(|_| split) {
+                        let label = if tab.focus == tab.left {
+                            "Switch to Right Pane"
+                        } else {
+                            "Switch to Left Pane"
+                        };
+                        add("switch-pane", label, IconName::Columns2, Builtin::NextPane);
+                    } else {
+                        add(
+                            "split-right",
+                            "Split Right",
+                            IconName::Columns2,
+                            Builtin::SplitRight,
+                        );
+                    }
+                }
+                TitleAction::ToolActions if opts.tool_buttons && tool.is_some() => {
+                    add(
+                        "tool-as-tab",
+                        "Move to Tab",
+                        IconName::SquareTerminal,
+                        Builtin::MoveToolToTab,
+                    );
+                    if tab.is_some_and(|tab| tab.right.is_none()) {
+                        add(
+                            "tool-as-split",
+                            "Move to Split",
+                            IconName::Columns2,
+                            Builtin::MoveToolToSplit,
+                        );
+                    }
+                    add(
+                        "close-fullscreen-tool",
+                        "Close Tool",
+                        IconName::X,
+                        Builtin::CloseTool,
+                    );
+                }
+                _ => {}
+            }
+        }
         div()
             .h(px(TITLE_BAR_HEIGHT))
             .flex_shrink_0()
@@ -1371,74 +1437,7 @@ impl WorkspaceView {
                         .occlude(true),
                 ),
             )
-            .children(self.fullscreen_surface().filter(|_| !dashboard).map(|_| {
-                div()
-                    .flex()
-                    .items_center()
-                    .child(
-                        Button::new("tool-as-tab")
-                            .small()
-                            .ghost()
-                            .label("Move to Tab")
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.perform(Builtin::MoveToolToTab, window, cx)
-                            })),
-                    )
-                    .children(tab.filter(|tab| tab.right.is_none()).map(|_| {
-                        Button::new("tool-as-split")
-                            .small()
-                            .ghost()
-                            .label("Move to Split")
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.perform(Builtin::MoveToolToSplit, window, cx)
-                            }))
-                    }))
-                    .child(
-                        Button::new("close-fullscreen-tool")
-                            .small()
-                            .ghost()
-                            .icon(IconName::X)
-                            .accessibility_label("Close Tool")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.perform(Builtin::CloseTool, window, cx)
-                            })),
-                    )
-            }))
-            .children(opts.scratch_button.then(|| {
-                self.tool(
-                    "toggle-scratch",
-                    IconName::SquareTerminal,
-                    "Scratch Terminal",
-                    Builtin::ToggleScratch,
-                    cx,
-                )
-            }))
-            .children(opts.dashboard_button.then(|| {
-                self.tool(
-                    "toggle-dashboard",
-                    IconName::LayoutGrid,
-                    "Dashboard",
-                    Builtin::Dashboard,
-                    cx,
-                )
-            }))
-            .children(self.pinned_extension_items(viewport - leading, cx))
-            .children((opts.split).then(|| {
-                let (id, label, action) = if let Some(t) = tab.filter(|_| split) {
-                    (
-                        "switch-pane",
-                        if t.focus == t.left {
-                            "Switch to Right Pane"
-                        } else {
-                            "Switch to Left Pane"
-                        },
-                        Builtin::NextPane,
-                    )
-                } else {
-                    ("split-right", "Split Right", Builtin::SplitRight)
-                };
-                self.tool(id, IconName::Columns2, label, action, cx)
-            }))
+            .child(self.title_bar_controls(viewport - leading, controls, cx))
     }
 }
 
