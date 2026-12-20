@@ -14,6 +14,8 @@ Keep three responsibilities separate.
 
 The workspace model stores IDs and placement independently of concrete GPUI views. Supply shared services through application and workspace context. Extensions should not need to navigate the window hierarchy.
 
+A surface registration can contribute multiple Extension Bar items. Each item has a stable key, its own display defaults and optional background status reader or popover. The extension supplies the popover content. The host chooses the slot and anchor, closes the popover on context changes and validates the workspace before opening the tool.
+
 Create an instance once, then show, focus, blur, hide or move it as needed. On close, let the instance resolve pending edits or cancel. Allow each type to describe the state it can save and restore. Moving a live instance must work without serializing and rebuilding it.
 
 **Acceptance example.** Edit a file in fullscreen, switch to Git, return to Editor, move it beside a terminal and then into a full tab. Verify the same buffer, unsaved text, selection and cursor throughout.

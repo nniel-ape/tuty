@@ -60,6 +60,8 @@ From a workspace window, open **Settings → Keybindings**, click a workspace ac
 
 The Extension Bar shows Editor and Git in compact slots. It starts along the bottom. Open Settings → Extension Bar to choose an edge, hide the bar, change each item's display and visibility, and move items between Leading, Trailing, Title Bar and Hidden. Drag rows to reorder them or use **Move Earlier**. **Restore Extension Bar Defaults** resets this layout.
 
+Panel item preferences are stored by registration key under `extension_bar.preferences`. Development profiles using the earlier fixed Editor and Git fields start with the registered panel defaults. Reapply any personal panel changes in Settings.
+
 Click Editor to open its working view. Click Git to inspect the branch and approximate count of changed paths in a popover. **Open Git** reveals the working view and its full status. Escape or an outside click dismisses the popover. The command palette and tool shortcuts remain available with the bar hidden. Pinned items use compact buttons and move into the title bar overflow when the window narrows.
 
 ## Theme files
