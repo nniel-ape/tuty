@@ -458,6 +458,7 @@ pub(super) fn show_page(
         .and_then(|view| view.read(cx).project_root());
     let panel = cx.new(|cx| {
         let mut panel = Panel::new(store, window, cx);
+        panel.workspace = workspace.clone();
         panel.project_root = root;
         panel.page = page;
         panel
@@ -491,6 +492,7 @@ type FontSelect = SelectState<SearchableVec<SharedString>>;
 
 struct Panel {
     pages: [FocusHandle; 10],
+    workspace: Option<WeakEntity<crate::workspace::WorkspaceView>>,
     recording_shortcut: Option<crate::workspace::Builtin>,
     shortcut_error: Option<String>,
     project_root: Option<PathBuf>,
@@ -510,6 +512,10 @@ impl Panel {
             .gap_1()
             .children(self.shortcut_error.as_ref().map(|error| {
                 div()
+                    .id("shortcut-conflict")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(error.clone())
                     .text_sm()
                     .text_color(cx.theme().danger)
                     .child(error.clone())
@@ -593,6 +599,16 @@ impl Panel {
             return;
         }
         let name = stroke.unparse(OperatingSystem::Mac);
+        if let Some(owner) = self
+            .workspace
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .and_then(|workspace| workspace.read(cx).trusted_shortcut_owner(stroke))
+        {
+            self.shortcut_error = Some(format!("This shortcut is assigned to {owner}."));
+            cx.notify();
+            return;
+        }
         let reserved = [
             "cmd-q",
             "cmd-w",
@@ -759,6 +775,7 @@ impl Panel {
         });
         Self {
             pages: std::array::from_fn(|_| cx.focus_handle()),
+            workspace: None,
             project_root: None,
             recording_shortcut: None,
             shortcut_error: None,

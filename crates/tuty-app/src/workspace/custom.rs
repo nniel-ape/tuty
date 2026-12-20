@@ -20,6 +20,19 @@ impl Default for Commands {
 }
 
 impl WorkspaceView {
+    pub(crate) fn trusted_shortcut_owner(&self, stroke: &Keystroke) -> Option<&str> {
+        let pressed = std::slice::from_ref(stroke);
+        if self.custom.palette.match_keystrokes(pressed).is_some() {
+            return Some("Command Palette");
+        }
+        self.custom.items.iter().find_map(|(command, binding)| {
+            binding
+                .as_ref()?
+                .match_keystrokes(pressed)
+                .map(|_| command.title.as_str())
+        })
+    }
+
     pub(super) fn configure(&mut self, list: CommandList, cx: &App) {
         let mut commands = Commands {
             error: list.error,
