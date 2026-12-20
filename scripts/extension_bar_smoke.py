@@ -37,6 +37,20 @@ def main():
         def first(id):
             return until(lambda: shown(id))[0]
 
+        def check_bottom_row(height):
+            actions = first("sidebar-actions")["bounds"]
+            extensions = first("extension-bar")["bounds"]
+            divider = first("sidebar-divider")["bounds"]
+            assert actions["y"] == extensions["y"]
+            assert actions["height"] == extensions["height"] == height
+            assert actions["x"] + actions["width"] == extensions["x"]
+            assert divider["x"] + divider["width"] + 1 == extensions["x"], (divider, extensions)
+            assert divider["y"] + divider["height"] == actions["y"]
+            for id in ("open-project", "new-tab", "open-settings"):
+                button = first(id)["bounds"]
+                assert button["y"] >= actions["y"]
+                assert button["y"] + button["height"] <= actions["y"] + height
+
         def size(name):
             path = project / name
             window.type("stty size > " + name)
@@ -44,9 +58,32 @@ def main():
 
         until(lambda: any(element["focused"] and element["label"] == "Terminal ready"
                           for element in shown("terminal")))
+        check_bottom_row(27)
+        assert not shown("open-palette")
+        command("click id:new-tab")
+        new_tab_options = until(lambda: command('find role:menuitem label:"New Terminal Tab"')["elements"])
+        assert new_tab_options[0]["bounds"]["y"] < first("sidebar-actions")["bounds"]["y"]
+        command("key escape")
+        divider = first("sidebar-divider")["bounds"]
+        command("down id:sidebar-divider")
+        command("move 320 280")
+        until(lambda: first("extension-bar")["bounds"]["x"] > 300)
+        check_bottom_row(27)
+        command("key escape")
+        command("up 320 280")
+        until(lambda: first("sidebar-divider")["bounds"] == divider)
+        command("key cmd-ctrl-s")
+        until(lambda: not shown("sidebar-actions") and first("extension-bar")["bounds"]["x"] == 0)
+        command("key cmd-ctrl-s")
+        check_bottom_row(27)
+        command("resize 340 450")
+        until(lambda: not shown("sidebar-actions") and first("extension-bar")["bounds"]["x"] == 0)
+        command("resize 1000 700")
+        check_bottom_row(27)
         before = size("before-popover")
         until(lambda: any("bar-fixture" in item["label"] for item in shown("extension-bar-git")))
         assert first("extension-bar")["bounds"]["y"] > 600
+        command("screenshot " + str(root / "bottom-row.png"))
         command("click id:extension-bar-git")
         assert first("git-bar-status")["bounds"]["y"] < first("extension-bar")["bounds"]["y"]
         command("key escape")
@@ -70,6 +107,8 @@ def main():
 
         command("key cmd-alt-g")
         first("return-to-workspace")
+        assert not shown("sidebar-actions")
+        assert first("extension-bar")["bounds"]["x"] == 0
         command("click id:extension-bar-git")
         first("git-bar-status")
         command("click id:open-git-from-bar")
@@ -148,6 +187,9 @@ def main():
         until(lambda: not shown("appearance-settings"))
         assert first("extension-bar-editor")["bounds"]["y"] < 32
         assert not shown("extension-bar")
+        actions = first("sidebar-actions")["bounds"]
+        divider = first("sidebar-divider")["bounds"]
+        assert actions["y"] + actions["height"] == divider["y"] + divider["height"]
         command("resize 420 450")
         command("click id:pinned-extension-overflow")
         first("overflow-git")
@@ -176,11 +218,11 @@ def main():
         assert first("extension-bar")["bounds"]["y"] > 600
         assert first("extension-bar-editor")["bounds"]["y"] > 600
 
-        command("key cmd-,")
+        command("click id:open-settings")
         command('click id:"Extension Bar"')
         command("click id:extension-bar-density-Comfortable")
         command("key escape")
-        assert first("extension-bar")["bounds"]["height"] >= 32
+        check_bottom_row(32)
 
         def editor_placement():
             data = tomllib.loads(settings.read_text())
@@ -194,7 +236,7 @@ def main():
         command('click id:"Extension Bar"')
         command("click id:extension-bar-density-Compact")
         command("key escape")
-        assert first("extension-bar")["bounds"]["height"] == 27
+        check_bottom_row(27)
         assert editor_placement() == "title_bar"
         command("drag id:extension-bar-editor id:drop-bar-trailing duration=320")
         until(lambda: editor_placement() == "trailing")

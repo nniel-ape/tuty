@@ -19,6 +19,7 @@ mod tab_drag;
 
 use crate::{
     CloseWindow, settings,
+    settings::extension_bar::BarPosition,
     terminal::{PaneEvent, TerminalView},
 };
 use commands::Origin;
@@ -1476,6 +1477,7 @@ impl Render for WorkspaceView {
         } else {
             self.sidebar_extent(window)
         };
+        let bottom_bar = self.effective_bar(cx).position == BarPosition::Bottom;
         let area =
             div()
                 .relative()
@@ -1676,7 +1678,7 @@ impl Render for WorkspaceView {
             .map(|root| self.bind_commands(root, cx))
             .flex_col()
             .child(self.workspace_toolbar(sidebar, window, cx))
-            .children(self.extension_bar(settings::extension_bar::BarPosition::Top, window, cx))
+            .children(self.extension_bar(BarPosition::Top, None, window, cx))
             .child(
                 div()
                     .flex()
@@ -1684,21 +1686,13 @@ impl Render for WorkspaceView {
                     .min_h_0()
                     .id("workspace-content")
                     .relative()
-                    .children(self.extension_bar(
-                        settings::extension_bar::BarPosition::Left,
-                        window,
-                        cx,
-                    ))
-                    .children(sidebar.map(|width| self.sidebar(width, cx)))
+                    .children(self.extension_bar(BarPosition::Left, None, window, cx))
+                    .children(sidebar.map(|width| self.sidebar(width, !bottom_bar, cx)))
                     .child(area)
-                    .children(self.extension_bar(
-                        settings::extension_bar::BarPosition::Right,
-                        window,
-                        cx,
-                    ))
+                    .children(self.extension_bar(BarPosition::Right, None, window, cx))
                     .children(self.dashboard_element(window, cx)),
             )
-            .children(self.extension_bar(settings::extension_bar::BarPosition::Bottom, window, cx))
+            .children(self.extension_bar(BarPosition::Bottom, sidebar, window, cx))
             .children(self.drag.is_some().then(|| {
                 div()
                     .absolute()

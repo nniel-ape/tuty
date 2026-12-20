@@ -519,6 +519,7 @@ impl WorkspaceView {
     pub(super) fn extension_bar(
         &self,
         position: BarPosition,
+        sidebar: Option<Pixels>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
@@ -541,10 +542,11 @@ impl WorkspaceView {
             .filter(|&item| self.item_status(item, cx).is_some())
             .collect();
         let size = window.viewport_size();
+        let width = size.width - sidebar.unwrap_or_default();
         let length = if vertical {
             size.height - px(super::TITLE_BAR_HEIGHT + 32.)
         } else {
-            size.width - px(36.)
+            width - px(36.)
         };
         let expanded_width: f32 = visible
             .iter()
@@ -554,7 +556,7 @@ impl WorkspaceView {
                 ItemDisplay::Icon | ItemDisplay::Badge => 44.,
             })
             .sum();
-        let compact = vertical || size.width < px(510.) || length < px(expanded_width);
+        let compact = vertical || width < px(510.) || length < px(expanded_width);
         let capacity = visible_slots(length, px(34.), visible.len()).min(visible.len());
         let overflow = visible.split_off(capacity);
         let group = |location, id, label| {
@@ -581,52 +583,75 @@ impl WorkspaceView {
                 )
         };
         let theme = cx.theme();
-        Some(
-            div()
-                .id("extension-bar")
-                .test_support()
-                .role(Role::Group)
-                .aria_label("Extension Bar")
+        let thickness = bar.density.thickness(vertical);
+        let extensions = div()
+            .id("extension-bar")
+            .test_support()
+            .role(Role::Group)
+            .aria_label("Extension Bar")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .when(vertical, |this| {
+                this.w(thickness).h_full().flex_col().py_1()
+            })
+            .when(!vertical, |this| this.h(thickness).px_1())
+            .when(!vertical && sidebar.is_none(), |this| this.w_full())
+            .when(sidebar.is_some(), |this| this.flex_1().min_w_0())
+            .when(position == BarPosition::Bottom, |this| this.border_t_1())
+            .when(position == BarPosition::Top, |this| this.border_b_1())
+            .when(position == BarPosition::Left, |this| this.border_r_1())
+            .when(position == BarPosition::Right, |this| this.border_l_1())
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(group(
+                ItemLocation::Leading,
+                "drop-bar-leading",
+                "Drop in Leading",
+            ))
+            .child(div().flex_1())
+            .child(group(
+                ItemLocation::Trailing,
+                "drop-bar-trailing",
+                "Drop in Trailing",
+            ))
+            .children((!overflow.is_empty()).then(|| {
+                self.overflow_menu(
+                    PopoverTrigger::BarOverflow,
+                    overflow,
+                    Vec::new(),
+                    anchor,
+                    cx,
+                )
+            }))
+            .into_any_element();
+        Some(match sidebar {
+            Some(width) => div()
                 .flex()
                 .flex_shrink_0()
-                .items_center()
-                .when(vertical, |this| {
-                    this.w(bar.density.thickness(true))
-                        .h_full()
-                        .flex_col()
-                        .py_1()
-                })
-                .when(!vertical, |this| {
-                    this.h(bar.density.thickness(false)).w_full().px_1()
-                })
-                .when(position == BarPosition::Bottom, |this| this.border_t_1())
-                .when(position == BarPosition::Top, |this| this.border_b_1())
-                .when(position == BarPosition::Left, |this| this.border_r_1())
-                .when(position == BarPosition::Right, |this| this.border_l_1())
-                .border_color(theme.border)
                 .bg(theme.sidebar)
-                .child(group(
-                    ItemLocation::Leading,
-                    "drop-bar-leading",
-                    "Drop in Leading",
-                ))
-                .child(div().flex_1())
-                .child(group(
-                    ItemLocation::Trailing,
-                    "drop-bar-trailing",
-                    "Drop in Trailing",
-                ))
-                .children((!overflow.is_empty()).then(|| {
-                    self.overflow_menu(
-                        PopoverTrigger::BarOverflow,
-                        overflow,
-                        Vec::new(),
-                        anchor,
-                        cx,
-                    )
-                }))
+                .child(
+                    self.sidebar_actions(cx)
+                        .relative()
+                        .w(width)
+                        .h(thickness)
+                        .text_color(theme.sidebar_foreground)
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(1.))
+                                .bg(theme.sidebar_border),
+                        ),
+                )
+                .child(extensions)
                 .into_any_element(),
-        )
+            None => extensions,
+        })
     }
 
     fn extension_popover(

@@ -6,7 +6,6 @@ pub(super) struct Commands {
     pub items: Vec<(UserCommand, Option<KeyBinding>)>,
     palette: KeyBinding,
     loaded: bool,
-    pub palette_label: String,
     pub error: Option<String>,
 }
 impl Default for Commands {
@@ -15,7 +14,6 @@ impl Default for Commands {
             items: Vec::new(),
             palette: KeyBinding::new("cmd-shift-p", OpenPalette, None),
             loaded: false,
-            palette_label: "⇧⌘P".into(),
             error: None,
         }
     }
@@ -49,10 +47,7 @@ impl WorkspaceView {
         };
         if let Some(keys) = list.palette_shortcut {
             match binding(&keys, cx) {
-                Ok(binding) => {
-                    commands.palette_label = shortcut_label(&binding).unwrap_or(keys);
-                    commands.palette = binding;
-                }
+                Ok(binding) => commands.palette = binding,
                 Err(error) => commands.error = Some(error),
             }
         }

@@ -102,10 +102,8 @@ args = [{json.dumps(str(hook))}]
         cli("terminal", "run", "true", "--workspace", beta)
         cli("workspace", "select", alpha)
         window = Window(root, None)
-        until(lambda: window.command("find id:open-palette")["elements"])
-        window.command("move id:open-palette")
-        until(lambda: any(element["label"] == "Command Palette  ⇧⌘L"
-                          for element in window.command("find id:hint-content")["elements"]))
+        until(lambda: window.command("find id:sidebar-actions")["elements"])
+        assert not window.command("find id:open-palette")["elements"]
         old = sessions()
         window.command("key cmd-shift-p")
         assert not window.command("find role:textinput within=command-palette")["elements"]

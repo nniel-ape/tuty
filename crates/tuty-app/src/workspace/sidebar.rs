@@ -72,9 +72,8 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn sidebar(&self, width: Pixels, cx: &Context<Self>) -> Div {
+    pub(super) fn sidebar(&self, width: Pixels, show_actions: bool, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let opts = &settings::current(cx).interface;
         let mut rows = Vec::new();
         if let Some(layout) = &self.layout {
             for workspace in &layout.tree.workspaces {
@@ -121,59 +120,12 @@ impl WorkspaceView {
                     .context_menu(menu)
                     .occlude(true),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .p(px(4.))
-                    .flex_shrink_0()
+            .children(show_actions.then(|| {
+                self.sidebar_actions(cx)
+                    .py(px(4.))
                     .border_t_1()
                     .border_color(theme.sidebar_border)
-                    .children(opts.new_workspace.then(|| {
-                        self.tool(
-                            "open-project",
-                            IconName::FolderPlus,
-                            "Open Project…",
-                            Builtin::OpenProject,
-                            cx,
-                        )
-                    }))
-                    .children(opts.new_tab.then(|| {
-                        self.hint("hint-new-tab", "New terminal options").child(
-                            super::icon_button("new-tab")
-                                .icon(Icon::new(IconName::Plus))
-                                .accessibility_label("New terminal options")
-                                .disabled(!self.available(Builtin::NewTab, cx))
-                                .dropdown_menu_with_anchor(
-                                    Anchor::BottomLeft,
-                                    self.menu_for(MenuFor::New, self.origin(), cx),
-                                ),
-                        )
-                    }))
-                    .child(div().flex_1())
-                    .children(opts.palette.then(|| {
-                        self.hint(
-                            "hint-palette",
-                            format!("Command Palette  {}", self.custom.palette_label),
-                        )
-                        .child(
-                            super::icon_button("open-palette")
-                                .icon(Icon::new(IconName::Command))
-                                .accessibility_label("Command Palette")
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(super::OpenPalette), cx)
-                                }),
-                        )
-                    }))
-                    .child(self.tool(
-                        "open-settings",
-                        IconName::Settings,
-                        "Settings…",
-                        Builtin::Settings,
-                        cx,
-                    )),
-            )
+            }))
             .child(
                 self.hint(
                     "sidebar-divider",
@@ -198,6 +150,52 @@ impl WorkspaceView {
                     }),
                 ),
             )
+    }
+
+    pub(super) fn sidebar_actions(
+        &self,
+        cx: &Context<Self>,
+    ) -> impl Styled + ParentElement + IntoElement + use<> {
+        let opts = &settings::current(cx).interface;
+        div()
+            .id("sidebar-actions")
+            .test_support()
+            .role(Role::Group)
+            .aria_label("Workspace actions")
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .px(px(4.))
+            .flex_shrink_0()
+            .children(opts.new_workspace.then(|| {
+                self.tool(
+                    "open-project",
+                    IconName::FolderPlus,
+                    "Open Project…",
+                    Builtin::OpenProject,
+                    cx,
+                )
+            }))
+            .children(opts.new_tab.then(|| {
+                self.hint("hint-new-tab", "New terminal options").child(
+                    super::icon_button("new-tab")
+                        .icon(Icon::new(IconName::Plus))
+                        .accessibility_label("New terminal options")
+                        .disabled(!self.available(Builtin::NewTab, cx))
+                        .dropdown_menu_with_anchor(
+                            Anchor::BottomLeft,
+                            self.menu_for(MenuFor::New, self.origin(), cx),
+                        ),
+                )
+            }))
+            .child(div().flex_1())
+            .child(self.tool(
+                "open-settings",
+                IconName::Settings,
+                "Settings…",
+                Builtin::Settings,
+                cx,
+            ))
     }
 
     fn workspace_row(

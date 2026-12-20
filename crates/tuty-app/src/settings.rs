@@ -161,7 +161,6 @@ preferences!(Interface {
     scratch_button: bool = true,
     tool_buttons: bool = true,
     title_action_order: Vec<TitleAction> = TitleAction::DEFAULT.to_vec(),
-    palette: bool = true,
 });
 
 impl Interface {
@@ -1375,10 +1374,6 @@ impl Render for Panel {
                             "Show session status, progress and notifications in the sidebar.",
                         ),
                         |a| &mut a.interface.activity,
-                    ))
-                    .child(toggle(
-                        setting("Command palette", "Show the search button for commands, workspaces and tabs in the sidebar."),
-                        |a| &mut a.interface.palette,
                     ));
                 body.child(titlebar).child(sidebar)
             }
