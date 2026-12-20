@@ -103,6 +103,26 @@ directory = "scratch"
         until(lambda: not shown("project-config-error")
               and any(element["label"] == "Project" for element in shown("workspace-" + workspace)))
         assert shown("extension-bar")[0]["bounds"]["x"] > 900
+
+        other = root / "Other Project"
+        (other / ".tuty").mkdir(parents=True)
+        (other / ".tuty" / "config.toml").write_text('''
+[workspace]
+name = "Second project"
+[extensions]
+enabled = ["editor"]
+[extension_bar]
+position = "left"
+''')
+        second = wire.request("layout", {
+            "action": "create_workspace", "root": str(other),
+        })["value"]["tree"]["active"]
+        until(lambda: any(element["label"] == "Second project" for element in shown("workspace-" + second)))
+        assert shown("extension-bar")[0]["bounds"]["x"] < 60
+        assert not shown("extension-bar-git")
+        wire.request("layout", {"action": "activate_workspace", "workspace": workspace})
+        until(lambda: shown("extension-bar-git") and shown("extension-bar")[0]["bounds"]["x"] > 900)
+
         command("key cmd-,")
         command("click id:Keybindings")
         until(lambda: shown("shortcut-OpenEditor"))

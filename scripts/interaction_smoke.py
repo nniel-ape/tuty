@@ -275,6 +275,8 @@ def main():
         checks.append("workspace rename preserves selection, double-click and Escape leave the tab name intact")
 
         ui.command("key cmd-,")
+        until(lambda: any(e["focused"] and e["selected"] for e in ui.by_id("General")))
+        ui.command("key right")
         until(lambda: any(e["focused"] and e["selected"] for e in ui.by_id("Appearance")))
         ui.command("key left")
         until(lambda: ui.by_id("help-click-workspace-row-to-expand"))

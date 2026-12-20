@@ -223,7 +223,7 @@ def main():
         assert len(window.command("windows")["windows"]) == 1
         assert all(not w["visible"] for w in window.command("windows")["windows"])
         until(lambda: shown("appearance-settings"))
-        for page in ("General", "Interface", "Appearance"):
+        for page in ("General", "Interface", "Terminal", "Appearance"):
             window.command("click id:" + page)
             window.command("screenshot " + str(root / (page + "-dark.png")))
         if theme := os.environ.get("TUTY_TEST_DARK_THEME"):
@@ -235,15 +235,20 @@ def main():
             window.command("screenshot " + str(root / "imported-theme.png"))
             checked.append("selected installed Zed theme " + theme)
         window.command("click id:theme-light")
-        for control, font in (("interface-font", "Helvetica"), ("terminal-font", "Monaco")):
+        for page, control, font in (
+            ("Appearance", "interface-font", "Helvetica"),
+            ("Terminal", "terminal-font", "Monaco"),
+        ):
+            window.command("click id:" + page)
             window.command(f"click id:{control}")
             until(lambda: any(element["focused"] for element in window.command("find role:textinput")["elements"]))
             window.command("type delay=2 " + font)
             window.command("key enter")
             until(lambda: any(element["value"] == font for element in shown(control)))
+        window.command("click id:terminal-size-increase")
+        window.command("click id:terminal-size-increase")
+        window.command("click id:Appearance")
         window.command("click id:interface-size-increase")
-        window.command("click id:terminal-size-increase")
-        window.command("click id:terminal-size-increase")
         appearance_path = root / "settings.toml"
 
         def appearance():
@@ -265,7 +270,7 @@ def main():
         assert appearance()["theme"] == "light"
         assert appearance()["interface_font"] == "Helvetica"
         assert appearance()["terminal_font"] == "Monaco"
-        for page in ("General", "Interface", "Appearance"):
+        for page in ("General", "Interface", "Terminal", "Appearance"):
             window.command("click id:" + page)
             window.command("screenshot " + str(root / (page + "-light.png")))
         window.command("key escape")
@@ -378,7 +383,9 @@ def main():
         until(lambda: shown("appearance-settings"))
         assert len(window.command("windows")["windows"]) == 1
         until(lambda: shown("appearance-settings"))
+        window.command("click id:Appearance")
         window.command("click id:theme-light")
+        window.command("click id:Terminal")
         window.command("click id:terminal-size-increase")
         window.command("click id:terminal-size-increase")
         window.command("key cmd-q", allow_disconnect=True)
