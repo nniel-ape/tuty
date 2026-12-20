@@ -44,7 +44,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use switcher::{History, Switcher};
 use tab_drag::TabDrag;
@@ -59,6 +59,7 @@ pub(super) const TITLE_BAR_HEIGHT: f32 = 32.;
 const SIDEBAR_WIDTH: f32 = 220.;
 const DIVIDER_WIDTH: f32 = 6.;
 const ICON_BUTTON_SIZE: f32 = 22.;
+const TOOL_TRANSITION_DURATION: Duration = Duration::from_millis(130);
 
 // Icon-only controls share a stable hit area in the 32 px title bar and
 // sidebar. Scaling the entire button would squeeze out labels at large sizes.
@@ -145,6 +146,8 @@ pub(super) struct WorkspaceView {
     scratch: scratch::Scratch,
     extensions: HashMap<SurfaceId, extensions::Instance>,
     fullscreen: HashMap<WorkspaceId, extensions::Fullscreen>,
+    last_drawn_fullscreen: Option<SurfaceId>,
+    tool_return_fade: Option<Instant>,
     pending_intent: Option<extensions::PendingIntent>,
     confirming: bool,
     restores: HashMap<SurfaceId, ShellRestore>,
@@ -248,6 +251,8 @@ impl WorkspaceView {
             scratch: scratch::Scratch::default(),
             extensions: HashMap::new(),
             fullscreen: HashMap::new(),
+            last_drawn_fullscreen: None,
+            tool_return_fade: None,
             pending_intent: None,
             confirming: false,
             restores: HashMap::new(),
@@ -1399,11 +1404,18 @@ impl Render for WorkspaceView {
             self.reveal_palette_selection(cx);
         }
         let theme = cx.theme();
-        let active = self.active();
-
-        let fullscreen = self
+        let fullscreen_id = self
             .fullscreen_surface()
-            .and_then(|id| self.extensions.get(&id));
+            .filter(|id| self.extensions.contains_key(id));
+        let animate_tools = settings::current(cx).interface.tool_animations;
+        let previous_fullscreen = std::mem::replace(&mut self.last_drawn_fullscreen, fullscreen_id);
+        if !animate_tools || fullscreen_id.is_some() {
+            self.tool_return_fade = None;
+        } else if previous_fullscreen.is_some() {
+            self.tool_return_fade = Some(Instant::now());
+        }
+        let active = self.active();
+        let fullscreen = fullscreen_id.and_then(|id| self.extensions.get(&id));
         let sidebar = if fullscreen.is_some() {
             None
         } else {
@@ -1478,10 +1490,10 @@ impl Render for WorkspaceView {
                                     .flex_col()
                                     .child(tool.view())
                                     .map(|pane| {
-                                        if settings::current(cx).interface.tool_animations {
+                                        if animate_tools {
                                             pane.with_animation(
                                                 format!("fullscreen-tool-enter-{id}"),
-                                                Animation::new(Duration::from_millis(130)),
+                                                Animation::new(TOOL_TRANSITION_DURATION),
                                                 |pane, progress| pane.opacity(progress),
                                             )
                                             .into_any_element()
@@ -1498,6 +1510,22 @@ impl Render for WorkspaceView {
                         )
                         .children(
                             (active.is_none() && self.connected).then(|| self.empty_area(None, cx)),
+                        )
+                        // Paint above the content without retaining the hidden extension or its input.
+                        .children(
+                            self.tool_return_fade
+                                .filter(|started| started.elapsed() < TOOL_TRANSITION_DURATION)
+                                .map(|_| {
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .bg(theme.background)
+                                        .with_animation(
+                                            "fullscreen-tool-return",
+                                            Animation::new(TOOL_TRANSITION_DURATION),
+                                            |veil, progress| veil.opacity(1.0 - progress),
+                                        )
+                                }),
                         ),
                 )
                 .children(self.scratch_panel(window, cx))
