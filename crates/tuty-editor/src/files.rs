@@ -20,6 +20,27 @@ pub(super) enum Endings {
 }
 
 impl Endings {
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Self::Lf => "LF",
+            Self::Crlf => "CRLF",
+            Self::Mixed(tags) => {
+                let mut bytes = tags.bytes();
+                match bytes.next() {
+                    None => "LF",
+                    Some(first) if bytes.all(|byte| byte == first) => {
+                        if first == b'C' {
+                            "CRLF"
+                        } else {
+                            "LF"
+                        }
+                    }
+                    Some(_) => "Mixed",
+                }
+            }
+        }
+    }
+
     fn read(original: &str) -> Self {
         if !original.contains("\r\n") {
             return Self::Lf;

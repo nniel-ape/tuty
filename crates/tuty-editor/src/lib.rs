@@ -6,6 +6,7 @@ mod link;
 mod lsp;
 mod navigation;
 mod search;
+mod status;
 mod tabs;
 pub use link::Link;
 pub use lsp::shutdown_language_servers;
@@ -166,6 +167,11 @@ enum Target {
     Stored(Position),
 }
 
+struct Opening {
+    name: String,
+    _task: Task<()>,
+}
+
 pub struct Editor {
     root: PathBuf,
     focus: FocusHandle,
@@ -177,7 +183,7 @@ pub struct Editor {
     tabs: ScrollHandle,
     tab_state: tabs::Tabs,
     navigation: Navigation,
-    loading: Option<Task<()>>,
+    loading: Option<Opening>,
     shown: bool,
     check_disk: bool,
     file_operation: bool,
@@ -252,6 +258,11 @@ impl Extension for Editor {
             id: "close",
             title: "Close file",
             shortcut: "cmd-w",
+        },
+        Command {
+            id: "go-to-line",
+            title: "Go to Line and Column",
+            shortcut: "ctrl-g",
         },
         Command {
             id: "go-back",
@@ -358,6 +369,7 @@ impl Extension for Editor {
                     && (b.dirty || b.input.read(cx).text() != &b.saved)
             }),
             "close" => self.document().is_some(),
+            "go-to-line" => self.current().is_some(),
             "go-back" => self.navigation.available(Visit::Back),
             "go-forward" => self.navigation.available(Visit::Forward),
             "switch-document" | "reopen-tab" | "save-all" => self.tab_available(command, cx),
@@ -411,6 +423,7 @@ impl Extension for Editor {
                     cx.defer_in(window, move |editor, _, cx| editor.save(id, cx).detach());
                 }
             }
+            Intent::Command("go-to-line") => self.go_to_line(window, cx),
             Intent::Command("go-back") => self.visit_history(Visit::Back, window, cx),
             Intent::Command("go-forward") => self.visit_history(Visit::Forward, window, cx),
             Intent::Command("switch-document") => self.switch_documents(window, cx),
@@ -518,6 +531,7 @@ impl Editor {
                 return;
             }
         }
+        let filename = name(&path);
         let reopening = (visit == Visit::Reopen).then(|| path.clone());
         let root = self.root.clone();
         let job = cx.background_executor().spawn(async move {
@@ -533,7 +547,7 @@ impl Editor {
                 })
                 .with_context(|| format!("Open {}", path.display()))
         });
-        self.loading = Some(cx.spawn_in(window, async move |view, cx| {
+        let task = cx.spawn_in(window, async move |view, cx| {
             let loaded = job.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 view.loading = None;
@@ -600,7 +614,11 @@ impl Editor {
                 }
                 cx.notify();
             });
-        }));
+        });
+        self.loading = Some(Opening {
+            name: filename,
+            _task: task,
+        });
         cx.notify();
     }
 
@@ -1037,16 +1055,6 @@ impl Render for Editor {
         let body = if let Some(Document::Media(_, view)) = self.document() {
             div().size_full().child(view.clone())
         } else if let Some(buffer) = current {
-            let path = buffer
-                .source
-                .path
-                .strip_prefix(&self.root)
-                .unwrap_or(&buffer.source.path)
-                .display()
-                .to_string();
-            let state = buffer.input.read(cx);
-            let position = state.cursor_position();
-            let cursor = format!("{}:{}", position.line + 1, position.character + 1);
             div()
                 .size_full()
                 .flex()
@@ -1086,37 +1094,7 @@ impl Render for Editor {
                         .as_ref()
                         .and_then(|binding| self.issue_list(binding, cx)),
                 )
-                .child(
-                    div()
-                        .h(px(24.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px_2()
-                        .text_xs()
-                        .bg(theme.sidebar)
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .text_color(theme.muted_foreground)
-                        .child(div().flex_1().truncate().child(path))
-                        .when(buffer.saving, |d| d.child("Saving…"))
-                        .children(
-                            buffer
-                                .lsp
-                                .as_ref()
-                                .map(|binding| self.server_status(binding, cx)),
-                        )
-                        .child(
-                            div()
-                                .id("editor-position")
-                                .test_support()
-                                .role(Role::Label)
-                                .aria_label(cursor.clone())
-                                .child(cursor),
-                        )
-                        .child(state.language_name()),
-                )
+                .child(self.status_bar(buffer, cx))
         } else {
             div()
                 .size_full()
@@ -1195,6 +1173,20 @@ impl Render for Editor {
                     .flex()
                     .flex_col()
                     .child(tabs)
+                    .children(self.loading.as_ref().map(|opening| {
+                        let label = format!("Opening {}…", opening.name);
+                        div()
+                            .id("editor-loading")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(label.clone())
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .truncate()
+                            .text_color(theme.muted_foreground)
+                            .child(label)
+                    }))
                     .children(self.error.as_ref().map(|message| {
                         div()
                             .id("editor-error")
@@ -1207,7 +1199,24 @@ impl Render for Editor {
                             .py_1()
                             .text_sm()
                             .text_color(theme.danger)
-                            .child(div().flex_1().child(message.clone()))
+                            .gap_1()
+                            .child(div().flex_1().min_w_0().child(message.clone()))
+                            .child(
+                                Button::new("editor-copy-error")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .tooltip("Copy error")
+                                    .accessibility_label("Copy error")
+                                    .on_click({
+                                        let message = message.clone();
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                message.clone(),
+                                            ))
+                                        }
+                                    }),
+                            )
                             .child(
                                 Button::new("editor-dismiss")
                                     .ghost()

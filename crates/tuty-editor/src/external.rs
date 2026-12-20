@@ -2,6 +2,7 @@
 use super::{Buffer, Document, Editor, name};
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::{
+    assets::IconName,
     component::{
         ActiveTheme, Disableable, Sizable, WindowExt,
         button::{Button, ButtonVariants},
@@ -52,12 +53,24 @@ impl Editor {
             .aria_label(label.clone())
             .bg(cx.theme().sidebar)
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .px_2()
             .py_1()
             .text_sm()
-            .child(div().flex_1().min_w_0().child(label))
+            .child(div().flex_1().min_w(px(130.)).child(label.clone()))
+            .child(
+                Button::new("editor-copy-disk-issue")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Copy)
+                    .tooltip("Copy file status")
+                    .accessibility_label("Copy file status")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(label.clone()))
+                    }),
+            )
             .child(
                 Button::new("editor-reload")
                     .small()

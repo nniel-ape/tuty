@@ -558,6 +558,47 @@ def main():
         until(lambda: any(e["focused"] and "seekneedle" in e["value"] for e in inputs()))
         print("Project search reused its query and selected row, matched the unsaved draft, filtered paths and prioritized the recent file.")
 
+        status_dir = sub / "Status"
+        status_dir.mkdir()
+        (status_dir / "lines.txt").write_bytes("zero\r\n界😀\nlast\r\n".encode())
+        pick("Status/lines.txt")
+        until(lambda: editing("zero") and shown("editor-endings")[0]["label"] == "Mixed")
+        command("click id:editor-position")
+        until(lambda: command('find label:"Line or line:column"')["elements"])
+        command("type delay=2 0")
+        command("key enter")
+        until(lambda: shown("editor-go-to-error"))
+        command("key cmd-a")
+        command("type delay=2 2:2")
+        command("key enter")
+        until(lambda: editing("zero") and position() == "2:2")
+        command("key cmd-a")
+        until(lambda: any(row["label"] == "13 chars · 3 lines" for row in shown("editor-selection")))
+        command("key cmd-up")
+        command("click id:editor-collapse-all")
+        until(lambda: not command('find label:"lines.txt" within=editor-files')["elements"])
+        command("click id:editor-path")
+        until(lambda: command('find label:"lines.txt" within=editor-files')["elements"])
+        command("key ctrl-g")
+        until(lambda: command('find label:"Line or line:column"')["elements"])
+        command("type delay=2 3")
+        command("key enter")
+        until(lambda: editing("zero") and position() == "3:1")
+
+        (status_dir / "windows.txt").write_bytes(b"first\r\nsecond\r\n")
+        (status_dir / "unix.txt").write_bytes(b"first\nsecond\n")
+        for filename, ending in (("windows.txt", "CRLF"), ("unix.txt", "LF")):
+            pick(filename)
+            until(lambda: any(row["focused"] and row["label"] == filename for row in inputs())
+                  and shown("editor-endings")[0]["label"] == ending)
+
+        (sub / "not-text.txt").write_bytes(b"\xfe\xff")
+        pick("not-text.txt")
+        until(lambda: shown("editor-copy-error") and shown("editor-error"))
+        assert not shown("editor-loading")
+        print("Editor status showed line endings and Unicode selection counts, revealed the file, navigated to line and column and exposed a copyable error.")
+
+
     except Exception:
         if window and window.process.poll() is None:
             screenshot("failure")
