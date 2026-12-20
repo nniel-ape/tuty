@@ -1163,3 +1163,75 @@ async fn auxiliary_terminal_scopes_reuse_live_sessions_and_promote_without_resta
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passive_preview_keeps_the_controlling_attachment_and_pty_geometry() {
+    use tuty_protocol::Size;
+
+    let runtime = support::Runtime::new();
+    let socket = runtime.path().join("control.sock");
+    serve(&socket, move |socket| {
+        let mut controller = Client::connect(socket).unwrap();
+        let project = workspace(&mut controller, socket.parent().unwrap());
+        let target = launch(&mut controller, project, Placement::Tab);
+        let id = target.session.id;
+        controller.request(Request::Attach { id }).unwrap();
+        let size = Size {
+            columns: 112,
+            rows: 28,
+            ..Size::default()
+        };
+        controller
+            .request(Request::Resize {
+                id,
+                size: size.clone(),
+            })
+            .unwrap();
+        type_line(&mut controller, id, "printf 'preview marker\\n'; stty size");
+        wait_text(&mut controller, id, "28 112");
+
+        let mut observer = Client::connect(socket).unwrap();
+        let Response::Preview(frame) = observer
+            .request(Request::Preview { id, revision: None })
+            .unwrap()
+        else {
+            panic!("expected preview");
+        };
+        assert_eq!(frame.columns, 48);
+        assert!(frame.lines.len() <= 9);
+        let text = frame
+            .lines
+            .iter()
+            .flat_map(|line| line.iter().map(|cell| cell.text.as_str()))
+            .collect::<String>();
+        assert!(text.contains("preview marker"));
+        assert!(
+            observer
+                .request(Request::Resize {
+                    id,
+                    size: Size::default()
+                })
+                .is_err()
+        );
+
+        controller
+            .request(Request::Input {
+                id,
+                input: Input::Text("echo still-controlling\r".into()),
+            })
+            .unwrap();
+        wait_text(&mut controller, id, "still-controlling");
+        let Response::Screen(screen) = controller
+            .request(Request::Screen {
+                id,
+                revision: None,
+                scroll_offset: 0,
+            })
+            .unwrap()
+        else {
+            panic!("expected controlling viewport");
+        };
+        assert_eq!(screen.size, size);
+    })
+    .await;
+}

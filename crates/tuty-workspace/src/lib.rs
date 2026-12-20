@@ -773,6 +773,19 @@ impl Connection {
                         None => Response::Unchanged,
                     }
                 }
+                Request::Preview { id, revision } => {
+                    let session = self.session(id, false)?;
+                    tokio::task::spawn_blocking(move || {
+                        session.screen(revision, 0).map(|screen| {
+                            screen.map_or(Response::Unchanged, |screen| {
+                                Response::Preview(tuty_protocol::Preview::from_screen(screen))
+                            })
+                        })
+                    })
+                    .await
+                    .map_err(internal)?
+                    .map_err(operation_error)?
+                }
                 Request::Copy {
                     id,
                     revision,

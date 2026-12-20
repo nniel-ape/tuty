@@ -69,6 +69,7 @@ commands! {
     SearchProject => Search, "Search project", "cmd-shift-f", "⇧⌘F";
     RenameWorkspace => Pencil, "Rename workspace";
     CloseProject => X, "Close empty workspace";
+    Dashboard => LayoutGrid, "Dashboard", "cmd-alt-0", "⌥⌘0";
     QuickTerminal => SquareTerminal, "Quick Terminal";
     TerminateScratch => CircleStop, "Terminate Scratch Terminal";
     ToggleScratch => SquareTerminal, "Scratch Terminal", "cmd-shift-j", "⇧⌘J";
@@ -121,6 +122,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::action("Open Editor", OpenEditor),
                 Item::action("Open Git", OpenGit),
                 Item::action("Quick Terminal", QuickTerminal),
+                Item::action("Dashboard", Dashboard),
                 Item::action("Find File…", FindFile),
                 Item::action("Search Project…", SearchProject),
                 Item::separator(),
@@ -280,6 +282,12 @@ impl WorkspaceView {
         if !self.connected || self.navigation.as_ref().is_some_and(|n| n.show_progress) {
             return false;
         }
+        if command == Dashboard {
+            return self.layout.is_some();
+        }
+        if self.dashboard.is_some() {
+            return false;
+        }
         if command == OpenProject {
             return true;
         }
@@ -406,6 +414,7 @@ impl WorkspaceView {
                 return;
             }
             QuickTerminal => return crate::quick::toggle(cx),
+            Dashboard => return self.toggle_dashboard(window, cx),
             ToggleScratch => return self.toggle_scratch(window, cx),
             TerminateScratch => return self.terminate_scratch(window, cx),
             OpenProject => return self.pick_directory(window, cx),

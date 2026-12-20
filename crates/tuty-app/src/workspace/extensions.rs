@@ -549,6 +549,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_dashboard(cx);
         self.invoke_extension::<tuty_git::Git>(workspace, None, false, window, cx);
     }
 
@@ -809,6 +810,10 @@ impl WorkspaceView {
         if self.navigation.is_some() || self.confirming {
             return;
         }
+        if self.dashboard.is_some() {
+            self.toggle_dashboard(window, cx);
+            return;
+        }
         if self.scratch.surface().is_some() {
             self.hide_scratch(window, cx);
             return;
@@ -829,7 +834,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.navigation.is_some()
+        if self.dashboard.is_some()
+            || self.navigation.is_some()
             || self.palette.is_some()
             || self.rename.is_some()
             || self.menu.is_some()

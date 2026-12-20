@@ -4,6 +4,7 @@ mod close;
 mod commands;
 mod connection;
 mod custom;
+mod dashboard;
 mod extensions;
 mod menus;
 mod palette;
@@ -138,6 +139,7 @@ pub(super) struct WorkspaceView {
     pending_fold: Option<Task<()>>,
     panes: HashMap<SurfaceId, Pane>,
     bar: bar::Bar,
+    dashboard: Option<dashboard::Dashboard>,
     scratch: scratch::Scratch,
     extensions: HashMap<SurfaceId, extensions::Instance>,
     fullscreen: HashMap<WorkspaceId, extensions::Fullscreen>,
@@ -238,6 +240,7 @@ impl WorkspaceView {
             pending_fold: None,
             panes: HashMap::new(),
             bar: bar::Bar::default(),
+            dashboard: None,
             scratch: scratch::Scratch::default(),
             extensions: HashMap::new(),
             fullscreen: HashMap::new(),
@@ -290,6 +293,7 @@ impl WorkspaceView {
     }
     fn navigate(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_fold = None;
+        self.dismiss_dashboard(cx);
         self.bar.popover = None;
         self.next_navigation += 1;
         let id = self.next_navigation;
@@ -505,7 +509,11 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Pane {
-        let pane = cx.new(|cx| TerminalView::pane(self.socket.clone(), session, window, cx));
+        let pane = cx.new(|cx| {
+            let mut view = TerminalView::pane(self.socket.clone(), session, window, cx);
+            view.hold_geometry(self.dashboard.is_some(), cx);
+            view
+        });
         let events = cx.subscribe_in(
             &pane,
             window,
@@ -554,6 +562,9 @@ impl WorkspaceView {
     }
 
     fn presented_focus(&self) -> Option<SurfaceId> {
+        if self.dashboard.is_some() {
+            return None;
+        }
         self.scratch
             .surface()
             .or_else(|| self.fullscreen_surface())
@@ -561,6 +572,9 @@ impl WorkspaceView {
     }
 
     pub(super) fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dashboard_focus(window, cx) {
+            return;
+        }
         if self.switcher.is_none()
             && self.navigation.is_none()
             && let Some(id) = self.presented_focus()
@@ -1152,13 +1166,18 @@ impl WorkspaceView {
         let name = active
             .filter(|_| opts.workspace_name)
             .map(|w| w.name.clone());
+        let dashboard = self.dashboard.is_some();
         let tool = self
             .fullscreen_surface()
-            .and_then(|id| self.extensions.get(&id));
-        let session = tool.map(|view| view.title(cx)).or_else(|| {
-            tab.filter(|_| opts.session_name)
-                .map(|t| self.tab_title(t, cx))
-        });
+            .and_then(|id| self.extensions.get(&id))
+            .filter(|_| !dashboard);
+        let session = dashboard
+            .then(|| "Dashboard".into())
+            .or_else(|| tool.map(|view| view.title(cx)))
+            .or_else(|| {
+                tab.filter(|_| opts.session_name)
+                    .map(|tab| self.tab_title(tab, cx))
+            });
         let full = name
             .iter()
             .chain(session.iter())
@@ -1292,7 +1311,7 @@ impl WorkspaceView {
                         .occlude(true),
                 ),
             )
-            .children(self.fullscreen_surface().map(|_| {
+            .children(self.fullscreen_surface().filter(|_| !dashboard).map(|_| {
                 div()
                     .flex()
                     .items_center()
@@ -1330,6 +1349,13 @@ impl WorkspaceView {
                 IconName::SquareTerminal,
                 "Scratch Terminal",
                 Builtin::ToggleScratch,
+                cx,
+            ))
+            .child(self.tool(
+                "toggle-dashboard",
+                IconName::LayoutGrid,
+                "Dashboard",
+                Builtin::Dashboard,
                 cx,
             ))
             .children(self.pinned_extension_items(viewport - leading, cx))
@@ -1494,7 +1520,7 @@ impl Render for WorkspaceView {
             .on_mouse_down(MouseButton::Right, |_, w, _| w.prevent_default())
             .on_mouse_down(MouseButton::Middle, |_, w, _| w.prevent_default())
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if view.switcher_key(event, window, cx) {
+                if view.dashboard_key(event, window, cx) || view.switcher_key(event, window, cx) {
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && view.drag.take().is_some() {
                     cx.stop_propagation();
@@ -1546,6 +1572,7 @@ impl Render for WorkspaceView {
                     .flex_1()
                     .min_h_0()
                     .id("workspace-content")
+                    .relative()
                     .children(self.extension_bar(
                         settings::extension_bar::BarPosition::Left,
                         window,
@@ -1557,7 +1584,8 @@ impl Render for WorkspaceView {
                         settings::extension_bar::BarPosition::Right,
                         window,
                         cx,
-                    )),
+                    ))
+                    .children(self.dashboard_element(window, cx)),
             )
             .children(self.extension_bar(settings::extension_bar::BarPosition::Bottom, window, cx))
             .children(self.drag.is_some().then(|| {

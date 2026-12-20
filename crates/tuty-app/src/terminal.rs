@@ -47,6 +47,7 @@ pub(super) struct TerminalView {
     cell_width: Pixels,
     cell_height: Pixels,
     last_size: Option<Size>,
+    hold_geometry: bool,
     selection: Option<(usize, usize)>,
     selection_anchor: Option<selection::Anchor>,
     right_pressed: bool,
@@ -136,6 +137,7 @@ impl TerminalView {
             cell_width: px(8.5),
             cell_height: px(20.),
             last_size: None,
+            hold_geometry: false,
             selection: None,
             selection_anchor: None,
             right_pressed: false,
@@ -171,6 +173,13 @@ impl TerminalView {
                 }
             }
         }));
+    }
+
+    pub fn hold_geometry(&mut self, held: bool, cx: &mut Context<Self>) {
+        if self.hold_geometry != held {
+            self.hold_geometry = held;
+            cx.notify();
+        }
     }
 
     pub fn visibility(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -731,7 +740,11 @@ impl TerminalView {
             cell_width: f32::from(self.cell_width).round() as u16,
             cell_height: f32::from(self.cell_height) as u16,
         };
-        if self.running() && self.active.is_some() && self.last_size.as_ref() != Some(&geometry) {
+        if !self.hold_geometry
+            && self.running()
+            && self.active.is_some()
+            && self.last_size.as_ref() != Some(&geometry)
+        {
             self.last_size = Some(geometry.clone());
             let id = self.active.as_ref().unwrap().id;
             self.command(Command::Request(Request::Resize { id, size: geometry }), cx);
@@ -1208,7 +1221,7 @@ impl Render for TerminalView {
 fn rgb_number(rgb: Rgb) -> u32 {
     (u32::from(rgb.0) << 16) | (u32::from(rgb.1) << 8) | u32::from(rgb.2)
 }
-fn color(rgb: Rgb) -> Hsla {
+pub(super) fn color(rgb: Rgb) -> Hsla {
     gpui_kit::rgb(rgb_number(rgb)).into()
 }
 fn run(text: &str, family: &SharedString, rgb: Rgb, bold: bool, italic: bool) -> TextRun {

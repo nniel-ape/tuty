@@ -252,6 +252,62 @@ pub struct Screen {
     pub status: Status,
 }
 
+/// A bounded viewport sample for a passive thumbnail. Geometry belongs to the PTY.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Preview {
+    pub revision: u64,
+    pub columns: u16,
+    pub lines: Vec<Vec<PreviewCell>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PreviewCell {
+    pub text: String,
+    pub foreground: Rgb,
+    pub background: Rgb,
+    pub width: u8,
+}
+
+impl Preview {
+    pub fn from_screen(screen: Screen) -> Self {
+        let columns = screen.size.columns.min(48);
+        let width = usize::from(screen.size.columns).max(1);
+        let left = screen
+            .cursor
+            .column
+            .saturating_sub(usize::from(columns).saturating_sub(1));
+        let top = if screen.modes.alternate_screen {
+            0
+        } else {
+            screen.cursor.row.saturating_sub(8)
+        };
+        let lines = screen
+            .cells
+            .chunks(width)
+            .skip(top)
+            .take(9)
+            .map(|row| {
+                row.iter()
+                    .skip(left)
+                    .take(usize::from(columns))
+                    .filter(|cell| !cell.spacer)
+                    .map(|cell| PreviewCell {
+                        text: cell.text.chars().take(12).collect(),
+                        foreground: cell.foreground,
+                        background: cell.background,
+                        width: if cell.wide { 2 } else { 1 },
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            revision: screen.revision,
+            columns,
+            lines,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Key {
     pub name: String,
@@ -323,6 +379,10 @@ pub enum Request {
         id: SessionId,
         revision: Option<u64>,
         scroll_offset: usize,
+    },
+    Preview {
+        id: SessionId,
+        revision: Option<u64>,
     },
     Copy {
         id: SessionId,
@@ -401,6 +461,7 @@ pub enum Response {
     Commands(CommandList),
     Sessions(Vec<SessionInfo>),
     Screen(Screen),
+    Preview(Preview),
     Text(String),
     Unchanged,
     Ok,

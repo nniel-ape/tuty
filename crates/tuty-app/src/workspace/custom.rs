@@ -77,7 +77,8 @@ impl WorkspaceView {
                 window.dispatch_action(Box::new(OpenPalette), cx);
             }
             cx.stop_propagation();
-        } else if self.navigation.is_none()
+        } else if self.dashboard.is_none()
+            && self.navigation.is_none()
             && self.connected
             && self.palette.is_none()
             && self.rename.is_none()
