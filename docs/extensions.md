@@ -26,6 +26,8 @@ The application registers `tuty-editor` through the `tuty-extension` host contra
 | --- | --- |
 | Open Editor, find a file, search project text | **⌥⌘E**, **⌘P**, **⇧⌘F** |
 | Show or hide the file tree | **⌘B** |
+| Reveal the active file in the tree | **⌥⌘R** |
+| Show the active file in Git Changes | **⇧⌥⌘D** |
 | Save or close the current document | **⌘S**, **⌘W** |
 | Preview a Markdown buffer, including unsaved edits | **⇧⌘M**. Use the wheel, arrows, Page Up, Page Down or **⌘↑** and **⌘↓** to scroll |
 | View images and PDFs | Open the file, then use the zoom and fit controls. Left and Right change PDF pages |
@@ -34,7 +36,7 @@ The application registers `tuty-editor` through the `tuty-extension` host contra
 | Review diagnostics | Click the language server in the status bar or press **⇧⌘M** in a source file. **F8** and **⇧F8** cycle through diagnostics |
 | Restart a language server | Use **Restart language server** in the palette or click its offline indicator |
 
-The file tree dims names that Git ignores. External changes refresh the expanded tree. **Refresh files** is also available on demand.
+The file tree dims names that Git ignores and marks changed files and unsaved buffers. External changes refresh the expanded tree. Use the tree header to create files and folders or collapse the tree. Drag the divider to resize it. The file menu offers Rename, Move to Trash, Copy Path, Copy Relative Path, Reveal in Finder and Open in Terminal. Moving a file to Trash leaves its unsaved buffer open. Opening a terminal this way starts a new Tuty shell in the selected directory.
 
 Workspace terminals recognize local paths, line and column suffixes, GitHub line anchors and OSC 8 links. Command-click opens a file in the existing editor. For plain relative paths the server samples the shell's working directory when it reads the output. Synchronized terminal updates use the directory when the parser applies the buffered batch. The directory follows the text through scrolling and reflow. A command that switches directories several times in one read or changes directory only in a child can still need an absolute path or a file URL. The workspace root is the last lookup location. Web links open in the browser. The built-in handlers do not execute shell commands.
 
@@ -57,7 +59,7 @@ The editor uses the native GPUI Kit 1.0.0 component (Apache-2.0) on the same GPU
 
 History shows a continuous diff for the selected commit. Switching between Changes and History keeps the selection and viewport in each. The file header's context menu copies its full working path. In History, **Open working file** opens the current version when it exists.
 
-In **Changes**, select a file and choose **Stage** or **Unstage**. Stage rechecks the selected disk contents and associated index entry. If they changed, Tuty refreshes the view so you can review the new version. A rename affects both paths. Use Lazygit or Git to stage an embedded repository. **Commit…** opens a message field for **Commit staged**. Tuty rechecks the branch, HEAD and staged object IDs and modes before running standard Git. If it detects a change, it refreshes the panel and keeps the message. External processes can still change state after these checks. Git hooks run with the normal index.
+In **Changes**, select a file and choose **Stage** or **Unstage**. Stage rechecks the selected disk contents and associated index entry. If they changed, Tuty refreshes the view so you can review the new version. If Editor has an unsaved draft, Git shows an indicator and asks before staging the disk version. Saving in Editor refreshes the visible Git view. A rename affects both paths. Use Lazygit or Git to stage an embedded repository. **Commit…** opens a message field for **Commit staged**. Tuty rechecks the branch, HEAD and staged object IDs and modes before running standard Git. If it detects a change, it refreshes the panel and keeps the message. External processes can still change state after these checks. Git hooks run with the normal index.
 
 **Pull** fetches the configured upstream and permits only a fast-forward, with no automatic stash and protection for ignored files. **Push** sends the current branch to the displayed upstream, with force, automatic tags and submodule pushes disabled. Use **Lazygit** for an interactive login, first publication, branch switching or conflict resolution.
 
