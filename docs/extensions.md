@@ -34,11 +34,11 @@ The application registers `tuty-editor` through the `tuty-extension` host contra
 | Review diagnostics | Click the language server in the status bar or press **⇧⌘M** in a source file. **F8** and **⇧F8** cycle through diagnostics |
 | Restart a language server | Use **Restart language server** in the palette or click its offline indicator |
 
-The file tree dims names that Git ignores. Expand folders to browse ignored files, or use **Refresh files** to pick up changes made outside the editor. Saving a `.gitignore` file in the editor refreshes the tree.
+The file tree dims names that Git ignores. External changes refresh the expanded tree. **Refresh files** is also available on demand.
 
 Workspace terminals recognize local paths, line and column suffixes, GitHub line anchors and OSC 8 links. Command-click opens a file in the existing editor. For plain relative paths the server samples the shell's working directory when it reads the output. Synchronized terminal updates use the directory when the parser applies the buffered batch. The directory follows the text through scrolling and reflow. A command that switches directories several times in one read or changes directory only in a child can still need an absolute path or a file URL. The workspace root is the last lookup location. Web links open in the browser. The built-in handlers do not execute shell commands.
 
-The editor reads UTF-8 files up to 32 MiB. Saving uses a temporary file beside the original, preserves the executable bit, UTF-8 BOM and existing line endings, including mixed CRLF and LF, and checks for external edits before replacing the file. Undo and redo restore the line endings of removed rows, even after a save. Each direction keeps up to 32 MiB of newline markers. New lines inherit a neighboring style. On a conflict, copy unsaved changes before reopening.
+The editor reads UTF-8 files up to 32 MiB. Clean buffers reload after an external edit and keep their cursor and selection coordinates where possible. Saving uses a temporary file beside the original, preserves the executable bit, UTF-8 BOM and existing line endings, including mixed CRLF and LF, and checks for external edits before replacing the file. Undo and redo restore the line endings of removed rows, even after a save. Each direction keeps up to 32 MiB of newline markers. New lines inherit a neighboring style. When a file changes while it has unsaved edits, **Reload** asks before discarding them, **Save As** writes them to a new file, and **Compare** shows the draft alongside the disk changes.
 
 For language services, install `rust-analyzer` for the project's Rust toolchain or `gopls` for Go. Tuty starts the appropriate executable over stdio when opening a source file inside a Cargo or Go project. It checks manifests within the workspace root and shares a server across open project files. Restarting a server reopens each file with its current edits. Closing the last file shuts down its server. Use trusted workspaces, as language servers can invoke project build tools. Both servers are optional. Missing servers leave ordinary editing and syntax highlighting available. Tuty extends the inherited PATH with common Cargo, Go and Homebrew binary directories. Set `TUTY_RUST_ANALYZER` or `TUTY_GOPLS` in the GUI environment to select an executable.
 
@@ -50,12 +50,12 @@ The editor uses the native GPUI Kit 1.0.0 component (Apache-2.0) on the same GPU
 
 | Task | Control |
 | --- | --- |
-| Refresh from disk | **⌘R**. The view also refreshes on reveal and preserves the viewport for an unchanged patch |
+| Refresh from disk | **⌘R**. The view also refreshes on reveal and for external changes while visible, retaining the viewport for an unchanged patch |
 | Browse changes | **⌘B** toggles the file list. Up and Down move the selection. **F7** and **⇧F7** navigate changes |
 | Switch between unified and split views | **⇧⌘D**. Use the diff toolbar for full context or line wrapping |
 | Open the working file | **⌘Enter** opens the file. Command-click or double-click a line to jump there. For staged changes, Tuty maps the selected line through any unstaged edits |
 
-In **Changes**, select a file and choose **Stage** or **Unstage**. A rename affects both paths. Use Lazygit or Git to stage an embedded repository. **Commit…** opens a message field for **Commit staged**. Tuty rechecks the branch, HEAD and staged object IDs and modes before running standard Git. If it detects a change, it refreshes the panel and keeps the message. An external Git process can still change state after this check. Git hooks run with the normal index.
+In **Changes**, select a file and choose **Stage** or **Unstage**. Stage rechecks the selected disk contents and associated index entry. If they changed, Tuty refreshes the view so you can review the new version. A rename affects both paths. Use Lazygit or Git to stage an embedded repository. **Commit…** opens a message field for **Commit staged**. Tuty rechecks the branch, HEAD and staged object IDs and modes before running standard Git. If it detects a change, it refreshes the panel and keeps the message. External processes can still change state after these checks. Git hooks run with the normal index.
 
 **Pull** fetches the configured upstream and permits only a fast-forward, with no automatic stash and protection for ignored files. **Push** sends the current branch to the displayed upstream, with force, automatic tags and submodule pushes disabled. Use **Lazygit** for an interactive login, first publication, branch switching or conflict resolution.
 
