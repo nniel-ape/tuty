@@ -14,6 +14,10 @@ pub(super) enum Target {
         surface: tuty_protocol::SurfaceId,
         id: &'static str,
     },
+    Contribution {
+        key: &'static str,
+        id: &'static str,
+    },
     Navigate(LayoutAction),
     User {
         workspace: WorkspaceId,
@@ -147,6 +151,18 @@ impl WorkspaceView {
                     },
                 );
             }
+        }
+        for (registration, command) in self.contribution_commands(palette.origin, cx) {
+            add(
+                command.title,
+                format!("Command  ·  {}", command.shortcut),
+                None,
+                registration.icon,
+                Target::Contribution {
+                    key: registration.key,
+                    id: command.id,
+                },
+            );
         }
         if let Some(workspace) = palette.origin.workspace.filter(|id| {
             self.connected

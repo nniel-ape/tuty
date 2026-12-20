@@ -54,15 +54,22 @@ pub(crate) fn registered_extensions() -> impl Iterator<Item = (&'static str, &'s
     EXTENSIONS
         .iter()
         .map(|extension| (extension.key, extension.title))
+        .chain(super::contributions::registrations().map(|entry| (entry.key, entry.title)))
 }
 pub(crate) fn registered_bar_items()
 -> impl Iterator<Item = (&'static str, &'static tuty_extension::BarItem)> {
-    EXTENSIONS.iter().flat_map(|extension| {
-        extension
-            .bar_items
-            .iter()
-            .map(move |item| (extension.key, item))
-    })
+    EXTENSIONS
+        .iter()
+        .flat_map(|extension| {
+            extension
+                .bar_items
+                .iter()
+                .map(move |item| (extension.key, item))
+        })
+        .chain(
+            super::contributions::registrations()
+                .flat_map(|entry| entry.items.iter().map(move |item| (entry.key, item))),
+        )
 }
 
 /// Erase only at the host boundary. Extension implementations work with typed GPUI contexts.
@@ -648,16 +655,22 @@ impl WorkspaceView {
         if self.navigation.is_some() || !self.connected {
             return;
         }
-        let item =
-            crate::settings::extension_bar::ExtensionItem::all().find(|item| item.key() == T::KEY);
-        if let Some(item) = item
-            && !self
-                .layout
-                .as_ref()
-                .and_then(|layout| layout.tree.workspace(workspace))
-                .is_some_and(|workspace| self.extension_can_open(workspace, item, cx))
-        {
-            self.message = format!("{} is disabled in this workspace.", item.label());
+        let allowed = self
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.tree.workspace(workspace))
+            .is_some_and(|workspace| {
+                self.project_extension_enabled(workspace, T::KEY, cx)
+                    || workspace.surfaces().any(|id| {
+                        self.layout
+                            .as_ref()
+                            .and_then(|layout| layout.surface(id))
+                            .and_then(|info| info.extension.as_ref())
+                            .is_some_and(|extension| extension.key == T::KEY)
+                    })
+            });
+        if !allowed {
+            self.message = format!("{} is disabled in this workspace.", T::TITLE);
             cx.notify();
             return;
         }

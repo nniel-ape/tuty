@@ -3,6 +3,7 @@ mod bar;
 mod close;
 mod commands;
 mod connection;
+mod contributions;
 mod custom;
 mod dashboard;
 mod extensions;
@@ -147,6 +148,7 @@ pub(super) struct WorkspaceView {
     pending_fold: Option<Task<()>>,
     panes: HashMap<SurfaceId, Pane>,
     bar: bar::Bar,
+    contributions: contributions::Contributions,
     dashboard: Option<dashboard::Dashboard>,
     scratch: scratch::Scratch,
     extensions: HashMap<SurfaceId, extensions::Instance>,
@@ -192,6 +194,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        if settings::installed(cx) {
+            settings::observe_workspace_preferences(cx);
+        }
         let project_reload = Arc::new(Notify::new());
         Self::watch_projects(project_reload.clone(), window, cx);
         let updates = connection.update.clone();
@@ -254,6 +259,7 @@ impl WorkspaceView {
             pending_fold: None,
             panes: HashMap::new(),
             bar: bar::Bar::default(),
+            contributions: contributions::Contributions::default(),
             dashboard: None,
             scratch: scratch::Scratch::default(),
             extensions: HashMap::new(),
@@ -483,6 +489,7 @@ impl WorkspaceView {
             }
             self.layout = Some(layout);
             self.sync_extension_preferences(window, cx);
+            self.sync_contributions(cx);
             let current = self.origin();
             self.reconcile_switcher(window, cx);
             if previous_origin.workspace != current.workspace || previous_origin.tab != current.tab
@@ -709,6 +716,12 @@ impl WorkspaceView {
                 }
             }
             Target::Extension { surface, id } => self.extension_command(surface, id, window, cx),
+            Target::Contribution { key, id } => {
+                self.restore_focus(window, cx);
+                if let Some(origin) = origin {
+                    self.invoke_contribution(key, id, origin, window, cx);
+                }
+            }
             Target::Navigate(action) => self.navigate(Request::Layout(action), window, cx),
             Target::User { workspace, id } => self.user_command(workspace, id, window, cx),
         }

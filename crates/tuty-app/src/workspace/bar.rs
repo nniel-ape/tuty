@@ -1,5 +1,5 @@
 //! Window chrome places extension items. Extension views keep their own layout.
-use super::WorkspaceView;
+use super::{WorkspaceView, commands::Origin};
 use crate::settings::{
     self,
     extension_bar::{
@@ -91,7 +91,29 @@ impl WorkspaceView {
         }
     }
 
+    fn activate_bar_item(
+        &mut self,
+        item: ExtensionItem,
+        workspace: WorkspaceId,
+        toggle: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(command) = item.registration().1.command {
+            self.invoke_contribution(item.owner(), command, self.origin(), window, cx);
+        } else {
+            self.open_registered_tool(item.owner(), workspace, toggle, window, cx);
+        }
+    }
+
     fn item_status(&self, item: ExtensionItem, cx: &App) -> Option<(BarStatus, bool)> {
+        let contribution = self.contribution_status(item.owner(), item.key(), cx);
+        if contribution.is_none()
+            && super::contributions::registrations().any(|entry| entry.key == item.owner())
+        {
+            return None;
+        }
+        let is_contribution = contribution.is_some();
         let active = self.active()?;
         let instance = active.surfaces().find(|&surface| {
             self.layout
@@ -101,7 +123,9 @@ impl WorkspaceView {
                 .is_some_and(|kind| kind.key == item.owner())
         });
         let focused = instance.is_some_and(|id| Some(id) == self.presented_focus());
-        let status = if item.registration().1.read_status.is_some() {
+        let status = if let Some(status) = contribution {
+            status
+        } else if item.registration().1.read_status.is_some() {
             self.bar
                 .statuses
                 .get(&item)
@@ -119,7 +143,7 @@ impl WorkspaceView {
                     |view| view.bar_status(cx),
                 )
         };
-        if !self.extension_enabled(active, item, cx) {
+        if !is_contribution && !self.extension_enabled(active, item, cx) {
             return None;
         }
         let preference = self.effective_bar(cx).item(item);
@@ -244,18 +268,22 @@ impl WorkspaceView {
                             .bg(cx.theme().primary)
                     })),
             );
+        let origin = self.origin();
         let opened = if let Some(render) = item.registration().1.popover {
             let owner = cx.weak_entity();
             self.extension_popover(PopoverTrigger::Item(item), workspace, anchor, button, cx)
                 .content(move |_, _, cx| {
-                    render(&status, Self::popover_action(item, workspace, &owner, cx))
+                    render(
+                        &status,
+                        Self::popover_action(item, workspace, origin, &owner, cx),
+                    )
                 })
                 .into_any_element()
         } else {
             button
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.active().is_some_and(|active| active.id == workspace) {
-                        view.open_registered_tool(item.owner(), workspace, true, window, cx);
+                        view.activate_bar_item(item, workspace, true, window, cx);
                     }
                 }))
                 .into_any_element()
@@ -417,6 +445,7 @@ impl WorkspaceView {
     fn popover_action(
         item: ExtensionItem,
         workspace: WorkspaceId,
+        origin: Origin,
         owner: &WeakEntity<Self>,
         cx: &Context<PopoverState>,
     ) -> tuty_extension::BarAction {
@@ -428,7 +457,11 @@ impl WorkspaceView {
                 if host.active().is_some_and(|active| active.id == workspace)
                     && host.item_status(item, cx).is_some()
                 {
-                    host.open_registered_tool(item.owner(), workspace, false, window, cx);
+                    if let Some(command) = item.registration().1.command {
+                        host.invoke_contribution(item.owner(), command, origin, window, cx);
+                    } else {
+                        host.activate_bar_item(item, workspace, false, window, cx);
+                    }
                 }
             });
         })
@@ -466,6 +499,7 @@ impl WorkspaceView {
         }
         let owner = cx.weak_entity();
         let workspace = self.active()?.id;
+        let origin = self.origin();
         let detail = self
             .bar
             .overflow_item
@@ -490,7 +524,10 @@ impl WorkspaceView {
                 )
                 .content(move |_, _, cx| {
                     if let Some((item, render, status)) = &detail {
-                        return render(status, Self::popover_action(*item, workspace, &owner, cx));
+                        return render(
+                            status,
+                            Self::popover_action(*item, workspace, origin, &owner, cx),
+                        );
                     }
                     div()
                         .flex()
@@ -517,12 +554,8 @@ impl WorkspaceView {
                                                 view.bar.overflow_item = Some(item);
                                                 cx.notify();
                                             } else {
-                                                view.open_registered_tool(
-                                                    item.owner(),
-                                                    workspace,
-                                                    true,
-                                                    window,
-                                                    cx,
+                                                view.activate_bar_item(
+                                                    item, workspace, true, window, cx,
                                                 );
                                             }
                                         }

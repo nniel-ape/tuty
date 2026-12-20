@@ -133,7 +133,32 @@ impl WorkspaceView {
             }
             cx.stop_propagation();
         } else {
-            self.extension_key(event, window, cx);
+            let origin = self.origin();
+            let contribution = if self.dashboard.is_none()
+                && self.navigation.is_none()
+                && self.palette.is_none()
+                && self.rename.is_none()
+                && self.menu.is_none()
+            {
+                self.contribution_commands(origin, cx)
+                    .find_map(|(entry, command)| {
+                        (!command.shortcut.is_empty())
+                            .then(|| binding(command.shortcut, cx).ok())
+                            .flatten()
+                            .filter(|binding| binding.match_keystrokes(pressed) == Some(false))
+                            .map(|_| (entry.key, command.id))
+                    })
+            } else {
+                None
+            };
+            if let Some((key, id)) = contribution {
+                if !event.is_held {
+                    self.invoke_contribution(key, id, origin, window, cx);
+                }
+                cx.stop_propagation();
+            } else {
+                self.extension_key(event, window, cx);
+            }
         }
     }
 }

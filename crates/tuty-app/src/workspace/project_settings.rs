@@ -37,6 +37,15 @@ impl WorkspaceView {
         item: ExtensionItem,
         cx: &App,
     ) -> bool {
+        self.project_extension_enabled(workspace, item.owner(), cx)
+    }
+
+    pub(super) fn project_extension_enabled(
+        &self,
+        workspace: &Workspace,
+        id: &str,
+        cx: &App,
+    ) -> bool {
         let Some(loaded) = self.project_settings.get(&workspace.id) else {
             // The first background read must decide whether to create a tool.
             return false;
@@ -45,7 +54,7 @@ impl WorkspaceView {
             settings::current(cx),
             &workspace.root,
             loaded.config.as_ref(),
-            item,
+            id,
         )
     }
 
@@ -104,6 +113,7 @@ impl WorkspaceView {
                                     let previous_focus = view.presented_focus();
                                     view.project_settings = loaded;
                                     view.sync_extension_preferences(window, cx);
+                                    view.sync_contributions(cx);
                                     if let Some(layout) = view.layout.clone() {
                                         view.sync_scratch(&layout, window, cx);
                                     }

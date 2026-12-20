@@ -221,6 +221,7 @@ impl Extension for Git {
         icon: IconName::GitBranch,
         default_display: tuty_extension::BarDisplay::Status,
         popover: Some(bar_popover),
+        command: None,
         read_status: Some(bar_status_reader),
     }];
     const COMMANDS: &'static [Command] = &[

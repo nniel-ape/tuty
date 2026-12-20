@@ -219,6 +219,7 @@ impl Extension for Editor {
         icon: IconName::FileCode,
         default_display: tuty_extension::BarDisplay::Icon,
         popover: None,
+        command: None,
         read_status: None,
     }];
     const COMMANDS: &'static [Command] = &[

@@ -147,9 +147,8 @@ pub(crate) fn enabled(
     appearance: &Appearance,
     root: &Path,
     config: Option<&ProjectConfig>,
-    item: ExtensionItem,
+    owner: &str,
 ) -> bool {
-    let owner = item.owner();
     let personal = appearance
         .projects
         .for_root(root)
@@ -521,18 +520,8 @@ directory = "shell"
         );
         let mut appearance = Appearance::default();
         appearance.extensions.0.insert("editor".into(), false);
-        assert!(enabled(
-            &appearance,
-            &path,
-            Some(config),
-            ExtensionItem::Editor
-        ));
-        assert!(!enabled(
-            &appearance,
-            &path,
-            Some(config),
-            ExtensionItem::Git
-        ));
+        assert!(enabled(&appearance, &path, Some(config), "editor"));
+        assert!(!enabled(&appearance, &path, Some(config), "git"));
         assert_eq!(
             bar(&appearance, &path, Some(config))
                 .item(ExtensionItem::Editor)
@@ -548,12 +537,7 @@ directory = "shell"
                 ..Default::default()
             },
         );
-        assert!(enabled(
-            &appearance,
-            &path,
-            Some(config),
-            ExtensionItem::Git
-        ));
+        assert!(enabled(&appearance, &path, Some(config), "git"));
         assert_eq!(
             bar(&appearance, &path, Some(config)).position,
             BarPosition::Hidden

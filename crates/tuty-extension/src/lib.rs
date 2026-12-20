@@ -87,7 +87,39 @@ pub struct BarItem {
     pub icon: IconName,
     pub default_display: BarDisplay,
     pub popover: Option<BarPopover>,
+    pub command: Option<&'static str>,
     pub read_status: Option<fn() -> Option<BarStatusReader>>,
+}
+
+/// Lifetime of a native contribution that does not own a work surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContributionScope {
+    Application,
+    Window,
+    Workspace,
+    Tab,
+}
+
+pub trait Contribution: Sized + 'static {
+    const KEY: &'static str;
+    const TITLE: &'static str;
+    const ICON: IconName;
+    const SCOPE: ContributionScope;
+    const COMMANDS: &'static [Command] = &[];
+    const BAR_ITEMS: &'static [BarItem] = &[];
+
+    /// Project and tab instances receive their project's root.
+    fn new(root: Option<PathBuf>, cx: &mut Context<Self>) -> Self;
+
+    fn status(&self, _: &str, _: &App) -> BarStatus {
+        BarStatus::default()
+    }
+
+    fn available(&self, _: &str, _: &App) -> bool {
+        true
+    }
+
+    fn invoke(&mut self, _: &str, _: &mut Window, _: &mut Context<Self>) {}
 }
 
 pub trait Extension: Render + Focusable + EventEmitter<Event> + Sized {

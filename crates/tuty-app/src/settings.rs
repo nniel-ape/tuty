@@ -157,6 +157,12 @@ pub(crate) fn current(cx: &App) -> &Appearance {
     &cx.global::<Settings>().0.read(cx).appearance
 }
 
+pub(crate) fn observe_workspace_preferences(cx: &mut Context<crate::workspace::WorkspaceView>) {
+    let store = cx.global::<Settings>().0.clone();
+    cx.observe(&store, |view, _, cx| view.sync_contributions(cx))
+        .detach();
+}
+
 pub(crate) fn symbol_fallback(cx: &App) -> Option<FontFallbacks> {
     cx.global::<Settings>().0.read(cx).symbol_fallback.clone()
 }

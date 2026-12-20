@@ -1,0 +1,356 @@
+//! Native contributions that have a lifetime without owning a work surface.
+use super::{WorkspaceView, commands::Origin};
+use gpui_kit::{assets::IconName, *};
+use std::{collections::HashMap, path::PathBuf, rc::Rc};
+use tuty_extension::{BarItem, BarStatus, Command, Contribution, ContributionScope};
+use tuty_protocol::{TabId, Tree, WorkspaceId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Owner {
+    Application,
+    Window,
+    Workspace(WorkspaceId),
+    Tab(WorkspaceId, TabId),
+}
+
+impl Owner {
+    fn resolve(scope: ContributionScope, origin: Origin) -> Option<Self> {
+        Some(match scope {
+            ContributionScope::Application => Self::Application,
+            ContributionScope::Window => Self::Window,
+            ContributionScope::Workspace => Self::Workspace(origin.workspace?),
+            ContributionScope::Tab => Self::Tab(origin.workspace?, origin.tab?),
+        })
+    }
+
+    fn exists(self, tree: &Tree) -> bool {
+        match self {
+            Self::Application | Self::Window => true,
+            Self::Workspace(workspace) => tree.workspace(workspace).is_some(),
+            Self::Tab(workspace, tab) => tree
+                .workspace(workspace)
+                .is_some_and(|workspace| workspace.tabs().any(|entry| entry.id == tab)),
+        }
+    }
+}
+
+pub(super) struct Registration {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub icon: IconName,
+    pub items: &'static [BarItem],
+    pub commands: &'static [Command],
+    scope: ContributionScope,
+    create: fn(Option<PathBuf>, &mut App) -> Rc<dyn Hosted>,
+}
+
+impl Registration {
+    #[allow(dead_code)] // The production feature set currently contains only workspace tools.
+    const fn of<T: Contribution>() -> Self {
+        Self {
+            key: T::KEY,
+            title: T::TITLE,
+            icon: T::ICON,
+            items: T::BAR_ITEMS,
+            commands: T::COMMANDS,
+            scope: T::SCOPE,
+            create: |root, cx| Rc::new(cx.new(|cx| T::new(root, cx))),
+        }
+    }
+}
+
+const CONTRIBUTIONS: &[Registration] = &[];
+
+pub(super) fn registrations() -> impl Iterator<Item = &'static Registration> {
+    CONTRIBUTIONS.iter()
+}
+
+trait Hosted {
+    fn status(&self, item: &str, cx: &App) -> BarStatus;
+    fn available(&self, command: &str, cx: &App) -> bool;
+    fn invoke(&self, command: &str, window: &mut Window, cx: &mut App);
+    fn observe(&self, cx: &mut Context<WorkspaceView>) -> Subscription;
+}
+
+impl<T: Contribution> Hosted for Entity<T> {
+    fn status(&self, item: &str, cx: &App) -> BarStatus {
+        self.read(cx).status(item, cx)
+    }
+
+    fn available(&self, command: &str, cx: &App) -> bool {
+        self.read(cx).available(command, cx)
+    }
+
+    fn invoke(&self, command: &str, window: &mut Window, cx: &mut App) {
+        self.update(cx, |state, cx| state.invoke(command, window, cx));
+    }
+
+    fn observe(&self, cx: &mut Context<WorkspaceView>) -> Subscription {
+        cx.observe(self, |_, _, cx| cx.notify())
+    }
+}
+
+type Key = (&'static str, Owner);
+type Instances = HashMap<Key, Rc<dyn Hosted>>;
+
+#[derive(Default)]
+struct SharedContributions(Instances);
+impl Global for SharedContributions {}
+
+#[derive(Default)]
+pub(super) struct Contributions {
+    window: Instances,
+    active: HashMap<Key, (Rc<dyn Hosted>, Subscription)>,
+}
+
+impl WorkspaceView {
+    fn contribution_allowed(&self, id: &str, owner: Owner, cx: &App) -> bool {
+        match owner {
+            Owner::Application | Owner::Window => crate::settings::current(cx)
+                .extensions
+                .0
+                .get(id)
+                .copied()
+                .unwrap_or(true),
+            Owner::Workspace(workspace) | Owner::Tab(workspace, _) => self
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.tree.workspace(workspace))
+                .is_some_and(|workspace| self.project_extension_enabled(workspace, id, cx)),
+        }
+    }
+
+    pub(crate) fn sync_contributions(&mut self, cx: &mut Context<Self>) {
+        if CONTRIBUTIONS.is_empty() {
+            return;
+        }
+        if !cx.has_global::<SharedContributions>() {
+            cx.set_global(SharedContributions::default());
+        }
+        if let Some(layout) = &self.layout {
+            cx.global_mut::<SharedContributions>()
+                .0
+                .retain(|(_, owner), _| owner.exists(&layout.tree));
+        }
+
+        let origin = self.origin();
+        let wanted = registrations()
+            .filter_map(|entry| {
+                let owner = Owner::resolve(entry.scope, origin)?;
+                self.contribution_allowed(entry.key, owner, cx)
+                    .then_some((entry, owner))
+            })
+            .collect::<Vec<_>>();
+        self.contributions.active.retain(|key, _| {
+            wanted
+                .iter()
+                .any(|(entry, owner)| *key == (entry.key, *owner))
+        });
+        for (entry, owner) in wanted {
+            let key = (entry.key, owner);
+            if self.contributions.active.contains_key(&key) {
+                continue;
+            }
+            let previous = if owner == Owner::Window {
+                self.contributions.window.get(&key)
+            } else {
+                cx.global::<SharedContributions>().0.get(&key)
+            };
+            let instance = previous.cloned().unwrap_or_else(|| {
+                let root = match owner {
+                    Owner::Workspace(_) | Owner::Tab(..) => {
+                        self.active().map(|workspace| workspace.root.clone())
+                    }
+                    Owner::Application | Owner::Window => None,
+                };
+                let instance = (entry.create)(root, cx);
+                if owner == Owner::Window {
+                    self.contributions.window.insert(key, instance.clone());
+                } else {
+                    cx.global_mut::<SharedContributions>()
+                        .0
+                        .insert(key, instance.clone());
+                }
+                instance
+            });
+            let subscription = instance.observe(cx);
+            self.contributions
+                .active
+                .insert(key, (instance, subscription));
+        }
+    }
+
+    pub(super) fn contribution_status(&self, key: &str, item: &str, cx: &App) -> Option<BarStatus> {
+        let (_, instance) = self.contribution(key, self.origin(), cx)?;
+        Some(instance.status(item, cx))
+    }
+
+    pub(super) fn contribution_commands<'a>(
+        &'a self,
+        origin: Origin,
+        cx: &'a App,
+    ) -> impl Iterator<Item = (&'static Registration, &'static Command)> + 'a {
+        registrations().flat_map(move |entry| {
+            self.contribution(entry.key, origin, cx)
+                .into_iter()
+                .flat_map(move |(_, state)| {
+                    entry
+                        .commands
+                        .iter()
+                        .filter(move |command| state.available(command.id, cx))
+                        .map(move |command| (entry, command))
+                })
+        })
+    }
+
+    pub(super) fn invoke_contribution(
+        &self,
+        key: &str,
+        id: &str,
+        origin: Origin,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some((entry, instance)) = self.contribution(key, origin, cx) else {
+            return;
+        };
+        if entry.commands.iter().any(|command| command.id == id) && instance.available(id, cx) {
+            instance.clone().invoke(id, window, cx);
+        }
+    }
+
+    fn contribution(
+        &self,
+        key: &str,
+        origin: Origin,
+        cx: &App,
+    ) -> Option<(&'static Registration, &Rc<dyn Hosted>)> {
+        let entry = registrations().find(|entry| entry.key == key)?;
+        let owner = Owner::resolve(entry.scope, origin)?;
+        if Owner::resolve(entry.scope, self.origin()) != Some(owner)
+            || !self.contribution_allowed(key, owner, cx)
+        {
+            return None;
+        }
+        let (instance, _) = self.contributions.active.get(&(entry.key, owner))?;
+        Some((entry, instance))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Origin, Owner, Registration};
+    use gpui_kit::{App, Context, TestAppContext, assets::IconName};
+    use std::path::PathBuf;
+    use tuty_extension::{
+        BarDisplay, BarItem, BarStatus, Command, Contribution, ContributionScope,
+    };
+    use tuty_protocol::{TabId, Tree, WorkspaceId};
+
+    struct PanelFixture;
+
+    impl Contribution for PanelFixture {
+        const KEY: &'static str = "fixture-panel";
+        const TITLE: &'static str = "Panel fixture";
+        const ICON: IconName = IconName::LayoutGrid;
+        const SCOPE: ContributionScope = ContributionScope::Tab;
+        const BAR_ITEMS: &'static [BarItem] = &[
+            BarItem {
+                id: "fixture-first",
+                label: "First",
+                icon: Self::ICON,
+                default_display: BarDisplay::Icon,
+                popover: None,
+                command: None,
+                read_status: None,
+            },
+            BarItem {
+                id: "fixture-second",
+                label: "Second",
+                icon: Self::ICON,
+                default_display: BarDisplay::Text,
+                popover: None,
+                command: None,
+                read_status: None,
+            },
+        ];
+
+        fn new(_: Option<PathBuf>, _: &mut Context<Self>) -> Self {
+            Self
+        }
+
+        fn status(&self, item: &str, _: &App) -> BarStatus {
+            BarStatus {
+                text: item.into(),
+                ..Default::default()
+            }
+        }
+    }
+
+    struct CommandFixture;
+
+    impl Contribution for CommandFixture {
+        const KEY: &'static str = "fixture-command";
+        const TITLE: &'static str = "Command fixture";
+        const ICON: IconName = IconName::Command;
+        const SCOPE: ContributionScope = ContributionScope::Application;
+        const COMMANDS: &'static [Command] = &[Command {
+            id: "execute",
+            title: "Execute",
+            shortcut: "",
+        }];
+
+        fn new(_: Option<PathBuf>, _: &mut Context<Self>) -> Self {
+            Self
+        }
+    }
+
+    #[gpui_kit::test]
+    fn native_registration_does_not_require_a_surface(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let panel = Registration::of::<PanelFixture>();
+            assert!(panel.commands.is_empty());
+            let instance = (panel.create)(None, cx);
+            for item in panel.items {
+                assert_eq!(instance.status(item.id, cx).text, item.id);
+            }
+
+            let command = Registration::of::<CommandFixture>();
+            assert!(command.items.is_empty());
+            assert!((command.create)(None, cx).available(command.commands[0].id, cx));
+        });
+    }
+
+    #[test]
+    fn scopes_resolve_to_distinct_owners() {
+        let workspace = WorkspaceId::new();
+        let tab = TabId::new();
+        let origin = Origin {
+            workspace: Some(workspace),
+            tab: Some(tab),
+            ..Origin::default()
+        };
+        assert_eq!(
+            Owner::resolve(ContributionScope::Application, origin),
+            Some(Owner::Application)
+        );
+        assert_eq!(
+            Owner::resolve(ContributionScope::Window, origin),
+            Some(Owner::Window)
+        );
+        assert_eq!(
+            Owner::resolve(ContributionScope::Workspace, origin),
+            Some(Owner::Workspace(workspace))
+        );
+        assert_eq!(
+            Owner::resolve(ContributionScope::Tab, origin),
+            Some(Owner::Tab(workspace, tab))
+        );
+        assert_eq!(
+            Owner::resolve(ContributionScope::Tab, Origin::workspace(workspace)),
+            None
+        );
+        assert!(!Owner::Workspace(workspace).exists(&Tree::default()));
+        assert!(!Owner::Tab(workspace, tab).exists(&Tree::default()));
+    }
+}
