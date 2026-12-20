@@ -29,6 +29,55 @@ fn oid(bytes: &[u8]) -> Result<String> {
     Ok(std::str::from_utf8(bytes)?.into())
 }
 
+/// Give each preview section its own component path. The UI displays the real
+/// Change path, which can occur twice when it has staged and unstaged edits.
+pub(super) fn preview_paths(patch: &str, change: &Change, key: usize) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(patch.len());
+    let mut part = 0;
+    let mut headers = false;
+    let mut name = String::new();
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            name = change.preview_path(key, part);
+            part += 1;
+            headers = true;
+            let _ = writeln!(output, "diff --git a/{name} b/{name}");
+            continue;
+        }
+        if line.starts_with("@@") {
+            headers = false;
+        }
+        if headers {
+            let replacement = if line.starts_with("--- ") && !line.starts_with("--- /dev/null") {
+                Some("--- a/")
+            } else if line.starts_with("+++ ") && !line.starts_with("+++ /dev/null") {
+                Some("+++ b/")
+            } else if line.starts_with("rename from ") {
+                Some("rename from ")
+            } else if line.starts_with("rename to ") {
+                Some("rename to ")
+            } else if line.starts_with("copy from ") {
+                Some("copy from ")
+            } else if line.starts_with("copy to ") {
+                Some("copy to ")
+            } else {
+                None
+            };
+            if let Some(prefix) = replacement {
+                let _ = writeln!(output, "{prefix}{name}");
+                continue;
+            }
+            if line.starts_with("Binary files ") {
+                let _ = writeln!(output, "Binary files a/{name} and b/{name} differ");
+                continue;
+            }
+        }
+        output.push_str(line);
+    }
+    output
+}
+
 pub(super) fn status(output: &[u8]) -> Result<(Head, Vec<Change>)> {
     let mut head = Head::default();
     let mut changes = vec![];
@@ -222,5 +271,30 @@ mod tests {
         assert_eq!(files[0].path.as_os_str().as_bytes(), b" :*\n\xff ");
         assert!(status(b"# branch.head main\0? ../outside\0").is_err());
         assert!(status(b"# branch.head main\x002 R.\0").is_err());
+    }
+
+    #[test]
+    fn preview_keys_keep_patch_lines_and_rename_status() {
+        use gpui_kit::component::diff::{DiffFile, DiffFileStatus};
+        let change = Change {
+            path: "renamed.rs".into(),
+            original: Some("old.rs".into()),
+            kind: 'R',
+            index: None,
+            area: Area::Index,
+        };
+        let patch = "diff --git a/old.rs b/renamed.rs\nsimilarity index 50%\nrename from old.rs\nrename to renamed.rs\n--- a/old.rs\n+++ b/renamed.rs\n@@ -1 +1 @@\n--- text\n+++ text\n";
+        let first = DiffFile::parse(&preview_paths(patch, &change, 2)).unwrap();
+        let second = DiffFile::parse(&preview_paths(patch, &change, 3)).unwrap();
+        assert_eq!(first[0].status(), DiffFileStatus::Renamed);
+        assert_ne!(first[0].path(), second[0].path());
+        assert_eq!(first[0].path().as_str(), "file-2-0.rs");
+        assert_eq!(
+            first[0]
+                .source_lines()
+                .map(|(_, line)| line.as_str())
+                .collect::<Vec<_>>(),
+            ["-- text", "++ text"]
+        );
     }
 }

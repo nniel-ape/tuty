@@ -98,7 +98,11 @@ pub(super) fn observe(cx: &mut Context<Git>) {
             refresh |= watcher.as_ref().is_some_and(Changes::take_changed);
             if refresh {
                 let _ = view.update(cx, |view, cx| {
-                    if view.shown && view.pending.is_none() && !view.writing(cx) {
+                    if view.shown
+                        && view.pending.is_none()
+                        && view.navigation.is_none()
+                        && !view.writing(cx)
+                    {
                         refresh = false;
                         view.refresh(cx);
                     }

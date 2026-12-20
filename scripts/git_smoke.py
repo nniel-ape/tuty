@@ -180,7 +180,7 @@ def native_write_workflow(root, wire, window):
           and not shown("git-loading"))
     command("click id:git-file-1")
     until(lambda: any("50,000 lines" in row["label"] for row in shown("git-error")))
-    assert not shown("git-diff")
+    assert shown("git-diff")
 
     status_gate = root / "status"
     status_waiting = root / "status.waiting"
@@ -341,6 +341,115 @@ exit {exit_code}
     print("Normal quit waited for the accepted commit and released the lease after it finished.")
 
 
+def continuous_viewport_workflow(root, wire, window):
+    command = window.command
+
+    def shown(name):
+        return command(f"find id:{name}")["elements"]
+
+    def sources():
+        return command("find id:source within=git-diff")["elements"]
+
+    def open_git(project):
+        wire.request("layout", {"action": "create_workspace", "root": str(project)})
+        def terminal_id():
+            state = wire.request("tree", {"revision": None})["value"]
+            return next((surface["id"] for surface in state["surfaces"]
+                         if surface.get("session") and Path(surface["directory"]).resolve() == project.resolve()), None)
+
+        terminal = until(terminal_id)
+        until(lambda: shown(f"pane-{terminal}") and shown("terminal") and not shown("switching-terminal"))
+        command("key cmd-alt-g")
+        until(lambda: shown("git-diff") and not shown("git-loading"))
+
+    def repository(name):
+        project = root / name
+        project.mkdir()
+        setup(project)
+        git(project, "commit", "--allow-empty", "-qm", "Initial")
+        return project
+
+    project = repository("Continuous")
+    command("resize 1000 700")
+    for path in ("a.txt", "b.txt"):
+        (project / path).write_text("".join(f"{path} selectedword line {n:03}\n" for n in range(180)))
+    open_git(project)
+    command("click id:git-file-0")
+    line = until(lambda: next((row for row in sources()
+                               if row["value"] == "a.txt selectedword line 003"), None))["bounds"]
+    x, y = round(line["x"] + 54), round(line["y"] + line["height"] / 2)
+
+    def line_image(name):
+        command("frame 3")
+        screenshot = root / f"{name}.png"
+        cropped = root / f"{name}-line.png"
+        command(f"screenshot {screenshot}")
+        # Compare the actual selected source line, excluding changing toolbar controls.
+        scale = int.from_bytes(screenshot.read_bytes()[16:20], "big") / 1000
+        subprocess.run(["sips", "-c", str(round(26 * scale)), str(round(145 * scale)), "--cropOffset",
+                        str(round((line["y"] - 3) * scale)), str(round((line["x"] + 38) * scale)),
+                        str(screenshot), "--out", str(cropped)],
+                       check=True, stdout=subprocess.DEVNULL)
+        return cropped.read_bytes()
+
+    command(f"move {x} {y}")
+    unselected = line_image("unselected")
+    command(f"drag {x} {y} to {x + 86} {y} duration=200")
+    command(f"move {x} {y}")
+    selected = line_image("selected")
+    assert selected != unselected
+    (project / "b.txt").write_text("changed neighboring patch\n" * 180)
+    command("key cmd-r")
+    until(lambda: not shown("git-loading"))
+    assert line_image("after-neighbor") == selected
+
+    # Reveal the scrollbar and explicitly select A again before dragging it.
+    command("scroll 530 350 0 -3 line")
+    command("click id:git-file-0")
+    bounds = shown("git-diff")[0]["bounds"]
+    x = round(bounds["x"] + bounds["width"] - 8)
+    start = round(bounds["y"] + 14)
+    end = round(bounds["y"] + bounds["height"] * 0.71)
+    command(f"move {x} {start}")
+    command(f"drag {x} {start} to {x} {end} duration=400")
+    until(lambda: any(row["label"] == "b.txt" for row in shown("git-path")))
+    command("key cmd-enter")
+    until(lambda: any(row["focused"] and row["label"] == "b.txt" for row in
+                      command("find role:multilinetextinput within=project-editor")["elements"]))
+
+    git(project, "add", "a.txt", "b.txt")
+    command("key cmd-alt-g")
+    until(lambda: any(row["label"] == "Staged · a.txt" for row in shown("git-file-0"))
+          and not shown("git-loading"))
+    command("click id:git-file-0")
+    line = until(lambda: next((row for row in sources()
+                               if row["value"] == "a.txt selectedword line 003"), None))["bounds"]
+    x, y = round(line["x"] + 54), round(line["y"] + line["height"] / 2)
+    command(f"drag {x} {y} to {x + 86} {y} duration=200")
+    git(project, "commit", "-qm", "Commit one indexed file", "--", "a.txt")
+    until(lambda: any(row["label"] == "b.txt" for row in shown("git-path"))
+          and not shown("git-loading"))
+    assert any(row["value"] == "changed neighboring patch" for row in sources())
+    assert all(not (row["value"] or "").startswith("a.txt") for row in sources())
+    assert git(project, "diff", "--cached", "--name-only") == "b.txt"
+    command("click id:git-unstage")
+    until(lambda: git(project, "diff", "--cached", "--name-only") == "")
+
+    compact = repository("Compact")
+    for index in range(5):
+        (compact / f"{index}.txt").touch()
+    (compact / "large.txt").write_text("extra visible patch\n" * 200)
+    command("resize 1000 940")
+    open_git(compact)
+    until(lambda: any(row["value"] == "extra visible patch" for row in sources()))
+    command("wait 1000")  # Observe another filesystem refresh interval.
+    assert not shown("git-loading")
+    assert shown("git-path")[0]["label"] == "0.txt"
+    assert any(row["value"] == "extra visible patch" for row in sources())
+    command("resize 1000 700")
+    print("Diff kept a text selection, followed scrollbar dragging, and loaded a distant visible section.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -397,12 +506,24 @@ def main():
         def shown(element):
             return command("find id:" + element)["elements"]
 
+        def selected(element):
+            return any(row["selected"] for row in shown(element))
+
         def inputs():
             return command("find role:multilinetextinput within=project-editor")["elements"]
 
         def screenshot(name):
             command("frame 3")
             command(f"screenshot {root / name}.png")
+
+        def diff_headers(label):
+            return command(f'find label:"{label}" within=git-diff')["elements"]
+
+        def staged_line_coordinates(fraction):
+            header = until(lambda: diff_headers("Staged · src/hello.rs"))[0]["bounds"]
+            bounds = shown("git-diff")[0]["bounds"]
+            return (round(bounds["x"] + bounds["width"] * fraction),
+                    round(header["y"] + header["height"] + 57))
 
         until(lambda: shown("terminal"))
         if args.lazygit:
@@ -436,6 +557,14 @@ def main():
         assert not shown("git-error")
         assert shown("git-path")[0]["label"] == "src/hello.rs"
         screenshot("unstaged")
+        command("move 530 350")
+        command("scroll 530 350 0 -18 line")
+        until(lambda: shown("git-path")[0]["label"] == "todo.md")
+        assert diff_headers("Unstaged · todo.md")
+        command("scroll 530 350 0 -160 line")
+        until(lambda: diff_headers("Staged · src/hello.rs"))
+        print("Scrolled from one file into the next and reached the staged section without clicking.")
+        command("click id:git-file-0")
         command("resize 540 630")
         command("frame 3")
         command("click id:history")
@@ -457,11 +586,27 @@ def main():
         assert "The first revision." in shown("git-message-1")[0]["label"]
         assert shown("git-path")[0]["label"] == "README.md"
         command("key cmd-r")
-        until(lambda: shown("git-commit-1")[0]["selected"] and not shown("git-loading"))
+        until(lambda: selected("git-commit-1") and not shown("git-loading"))
+        command("key cmd-alt-y")
+        until(lambda: not shown("git-commit-1") and not shown("git-loading"))
+        command("key cmd-alt-y")
+        until(lambda: selected("git-commit-1") and not shown("git-loading"))
+        assert shown("git-path")[0]["label"] == "README.md"
+        command("key cmd-enter")
+        until(lambda: any(e["focused"] and e["label"] == "README.md" for e in inputs()))
+        command("key cmd-alt-g")
+        until(lambda: selected("git-commit-1") and not shown("git-loading"))
         command("key alt-up")
         until(lambda: shown("git-message-0") and shown("git-diff") and not shown("git-loading"))
+        inserted = project / "00-before-src"
+        inserted.write_text("external change while browsing history\n")
+        command("key cmd-r")
+        until(lambda: shown("git-message-0") and not shown("git-loading"))
         command("key cmd-alt-y")
-        until(lambda: not shown("git-commit-0") and shown("git-file-2") and not shown("git-loading"))
+        until(lambda: not shown("git-commit-0") and shown("git-file-3") and not shown("git-loading"))
+        assert shown("git-path")[0]["label"] == "src/hello.rs"
+        inserted.unlink()
+        until(lambda: not shown("git-file-3") and not shown("git-loading"))
         print("Browsed two commits and their patches, refreshed the selection and returned to changes.")
         command("key down")
         until(lambda: shown("git-path")[0]["label"] == "todo.md" and shown("git-diff"))
@@ -490,9 +635,7 @@ def main():
         screenshot("staged")
         command("key cmd-shift-d")
         screenshot("split")
-        bounds = shown("git-diff")[0]["bounds"]
-        x = round(bounds["x"] + bounds["width"] * .68)
-        y = round(bounds["y"] + 54)
+        x, y = staged_line_coordinates(.68)
         command(f"click {x} {y} mods=cmd")
 
         until(lambda: shown("project-editor") and any(e["focused"] and e["value"] == working for e in inputs()))
@@ -577,9 +720,9 @@ def main():
         until(lambda: shown("terminal") and shown("split-divider") and shown("git-diff") and not shown("git-loading"))
         # A deferred Git line lookup must not open another surface after the
         # user has resumed work in the other half of the split.
-        bounds = shown("git-diff")[0]["bounds"]
+        x, y = staged_line_coordinates(.73)
         (root / "location").touch()
-        command(f'click {round(bounds["x"] + bounds["width"] * .73)} {round(bounds["y"] + 54)} mods=cmd')
+        command(f'click {x} {y} mods=cmd')
         until((root / "location.waiting").exists)
         command("click id:terminal")
         until(lambda: tree()["tree"]["workspaces"][0]["tabs"][0]["focus"] == terminal["surface"])
@@ -613,8 +756,17 @@ def main():
         x, y = round(bounds["x"] + 98), round(bounds["y"] + 98)
         command(f"scroll {x} {y} 0 -18 line")
         screenshot("conflict-scrolled")
+        # Use a rendered source line. The pinned file header changes the
+        # position of the code relative to the diff pane.
+        def conflict_line():
+            lines = command("find id:source within=git-diff")["elements"]
+            return next((row for row in lines if row["value"] == "ours line 25"
+                         and row["bounds"]["y"] > bounds["y"] + 40), None)
+
         locations = []
         for attempt in range(2):
+            line = until(conflict_line)["bounds"]
+            x, y = round(line["x"] + 10), round(line["y"] + line["height"] / 2)
             command(f"click {x} {y} mods=cmd")
             until(lambda: any(e["focused"] and e["value"] == conflict.read_text() for e in inputs()))
             command("type delay=2 MARKER")
@@ -635,6 +787,7 @@ def main():
         assert any(s["session"] == terminal["session"]["id"] for s in tree()["surfaces"])
         print("Git and Editor kept separate surfaces and returned to the same shell.")
         assert not regressions, regressions
+        continuous_viewport_workflow(root, wire, window)
         native_write_workflow(root, wire, window)
     except Exception:
         if window and window.process.poll() is None:

@@ -1,5 +1,6 @@
 //! Native Git extension. Views own browsing state and commit drafts.
 pub mod repository;
+mod sections;
 mod view;
 mod worker;
 mod writes;
@@ -16,7 +17,7 @@ use gpui_kit::{
 };
 use repository::{Area, Change, Details, History, Repository};
 use std::{env, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
-use tuty_extension::{Command, Event, Extension, Intent};
+use tuty_extension::{Command, Event, Extension, FileLocation, Intent};
 use worker::Worker;
 
 // Both the viewer and the terminal tool must discover Git state from the
@@ -50,13 +51,24 @@ enum Request {
     Refresh,
     Details,
     Patch,
-    Location,
 }
 
 struct Log {
     history: History,
     selected: usize,
     details: Option<Details>,
+}
+
+#[derive(Default)]
+struct Browse {
+    repo: Option<Arc<Repository>>,
+    log: Option<Log>,
+    rows: Vec<Row>,
+    selected: Option<usize>,
+    files: UniformListScrollHandle,
+    diff: Option<Entity<DiffState>>,
+    sections: sections::Sections,
+    sidebar: Option<bool>,
 }
 
 enum Row {
@@ -102,6 +114,7 @@ pub struct Git {
     focus: FocusHandle,
     worker: Option<Worker>,
     pending: Option<(Request, Task<()>)>,
+    navigation: Option<Task<()>>,
     repo: Option<Arc<Repository>>,
     draft: Option<Entity<InputState>>,
     write_feedback: Option<(bool, String)>,
@@ -109,11 +122,13 @@ pub struct Git {
     shown: bool,
     lazygit: Option<String>,
     log: Option<Log>,
+    other_browse: Browse,
     commits: UniformListScrollHandle,
     rows: Vec<Row>,
     selected: Option<usize>,
     files: UniformListScrollHandle,
     diff: Option<Entity<DiffState>>,
+    sections: sections::Sections,
     stage: Option<repository::Stage>,
     mode: DiffMode,
     full: bool,
@@ -205,8 +220,7 @@ impl Extension for Git {
     fn new(project: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         cx.on_focus_out(&focus, window, |view, _, _, cx| {
-            if view.loading(Request::Location) {
-                view.pending = None;
+            if view.navigation.take().is_some() {
                 cx.notify();
             }
         })
@@ -216,6 +230,7 @@ impl Extension for Git {
             focus,
             worker: None,
             pending: None,
+            navigation: None,
             repo: None,
             draft: None,
             write_feedback: None,
@@ -223,11 +238,13 @@ impl Extension for Git {
             shown: true,
             lazygit: None,
             log: None,
+            other_browse: Browse::default(),
             commits: UniformListScrollHandle::new(),
             rows: vec![],
             selected: None,
             files: UniformListScrollHandle::new(),
             diff: None,
+            sections: sections::Sections::default(),
             stage: None,
             mode: DiffMode::Unified,
             full: false,
@@ -248,6 +265,7 @@ impl Extension for Git {
         } else {
             // A late line lookup must not move focus after the user leaves.
             self.pending = None;
+            self.navigation = None;
         }
     }
 
@@ -261,9 +279,16 @@ impl Extension for Git {
             "next" | "previous" | "mode" => self.diff.is_some(),
             "open" => {
                 !self.loading(Request::Refresh)
-                    && self
-                        .current()
-                        .is_some_and(|c| !matches!(c.area, Area::Commit(_)) && c.kind != 'D')
+                    && self.current().is_some_and(|change| {
+                        if matches!(change.area, Area::Commit(_)) {
+                            self.selected
+                                .and_then(|index| self.sections.entries.get(index))
+                                .and_then(|section| section.preview.as_ref())
+                                .is_some_and(|preview| preview.working_file)
+                        } else {
+                            change.kind != 'D'
+                        }
+                    })
             }
             _ => false,
         }
@@ -280,8 +305,7 @@ impl Extension for Git {
             }
             "history" => {
                 self.focus.focus(window, cx);
-                self.sidebar = self.log.is_none().then_some(true);
-                self.refresh_list(self.log.is_none().then_some(200), cx);
+                self.switch_browse(cx);
             }
             "lazygit" => {
                 if let Some(program) = &self.lazygit {
@@ -319,6 +343,7 @@ impl Extension for Git {
                 }
             }
             "next" | "previous" => {
+                self.sections.follow_scroll = true;
                 if let Some(state) = &self.diff {
                     state.update(cx, |state, cx| {
                         if id == "next" {
@@ -336,6 +361,38 @@ impl Extension for Git {
 }
 
 impl Git {
+    fn switch_browse(&mut self, cx: &mut Context<Self>) {
+        self.navigation = None;
+        let show_history = self.log.is_none();
+        let previous = std::mem::take(&mut self.other_browse);
+        self.other_browse = Browse {
+            repo: std::mem::replace(&mut self.repo, previous.repo),
+            log: std::mem::replace(&mut self.log, previous.log),
+            rows: std::mem::replace(&mut self.rows, previous.rows),
+            selected: std::mem::replace(&mut self.selected, previous.selected),
+            files: std::mem::replace(&mut self.files, previous.files),
+            diff: std::mem::replace(&mut self.diff, previous.diff),
+            sections: std::mem::replace(&mut self.sections, previous.sections),
+            sidebar: std::mem::replace(&mut self.sidebar, previous.sidebar),
+        };
+        if show_history && self.log.is_none() {
+            self.sidebar = Some(true);
+            self.log = Some(Log {
+                history: History {
+                    commits: vec![],
+                    more: false,
+                },
+                selected: 0,
+                details: None,
+            });
+        }
+        self.stage = None;
+        if let Some(diff) = &self.diff {
+            diff.update(cx, |state, cx| state.set_mode(self.mode, cx));
+        }
+        self.refresh(cx);
+    }
+
     fn show_files(&self) -> bool {
         self.sidebar
             .unwrap_or(self.width >= 590. || self.selected.is_none())
@@ -471,25 +528,18 @@ impl Git {
                             .unwrap_or(0)
                             .min(repo.changes.len().saturating_sub(1))
                     });
-                if view
-                    .current()
-                    .zip(repo.changes.get(selected))
-                    .is_some_and(|(a, b)| a.path == b.path && a.area == b.area)
-                {
-                    view.selected = Some(selected);
-                } else {
-                    view.diff = None;
-                }
                 view.log = None;
                 view.rows = files;
                 view.repo = Some(repo);
-                view.select(selected, cx);
+                view.set_file_selection(selected);
+                view.load_patch(cx);
             },
             cx,
         );
     }
 
     fn select_commit(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.navigation = None;
         let (Some(repo), Some(log)) = (self.repo.clone(), &mut self.log) else {
             return;
         };
@@ -521,96 +571,91 @@ impl Git {
     }
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.selected != Some(index) {
-            self.diff = None;
-        }
-        self.selected = self.changes().get(index).map(|_| index);
-        if let Some(row) = self
-            .rows
-            .iter()
-            .position(|r| matches!(r, Row::Change(i) if *i == index))
-        {
-            self.files.scroll_to_item(row, ScrollStrategy::Nearest);
-        }
-        self.load_patch(cx);
-    }
-
-    fn load_patch(&mut self, cx: &mut Context<Self>) {
-        self.stage = None;
-        // The refresh callback selects the next file with the latest display
-        // settings. Do not supersede it with a patch for the previous list.
+        self.navigation = None;
+        self.set_file_selection(index);
         if self.loading(Request::Refresh) {
+            self.sections.jump_on_refresh = true;
             cx.notify();
             return;
         }
-        let (Some(repo), Some(change)) = (self.repo.clone(), self.current().cloned()) else {
-            self.diff = None;
+        self.sync_sections(true, cx);
+        self.update_section_actions();
+        self.load_sections(false, cx);
+        cx.notify();
+    }
+
+    fn load_patch(&mut self, cx: &mut Context<Self>) {
+        if self.loading(Request::Refresh) || self.loading(Request::Details) {
+            cx.notify();
             return;
-        };
-        // Refresh in place. Comparing source positions and text on the worker
-        // avoids a jump to the top (or losing a selection) on every reveal.
-        let full = self.full;
-        let previous = self
-            .diff
-            .as_ref()
-            .filter(|state| state.read(cx).context_lines().is_none() == full)
-            .map(|state| state.read(cx).files().to_vec());
-        self.request(
-            Request::Patch,
-            async move {
-                let stage = if change.area == Area::Worktree {
-                    repo.prepare_stage(&change).await.ok()
-                } else {
-                    None
-                };
-                let preview = repo.patch(&change, full).await;
-                if let Some(stage) = &stage {
-                    repo.verify_stage(stage).await?;
-                }
-                let preview = preview.map(|files| {
-                    let same = previous.is_some_and(|old| same_patch(&old, &files));
-                    (files, same)
-                });
-                Ok((preview, stage))
-            },
-            |view, (preview, stage), cx| {
-                view.stage = stage;
-                match preview {
-                    Err(error) => {
-                        view.diff = None;
-                        view.error = Some(format!("{error:#}"));
-                    }
-                    Ok((files, _)) if files.is_empty() => view.diff = None,
-                    Ok((files, false)) => {
-                        view.diff = Some(cx.new(|cx| {
-                            DiffState::new(files, cx)
-                                .with_mode(view.mode)
-                                .with_context_lines(if view.full { None } else { Some(6) })
-                        }));
-                    }
-                    Ok((_, true)) => {}
-                }
-            },
-            cx,
-        );
+        }
+        let jump = std::mem::take(&mut self.sections.jump_on_refresh);
+        self.sync_sections(jump, cx);
+        self.stage = None;
+        for section in &mut self.sections.entries {
+            section.fresh = false;
+        }
+        self.load_sections(true, cx);
     }
 
     fn open(&mut self, at: Option<(DiffSide, usize)>, cx: &mut Context<Self>) {
-        let (Some(repo), Some(change)) = (self.repo.clone(), self.current().cloned()) else {
+        if let Some(index) = self.selected {
+            self.open_file(index, at, cx);
+        }
+    }
+
+    fn open_file(&mut self, index: usize, at: Option<(DiffSide, usize)>, cx: &mut Context<Self>) {
+        let (Some(repo), Some(change)) = (self.repo.clone(), self.changes().get(index).cloned())
+        else {
             return;
         };
-        if !self.available("open", cx) {
+        if matches!(change.area, Area::Commit(_)) {
+            if at.is_none() {
+                let path = repo.root.join(&change.path);
+                self.lookup_location(
+                    async move {
+                        anyhow::ensure!(
+                            path.is_file(),
+                            "There is no working file at {}",
+                            path.display()
+                        );
+                        Ok(path.into())
+                    },
+                    cx,
+                );
+            }
+            return;
+        }
+        if change.kind == 'D' {
             return;
         }
         if let Some((side, line)) = at {
-            self.request(
-                Request::Location,
-                async move { repo.location(&change, side, line).await },
-                |_, location, cx| cx.emit(Event::Open(location)),
-                cx,
-            );
+            self.lookup_location(async move { repo.location(&change, side, line).await }, cx);
         } else {
+            self.navigation = None;
             cx.emit(Event::Open(repo.root.join(&change.path).into()));
         }
+    }
+
+    fn lookup_location(
+        &mut self,
+        work: impl Future<Output = Result<FileLocation>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(worker) = self.worker.clone() else {
+            return;
+        };
+        self.navigation = Some(cx.spawn(async move |view, cx| {
+            let result = worker.run(work).await;
+            let _ = view.update(cx, |view, cx| {
+                view.navigation = None;
+                match result {
+                    Ok(location) => cx.emit(Event::Open(location)),
+                    Err(error) => view.error = Some(format!("{error:#}")),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 }

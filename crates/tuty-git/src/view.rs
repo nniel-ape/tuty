@@ -9,6 +9,9 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         diff::{Diff, DiffHoverHighlight, DiffMode},
         input::Input,
+        menu::{ContextMenuExt, PopupMenuItem},
+        scroll::Scrollbar,
+        tooltip::Tooltip,
     },
     prelude::FluentBuilder,
     *,
@@ -119,7 +122,7 @@ impl Git {
                 })
             })
             .child(div().flex_1())
-            .when(self.pending.is_some(), |d| {
+            .when(self.pending.is_some() || self.navigation.is_some(), |d| {
                 d.child(
                     div()
                         .id("git-loading")
@@ -283,14 +286,12 @@ impl Git {
                         })
                         .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
                             view.focus.focus(window, cx);
-                            if !view.loading(Request::Refresh) {
-                                view.select(index, cx);
-                                if view.width < 590. {
-                                    view.sidebar = Some(false);
-                                }
-                                if event.click_count() == 2 {
-                                    view.open(None, cx);
-                                }
+                            view.select(index, cx);
+                            if view.width < 590. {
+                                view.sidebar = Some(false);
+                            }
+                            if event.click_count() == 2 {
+                                view.open(None, cx);
                             }
                         }))
                         .into_any_element(),
@@ -463,27 +464,40 @@ impl Git {
                     .truncate()
                     .child(title),
             )
-            .when_some(self.diff.as_ref(), |d, state| {
-                let files = state.read(cx).files();
-                let adds = files.iter().map(|file| file.additions()).sum::<usize>();
-                let deletes = files.iter().map(|file| file.deletions()).sum::<usize>();
-                d.when(wide && adds != 0, |d| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.success)
-                            .child(format!("+{adds}")),
-                    )
-                })
-                .when(wide && deletes != 0, |d| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.danger)
-                            .child(format!("−{deletes}")),
-                    )
-                })
+            .when_some(self.current(), |d, change| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(group(&change.area)),
+                )
             })
+            .when_some(
+                self.selected
+                    .and_then(|index| self.sections.entries.get(index))
+                    .and_then(|section| section.preview.as_ref()),
+                |d, preview| {
+                    let files = &preview.files;
+                    let adds = files.iter().map(|file| file.additions()).sum::<usize>();
+                    let deletes = files.iter().map(|file| file.deletions()).sum::<usize>();
+                    d.when(wide && adds != 0, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.success)
+                                .child(format!("+{adds}")),
+                        )
+                    })
+                    .when(wide && deletes != 0, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(format!("−{deletes}")),
+                        )
+                    })
+                },
+            )
             .when(wide, |d| {
                 d.child(self.button("previous", IconName::ChevronUp, "Previous change  ⇧F7", cx))
                     .child(self.button("next", IconName::ChevronDown, "Next change  F7", cx))
@@ -518,7 +532,16 @@ impl Git {
                 self.button("mode", IconName::Columns2, "Split diff  ⇧⌘D", cx)
                     .selected(split),
             )
-            .child(self.button("open", IconName::ExternalLink, "Open in editor  ⌘↩", cx))
+            .child(self.button(
+                "open",
+                IconName::ExternalLink,
+                if self.log.is_some() {
+                    "Open working file  ⌘↩"
+                } else {
+                    "Open in editor  ⌘↩"
+                },
+                cx,
+            ))
     }
 
     fn patch(&self, cx: &Context<Self>) -> Div {
@@ -586,21 +609,112 @@ impl Git {
                 cx,
             ));
         };
-        let mut element = Diff::new(diff)
+        let git = cx.weak_entity();
+        let line_target = git.clone();
+        let notices = git.clone();
+        let element = Diff::new(diff)
             .size_full()
-            .header_visible(false)
             .soft_wrap(self.wrap)
-            .hover_highlight(DiffHoverHighlight::LineNumber);
-        if self.available("open", cx) {
-            let git = cx.weak_entity();
-            element = element.on_line_click(move |position, event, _, cx| {
+            .hover_highlight(DiffHoverHighlight::LineNumber)
+            .on_line_click(move |position, event, _, cx| {
                 if event.modifiers().platform || event.click_count() == 2 {
-                    let _ = git.update(cx, |view, cx| {
-                        view.open(Some((position.side(), position.line())), cx)
+                    let _ = line_target.update(cx, |view, cx| {
+                        if let Some(index) = view.sections.index(position.path().as_str()) {
+                            view.open_file(index, Some((position.side(), position.line())), cx);
+                        }
                     });
                 }
+            })
+            .notice(move |document, _, cx| {
+                let entity = notices.upgrade()?;
+                let view = entity.read(cx);
+                let section = view
+                    .sections
+                    .entries
+                    .get(view.sections.index(document.path().as_str())?)?;
+                match &section.preview {
+                    None => Some(note("Loading diff…", cx)),
+                    Some(preview) if preview.files.is_empty() => Some(note(
+                        preview
+                            .error
+                            .as_deref()
+                            .unwrap_or("No changes in this file")
+                            .to_owned(),
+                        cx,
+                    )),
+                    _ => None,
+                }
+            })
+            .render_header(move |document, _, cx| {
+                let Some(entity) = git.upgrade() else {
+                    return div().into_any_element();
+                };
+                let view = entity.read(cx);
+                let Some(index) = view.sections.index(document.path().as_str()) else {
+                    return div().into_any_element();
+                };
+                let section = &view.sections.entries[index];
+                let key = section.key;
+                let title = section.change.original.as_ref().map_or_else(
+                    || section.change.path.display().to_string(),
+                    |old| format!("{} → {}", old.display(), section.change.path.display()),
+                );
+                let area = group(&section.change.area);
+                let absolute = view
+                    .repo
+                    .as_ref()
+                    .map(|repo| repo.root.join(&section.change.path))
+                    .unwrap_or_else(|| section.change.path.clone())
+                    .display()
+                    .to_string();
+                let copy = absolute.clone();
+                let conflict = section.change.area == Area::Conflict;
+                let label = format!("{area} · {title}");
+                let git = git.clone();
+                let id = ("git-section", key);
+                div()
+                    .on_children_prepainted(move |children, window, cx| {
+                        if let Some(bounds) = children.first() {
+                            let viewport = window.content_mask().bounds;
+                            if bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom()
+                            {
+                                let offset = bounds.top() - viewport.top();
+                                let first = offset >= px(0.) && offset < px(18.);
+                                // The header occupies at least one row at this size.
+                                let capacity =
+                                    (f32::from(viewport.size.height) / 24.).ceil() as usize;
+                                let git = git.clone();
+                                window.defer(cx, move |_, cx| {
+                                    let _ = git.update(cx, |view, cx| {
+                                        view.visible_section(key, first, capacity, cx)
+                                    });
+                                });
+                            }
+                        }
+                    })
+                    .id(id)
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(label)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .tooltip(move |window, cx| Tooltip::new(absolute.clone()).build(window, cx))
+                    .context_menu(move |menu, _, _| {
+                        let copy = copy.clone();
+                        menu.item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                        }))
+                    })
+                    .child(div().text_xs().flex_shrink_0().child(area))
+                    .child(div().text_sm().truncate().child(title))
+                    .when(conflict, |d| {
+                        d.child(div().text_xs().truncate().child("Resolution preview only"))
+                    })
+                    .into_any_element()
             });
-        }
+        let git = cx.weak_entity();
         pane = pane.child(
             div()
                 .id("git-diff")
@@ -610,8 +724,30 @@ impl Git {
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
+                .relative()
                 .overflow_hidden()
-                .child(element),
+                .child(element)
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            // The Kit consumes scrollbar presses in bubble phase.
+                            // Observe the press in capture without taking the pointer.
+                            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                                if phase.capture()
+                                    && event.button == MouseButton::Left
+                                    && bounds.contains(&event.position)
+                                    && event.position.x >= bounds.right() - Scrollbar::width()
+                                {
+                                    let _ = git
+                                        .update(cx, |view, _| view.sections.follow_scroll = true);
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                ),
         );
         pane
     }
@@ -790,6 +926,7 @@ impl Render for Git {
                         ))
                         .when(
                             self.width > 570.
+                                && self.log.is_none()
                                 && self.available("open", cx)
                                 && self.diff.as_ref().is_some_and(|state| {
                                     state

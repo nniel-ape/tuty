@@ -25,7 +25,7 @@ pub struct Head {
     pub behind: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Area {
     Conflict,
     Worktree,
@@ -43,6 +43,16 @@ pub struct Change {
 }
 
 impl Change {
+    pub(crate) fn preview_path(&self, key: usize, part: usize) -> String {
+        let extension = self
+            .path
+            .extension()
+            .and_then(OsStr::to_str)
+            .filter(|ext| ext.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+            .unwrap_or("txt");
+        format!("file-{key}-{part}.{extension}")
+    }
+
     fn paths(&self, args: &mut Vec<OsString>) {
         args.push("--".into());
         if let Some(old) = &self.original
@@ -250,6 +260,15 @@ impl Repository {
     /// Prepare a single native diff off the foreground thread. Isolating
     /// patches keeps large repositories and binary changes navigable.
     pub async fn patch(&self, file: &Change, full: bool) -> Result<Vec<DiffFile>> {
+        self.patch_with_key(file, full, None).await
+    }
+
+    pub(crate) async fn patch_with_key(
+        &self,
+        file: &Change,
+        full: bool,
+        key: Option<usize>,
+    ) -> Result<Vec<DiffFile>> {
         let mut args: Vec<OsString> = vec![];
         let mut mode = Mode::Read;
         match &file.area {
@@ -274,7 +293,7 @@ impl Repository {
                 mode = Mode::Untracked;
             }
             Area::Worktree => args.push("diff".into()),
-            Area::Conflict => return self.conflict(file),
+            Area::Conflict => return self.conflict(file, key),
         }
         args.extend(
             [
@@ -314,10 +333,14 @@ impl Repository {
             "This diff exceeds 50,000 lines. Select a smaller change."
         );
         let text = String::from_utf8_lossy(&bytes);
-        DiffFile::parse(&text).context("Read Git patch")
+        if let Some(key) = key {
+            DiffFile::parse(&parse::preview_paths(&text, file, key)).context("Read Git patch")
+        } else {
+            DiffFile::parse(&text).context("Read Git patch")
+        }
     }
 
-    fn conflict(&self, file: &Change) -> Result<Vec<DiffFile>> {
+    fn conflict(&self, file: &Change, key: Option<usize>) -> Result<Vec<DiffFile>> {
         let path = self.root.join(&file.path);
         ensure!(
             path.symlink_metadata()?.is_file(),
@@ -332,7 +355,8 @@ impl Repository {
             "Conflict is binary or too large"
         );
         Ok(vec![DiffFile::parse_conflicts(
-            file.path.to_string_lossy().into_owned(),
+            key.map(|key| file.preview_path(key, 0))
+                .unwrap_or_else(|| file.path.to_string_lossy().into_owned()),
             &text,
         )?])
     }
