@@ -51,9 +51,11 @@ The editor uses the native GPUI Kit 1.0.0 component (Apache-2.0) on the same GPU
 | Task | Control |
 | --- | --- |
 | Refresh from disk | **⌘R**. The view also refreshes on reveal and for external changes while visible, retaining the viewport for an unchanged patch |
-| Browse changes | **⌘B** toggles the file list. Up and Down move the selection. **F7** and **⇧F7** navigate changes |
+| Browse changes | Scroll through one diff with file headers for Conflicts, Unstaged and Staged. **⌘B** toggles the file list. Clicking a file or using Up and Down jumps to its section. **F7** and **⇧F7** navigate changes |
 | Switch between unified and split views | **⇧⌘D**. Use the diff toolbar for full context or line wrapping |
 | Open the working file | **⌘Enter** opens the file. Command-click or double-click a line to jump there. For staged changes, Tuty maps the selected line through any unstaged edits |
+
+History shows a continuous diff for the selected commit. Switching between Changes and History keeps the selection and viewport in each. The file header's context menu copies its full working path. In History, **Open working file** opens the current version when it exists.
 
 In **Changes**, select a file and choose **Stage** or **Unstage**. Stage rechecks the selected disk contents and associated index entry. If they changed, Tuty refreshes the view so you can review the new version. A rename affects both paths. Use Lazygit or Git to stage an embedded repository. **Commit…** opens a message field for **Commit staged**. Tuty rechecks the branch, HEAD and staged object IDs and modes before running standard Git. If it detects a change, it refreshes the panel and keeps the message. External processes can still change state after these checks. Git hooks run with the normal index.
 
