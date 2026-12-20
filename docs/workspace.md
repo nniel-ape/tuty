@@ -65,7 +65,7 @@ Tuty checkpoints the terminal's current working directory. Reopening the app rec
 
 ## Project configuration
 
-A project starts with a working shell. To share interface preferences, place an optional `.tuty/config.toml` in its root.
+A project starts with a working shell. Its project preferences are read in the background before a new Editor or Git tool can open. To share interface preferences, place an optional `.tuty/config.toml` in its root.
 
 ```toml
 [workspace]
