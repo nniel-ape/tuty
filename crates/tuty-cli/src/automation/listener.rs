@@ -1,13 +1,16 @@
 //! Hand off mailbox messages to a local adapter before acknowledging them.
 use super::read_messages;
 use anyhow::{Context, Result, bail, ensure};
-use std::{
-    ffi::OsString,
-    io::{ErrorKind, Write},
-    os::{fd::OwnedFd, unix::net::UnixStream},
-    path::Path,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+use nix::{
+    sys::signal::{Signal, killpg},
+    unistd::Pid,
+};
+use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
+use tokio::{
+    io::AsyncWriteExt,
+    process::{Child, Command},
+    signal::unix::{SignalKind, signal},
+    time::{sleep, timeout},
 };
 use tuty_client::Client;
 use tuty_protocol::{Message, Request, Response, SessionId};
@@ -20,6 +23,31 @@ pub(super) fn run(
     once: bool,
     timeout: Duration,
 ) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(listen(client, socket, id, handler, once, timeout))
+}
+
+async fn listen(
+    client: &mut Client,
+    socket: &Path,
+    id: SessionId,
+    handler: &[OsString],
+    once: bool,
+    handler_timeout: Duration,
+) -> Result<()> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    let shutdown = async {
+        tokio::select! {
+            _ = interrupt.recv() => (),
+            _ = terminate.recv() => (),
+            _ = hangup.recv() => (),
+        }
+    };
+    tokio::pin!(shutdown);
     ensure!(
         matches!(client.request(Request::ClaimMailbox { id })?, Response::Ok),
         "expected a mailbox claim"
@@ -30,7 +58,10 @@ pub(super) fn run(
     let mut command = Command::new(program);
     command
         .args(args)
-        .env("TUTY_SOCKET", socket)
+        .env("TUTY_SOCKET", std::path::absolute(socket)?)
+        .process_group(0)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
         .stdout(Stdio::null());
     let session = id.to_string();
     if std::env::var_os("TUTY_SESSION_ID").as_deref() != Some(session.as_ref()) {
@@ -41,13 +72,19 @@ pub(super) fn run(
     command.env("TUTY_SESSION_ID", session);
 
     loop {
-        let batch = read_messages(client, id, false, true)?;
-        let message = batch
-            .messages
-            .first()
-            .expect("waiting read returns a message");
-        handoff(&mut command, message, timeout)
+        let batch = read_messages(client, id, false, false)?;
+        let Some(message) = batch.messages.first() else {
+            tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                _ = sleep(Duration::from_millis(100)) => continue,
+            }
+        };
+        let accepted = handoff(&mut command, message, handler_timeout, shutdown.as_mut())
+            .await
             .with_context(|| format!("adapter did not accept message {}", message.id))?;
+        if !accepted {
+            return Ok(());
+        }
         let Response::AcknowledgedMessages(acked) = client
             .request(Request::AcknowledgeMessages {
                 id,
@@ -76,53 +113,38 @@ pub(super) fn run(
     }
 }
 
-fn handoff(command: &mut Command, message: &Message, timeout: Duration) -> Result<()> {
+async fn handoff(
+    command: &mut Command,
+    message: &Message,
+    duration: Duration,
+    shutdown: impl Future<Output = ()>,
+) -> Result<bool> {
     let mut bytes = serde_json::to_vec(message)?;
     bytes.push(b'\n');
-    // A socket-backed stdin keeps the body off disk and bounds writes to a stalled adapter.
-    let (parent, stdin) = UnixStream::pair()?;
-    let stdin = OwnedFd::from(stdin);
-    let mut child = command
-        .stdin(Stdio::from(stdin))
-        .spawn()
-        .context("launch mailbox adapter")?;
-    // The reusable command owns the supplied descriptor even after spawning.
-    command.stdin(Stdio::null());
-    let result = finish_handoff(parent, &bytes, &mut child, Instant::now() + timeout);
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+    let mut child = command.spawn().context("launch mailbox adapter")?;
+    let group = Pid::from_raw(child.id().context("missing adapter process ID")? as i32);
+    let result = tokio::select! {
+        biased;
+        _ = shutdown => Ok(false),
+        result = timeout(duration, finish_handoff(&bytes, &mut child)) => {
+            result.context("adapter timed out").and_then(|result| result).map(|()| true)
+        }
+    };
+    if !matches!(result, Ok(true)) {
+        let _ = killpg(group, Signal::SIGKILL);
+        let _ = child.wait().await;
     }
     result
 }
 
-fn finish_handoff(
-    mut socket: UnixStream,
-    mut bytes: &[u8],
-    child: &mut Child,
-    deadline: Instant,
-) -> Result<()> {
-    while !bytes.is_empty() {
-        socket.set_write_timeout(Some(time_left(deadline)?))?;
-        match socket.write(bytes) {
-            Ok(0) => bail!("adapter closed its input"),
-            Ok(written) => bytes = &bytes[written..],
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error).context("write message to adapter"),
-        }
-    }
-    drop(socket);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "adapter exited with {status}");
-            return Ok(());
-        }
-        std::thread::sleep(time_left(deadline)?.min(Duration::from_millis(20)));
-    }
-}
-
-fn time_left(deadline: Instant) -> Result<Duration> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    ensure!(!remaining.is_zero(), "adapter timed out");
-    Ok(remaining)
+async fn finish_handoff(bytes: &[u8], child: &mut Child) -> Result<()> {
+    let mut stdin = child.stdin.take().context("missing adapter stdin")?;
+    stdin
+        .write_all(bytes)
+        .await
+        .context("write message to adapter")?;
+    drop(stdin);
+    let status = child.wait().await?;
+    ensure!(status.success(), "adapter exited with {status}");
+    Ok(())
 }

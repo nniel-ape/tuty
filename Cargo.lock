@@ -7812,8 +7812,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "nix 0.32.0",
  "serde",
  "serde_json",
+ "tokio",
  "tuty-client",
  "tuty-protocol",
 ]

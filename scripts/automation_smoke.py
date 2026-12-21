@@ -543,8 +543,8 @@ def check_agent_mail(root, socket, cli, sender):
 
 
 def check_agent_listeners(root, socket, cli, first, second):
-    def listener(id, *handler, seconds=6):
-        return [BIN / "tuty", "--socket", socket, "msg", "listen", "--as", id,
+    def listener(id, *handler, seconds=6, path=socket):
+        return [BIN / "tuty", "--socket", path, "msg", "listen", "--as", id,
                 "--once", "--handler-timeout", str(seconds), "--", *handler]
 
     primary = root / "adapter-a.json"
@@ -558,12 +558,14 @@ def check_agent_listeners(root, socket, cli, first, second):
         "mail=json.load(sys.stdin); assert os.environ['TUTY_SESSION_ID']==mail['to']; "
         "Path(sys.argv[1]).write_text(json.dumps(mail)); "
         "exec('while not Path(sys.argv[2]).exists(): time.sleep(0.01)'); "
+        "os.chdir(Path(sys.argv[1]).parent / 'Agent inbox A'); "
         "subprocess.run([sys.argv[3],'msg','send','--to',mail['from'],'Adapter reply'],check=True)"
     )
     shell_adapter = ["/bin/sh", "-c", 'cat > "$1"', "adapter"]
     with subprocess.Popen(listener(second, *shell_adapter, secondary),
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as reply_receiver, \
-            subprocess.Popen(listener(first, sys.executable, "-c", script, primary, accept, BIN / "tuty"),
+            subprocess.Popen(listener(first, sys.executable, "-c", script, primary, accept, BIN / "tuty",
+                                      path=socket.name), cwd=root,
                              env=dict(os.environ, TUTY_SESSION_ID=second, TUTY_SOCKET="wrong.sock"),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as receiver:
         try:
@@ -584,22 +586,47 @@ def check_agent_listeners(root, socket, cli, first, second):
             accept.touch()
             for process in (receiver, reply_receiver):
                 if process.poll() is None:
-                    process.kill()
+                    process.terminate()
                     process.communicate(timeout=5)
     assert cli("msg", "read", "--as", first, json_result=True)["messages"] == []
     reply = json.loads(secondary.read_text())
     assert reply["from"] == first and reply["to"] == second and reply["body"] == "Adapter reply"
     assert cli("msg", "read", "--as", second, json_result=True)["messages"] == []
 
-    delivery = cli("msg", "send", "--as", first, "--to", second, "Retry this message", json_result=True)
-    expected = {"id": delivery["id"], "from": first, "to": second, "body": "Retry this message"}
-    slow = subprocess.run(listener(second, "/bin/sleep", "60", seconds=1), capture_output=True, timeout=5)
-    assert slow.returncode and b"adapter timed out" in slow.stderr, slow
-    assert cli("msg", "read", "--as", second, json_result=True)["messages"] == [expected]
-    accepted = subprocess.run(listener(second, *shell_adapter, retried), capture_output=True, timeout=8)
-    assert accepted.returncode == 0, accepted.stderr
-    assert json.loads(retried.read_text()) == expected
-    assert cli("msg", "read", "--as", second, json_result=True)["messages"] == []
+    worker = ("import os,sys,time; from pathlib import Path; "
+              "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)")
+    for stop in ("timeout", "SIGTERM"):
+        started = root / f"adapter-worker-{stop}"
+        delivery = cli("msg", "send", "--as", first, "--to", second, stop, json_result=True)
+        expected = {"id": delivery["id"], "from": first, "to": second, "body": stop}
+        command = listener(second, "/bin/sh", "-c", '"$@" >/dev/null 2>&1 & wait', "adapter",
+                           sys.executable, "-c", worker, started, seconds=1 if stop == "timeout" else 6)
+        with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as receiver:
+            pid = int(until(lambda: started.read_text() if started.exists() else None))
+
+            def worker_stopped():
+                result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "stat="],
+                                        capture_output=True, text=True, timeout=2)
+                return not result.stdout.strip() or result.stdout.lstrip().startswith("Z")
+
+            try:
+                if stop == "SIGTERM":
+                    receiver.terminate()
+                _, error = receiver.communicate(timeout=5)
+                if stop == "timeout":
+                    assert receiver.returncode and b"adapter timed out" in error, error
+                else:
+                    assert receiver.returncode == 0, error
+
+                until(worker_stopped, timeout=2)
+            finally:
+                if not worker_stopped():
+                    os.kill(pid, signal.SIGKILL)
+        assert cli("msg", "read", "--as", second, json_result=True)["messages"] == [expected]
+        accepted = subprocess.run(listener(second, *shell_adapter, retried), capture_output=True, timeout=8)
+        assert accepted.returncode == 0, accepted.stderr
+        assert json.loads(retried.read_text()) == expected
+        assert cli("msg", "read", "--as", second, json_result=True)["messages"] == []
 
 
 def check_large_terminal_buffer(root, socket, cli):
