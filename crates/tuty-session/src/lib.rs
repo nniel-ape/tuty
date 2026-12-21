@@ -633,8 +633,9 @@ fn screen_text(screen: &Screen, start: usize, end: usize) -> String {
             .filter(|cell| !cell.spacer)
             .map(|cell| cell.text.as_str())
             .collect();
-        text.push_str(line.trim_end());
-        if last < end && !screen.cells[last].wrapline {
+        let wraps = last < end && screen.cells[last].wrapline;
+        text.push_str(if wraps { &line } else { line.trim_end() });
+        if last < end && !wraps {
             text.push('\n');
         }
     }

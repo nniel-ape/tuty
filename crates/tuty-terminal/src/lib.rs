@@ -268,7 +268,8 @@ impl Terminal {
         let last_column = usize::from(self.size.columns) - 1;
         for row in (-history..i32::from(self.size.rows)).rev() {
             let row = Line(row);
-            let boundary = !rows.is_empty() && !self.row_wraps(row, last_column);
+            let wraps = !rows.is_empty() && self.row_wraps(row, last_column);
+            let boundary = !rows.is_empty() && !wraps;
             if boundary {
                 remaining -= 1;
                 if remaining == 0 {
@@ -276,15 +277,18 @@ impl Terminal {
                 }
             }
             let mut text = self.row_text(row, 0, last_column);
+            if !wraps {
+                text.truncate(text.trim_end().len());
+            }
             if rows.is_empty() && text.is_empty() {
                 continue;
             }
             if boundary {
                 text.push('\n');
             }
-            bytes += text.len();
-            // JSON can expand a single byte into a six-byte escape.
-            if bytes > tuty_protocol::MAX_RESPONSE_FRAME / 6 - 1024 {
+            bytes += json_string_body_len(&text);
+            // Leave room for the response envelope and the string delimiters.
+            if bytes > tuty_protocol::MAX_RESPONSE_FRAME - 128 {
                 return Err(ErrorCode::OutputTooLarge);
             }
             rows.push(text);
@@ -317,8 +321,11 @@ impl Terminal {
                 columns - 1
             };
             let row_index = Line(row as i32 - offset as i32);
-            text.push_str(&self.row_text(row_index, left, right));
-            if row < end / columns && !self.row_wraps(row_index, columns - 1) {
+            let continues = row < end / columns;
+            let wraps = continues && self.row_wraps(row_index, columns - 1);
+            let line = self.row_text(row_index, left, right);
+            text.push_str(if wraps { &line } else { line.trim_end() });
+            if continues && !wraps {
                 text.push('\n');
             }
         }
@@ -339,7 +346,6 @@ impl Terminal {
                 }
             }
         }
-        line.truncate(line.trim_end().len());
         line
     }
 
@@ -449,6 +455,16 @@ fn dim_rgb(color: Rgb) -> Rgb {
     Rgb(color.0 / 2, color.1 / 2, color.2 / 2)
 }
 
+fn json_string_body_len(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r' => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,10 +477,10 @@ mod tests {
             rows: 3,
             ..Size::default()
         });
-        terminal.advance("first\r\n123456789界\r\nlast\r\n\r\n".as_bytes());
+        terminal.advance("first\r\n1111111 2222\r\n123456789界\r\nlast\r\n\r\n".as_bytes());
         assert_eq!(
             terminal.buffer_text(None).unwrap(),
-            "first\n123456789界\nlast"
+            "first\n1111111 2222\n123456789界\nlast"
         );
         assert_eq!(
             terminal.buffer_text(NonZeroUsize::new(2)).unwrap(),
@@ -474,6 +490,15 @@ mod tests {
         assert_eq!(terminal.buffer_text(None).unwrap(), "alt");
         terminal.advance(b"\x1b[?1049l");
         assert_eq!(terminal.buffer_text(NonZeroUsize::new(1)).unwrap(), "last");
+    }
+
+    #[test]
+    fn terminal_text_limit_counts_json_escapes_and_utf8() {
+        let text = "я界\"\\\n\r\t\u{8}\u{c}\0\u{1f}";
+        assert_eq!(
+            json_string_body_len(text),
+            serde_json::to_string(text).unwrap().len() - 2
+        );
     }
 
     #[test]
