@@ -1,6 +1,7 @@
 //! Optional project preferences. Only declarative values cross this boundary.
 use super::extension_bar::{
-    BarPosition, ExtensionBar, ExtensionItem, ItemDisplay, ItemLocation, ItemVisibility,
+    BarPosition, ExtensionBar, ExtensionItem, ItemDisplay, ItemLocation, ItemPreference,
+    ItemVisibility,
 };
 use super::{Appearance, Panel, ScratchScope, setting};
 use gpui_kit::{
@@ -110,10 +111,26 @@ pub(crate) struct ScratchConfig {
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
+pub(crate) struct PersonalPanel {
+    pub preferences: BTreeMap<ExtensionItem, ItemPreference>,
+    pub order: Vec<ExtensionItem>,
+}
+
+impl From<ExtensionBar> for PersonalPanel {
+    fn from(bar: ExtensionBar) -> Self {
+        Self {
+            preferences: bar.preferences,
+            order: bar.order,
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
 pub(crate) struct PersonalOverride {
     pub enabled: BTreeMap<String, bool>,
     pub position: Option<BarPosition>,
-    pub panel: Option<ExtensionBar>,
+    pub panel: Option<PersonalPanel>,
     pub scratch_scope: Option<ScratchScope>,
 }
 
@@ -201,7 +218,6 @@ pub(crate) fn bar(
     }
     if let Some(personal) = appearance.projects.for_root(root) {
         if let Some(panel) = &personal.panel {
-            bar.position = panel.position;
             bar.preferences.clone_from(&panel.preferences);
             bar.order.clone_from(&panel.order);
         }

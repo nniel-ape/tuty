@@ -147,7 +147,7 @@ impl ExtensionItem {
             .collect()
     }
 
-    fn preference(self) -> ItemPreference {
+    pub(super) fn preference(self) -> ItemPreference {
         use tuty_extension::BarDisplay;
         let display = match self.registration().1.default_display {
             BarDisplay::Icon => ItemDisplay::Icon,
@@ -195,12 +195,6 @@ impl Default for ExtensionBar {
 }
 
 impl ExtensionBar {
-    pub(super) fn fill_registered_preferences(&mut self) {
-        for item in ExtensionItem::all() {
-            self.item_mut(item);
-        }
-    }
-
     pub fn item(&self, item: ExtensionItem) -> ItemPreference {
         let mut preference = self
             .preferences
@@ -234,6 +228,17 @@ impl ExtensionBar {
         location: ItemLocation,
         before: Option<ExtensionItem>,
     ) {
+        let current = self.item(item).location;
+        if before == Some(item)
+            || (current == location
+                && self
+                    .items(location)
+                    .skip_while(|&candidate| candidate != item)
+                    .nth(1)
+                    == before)
+        {
+            return;
+        }
         self.item_mut(item).location = location;
         for registered in ExtensionItem::all() {
             if !self.order.contains(&registered) {
@@ -248,7 +253,7 @@ impl ExtensionBar {
     }
 }
 
-const POSITIONS: [(BarPosition, &str); 5] = [
+pub(crate) const POSITIONS: [(BarPosition, &str); 5] = [
     (BarPosition::Bottom, "Bottom"),
     (BarPosition::Top, "Top"),
     (BarPosition::Left, "Left"),
@@ -487,6 +492,21 @@ impl Render for DragItem {
 #[cfg(test)]
 mod tests {
     use super::{ExtensionBar, ExtensionItem, ItemDisplay, ItemVisibility};
+
+    #[test]
+    fn arranging_in_place_does_not_change_the_panel() {
+        let mut bar = ExtensionBar::default();
+        let original = bar.clone();
+        let item = ExtensionItem::Editor;
+        let location = bar.item(item).location;
+        let next = bar
+            .items(location)
+            .skip_while(|&candidate| candidate != item)
+            .nth(1);
+        bar.arrange(item, location, Some(item));
+        bar.arrange(item, location, next);
+        assert!(bar == original);
+    }
 
     #[test]
     fn usage_limits_visibility_matches_the_selected_display() {

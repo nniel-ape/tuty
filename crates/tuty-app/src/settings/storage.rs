@@ -46,14 +46,18 @@ impl Edit {
         // A missing entry inherits the same defaults as an explicit entry. Diff
         // and apply must agree on those defaults when another process writes first.
         let mut value = value.clone();
-        value.extension_bar.fill_registered_preferences();
+        let panels = value
+            .projects
+            .overrides
+            .values_mut()
+            .filter_map(|project| project.panel.as_mut().map(|panel| &mut panel.preferences));
+        for preferences in std::iter::once(&mut value.extension_bar.preferences).chain(panels) {
+            for item in super::extension_bar::ExtensionItem::all() {
+                preferences.entry(item).or_insert_with(|| item.preference());
+            }
+        }
         for (id, _) in crate::workspace::registered_extensions() {
             value.extensions.0.entry(id.into()).or_insert(true);
-        }
-        for project in value.projects.overrides.values_mut() {
-            if let Some(panel) = &mut project.panel {
-                panel.fill_registered_preferences();
-            }
         }
         toml::Table::try_from(&value).expect("settings consist of serializable sections")
     }
@@ -363,7 +367,7 @@ mod tests {
         original.projects.overrides.insert(
             root.into(),
             PersonalOverride {
-                panel: Some(ExtensionBar::default()),
+                panel: Some(ExtensionBar::default().into()),
                 enabled: [("git".into(), false)].into(),
                 ..Default::default()
             },
@@ -377,7 +381,9 @@ mod tests {
             .panel
             .as_mut()
             .unwrap()
-            .item_mut(ExtensionItem::Git)
+            .preferences
+            .get_mut(&ExtensionItem::Git)
+            .unwrap()
             .display = ItemDisplay::Text;
         let mut inherited = changed.clone();
         inherited.projects.overrides.get_mut(root).unwrap().panel = None;

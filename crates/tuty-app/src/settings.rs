@@ -189,7 +189,26 @@ pub(crate) fn edit_project_bar(
     let store = cx.global::<Settings>().0.clone();
     store.update(cx, |store, cx| {
         store.change(window, cx, |appearance| {
-            appearance.projects.overrides.entry(root).or_default().panel = Some(panel);
+            appearance.projects.overrides.entry(root).or_default().panel = Some(panel.into());
+        })
+    });
+}
+
+pub(crate) fn set_project_bar_position(
+    window: &mut Window,
+    cx: &mut App,
+    root: String,
+    position: extension_bar::BarPosition,
+) {
+    let store = cx.global::<Settings>().0.clone();
+    store.update(cx, |store, cx| {
+        store.change(window, cx, |appearance| {
+            appearance
+                .projects
+                .overrides
+                .entry(root)
+                .or_default()
+                .position = Some(position);
         })
     });
 }

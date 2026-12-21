@@ -101,6 +101,7 @@ macro_rules! commands {
 
 commands! {
     ToggleSidebar => PanelLeft, "Toggle sidebar", "cmd-ctrl-s", "⌃⌘S";
+    EditExtensionBar => Settings, "Edit Extension Bar…";
     Settings => Settings, "Settings", "cmd-,", "⌘,";
     OpenProject => FolderPlus, "Open project folder", "cmd-o", "⌘O";
     OpenEditor => FileCode, "Open editor", "cmd-alt-e", "⌥⌘E";
@@ -322,6 +323,9 @@ impl WorkspaceView {
         if !self.connected || self.navigation.as_ref().is_some_and(|n| n.show_progress) {
             return false;
         }
+        if command == EditExtensionBar {
+            return true;
+        }
         if command == Dashboard {
             return self.layout.is_some();
         }
@@ -466,6 +470,7 @@ impl WorkspaceView {
             ToggleScratch => return self.toggle_scratch(window, cx),
             TerminateScratch => return self.terminate_scratch(window, cx),
             OpenProject => return self.pick_directory(window, cx),
+            EditExtensionBar => return self.start_bar_edit(window, cx),
             Settings => {
                 self.restore_focus(window, cx);
                 window.dispatch_action(Box::new(OpenSettings), cx);

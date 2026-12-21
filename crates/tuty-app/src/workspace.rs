@@ -497,6 +497,11 @@ impl WorkspaceView {
                 self.project_reload.notify_one();
             }
             self.layout = Some(layout);
+            if previous_origin.workspace != self.origin().workspace
+                && self.bar_is_editing_for(previous_origin.workspace)
+            {
+                self.finish_bar_edit(window, cx);
+            }
             self.revalidate_bar_popover();
             self.sync_extension_preferences(window, cx);
             self.sync_contributions(cx);
@@ -1631,8 +1636,13 @@ impl Render for WorkspaceView {
             .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
             .on_mouse_down(MouseButton::Right, |_, w, _| w.prevent_default())
             .on_mouse_down(MouseButton::Middle, |_, w, _| w.prevent_default())
+            .capture_any_mouse_up(cx.listener(|view, event: &MouseUpEvent, window, cx| {
+                if event.button == MouseButton::Left {
+                    view.release_bar_drag(window, cx);
+                }
+            }))
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if (event.keystroke.key == "escape" && view.cancel_bar_drag(window, cx))
+                if (event.keystroke.key == "escape" && view.bar_edit_key(window, cx))
                     || view.dashboard_key(event, window, cx)
                     || view.switcher_key(event, window, cx)
                 {
@@ -1680,6 +1690,7 @@ impl Render for WorkspaceView {
             .map(|root| self.bind_commands(root, cx))
             .flex_col()
             .child(self.workspace_toolbar(sidebar, window, cx))
+            .children(self.bar_editor(cx))
             .children(self.extension_bar(BarPosition::Top, None, window, cx))
             .child(
                 div()

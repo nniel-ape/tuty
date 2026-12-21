@@ -12,7 +12,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
-        menu::{ContextMenuExt, PopupMenuItem},
+        menu::ContextMenuExt,
         popover::{Popover, PopoverState},
         scroll::ScrollableElement,
     },
@@ -23,6 +23,8 @@ use std::{collections::HashMap, rc::Rc, time::Duration};
 use tuty_extension::BarStatus;
 use tuty_protocol::WorkspaceId;
 
+mod editor;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PopoverTrigger {
     Item(ExtensionItem),
@@ -30,7 +32,7 @@ pub(super) enum PopoverTrigger {
     BarOverflow,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct BarDrag {
     workspace: Option<WorkspaceId>,
     item: ExtensionItem,
@@ -58,6 +60,7 @@ pub(super) struct Bar {
     pub(super) popover: Option<(Origin, PopoverTrigger)>,
     overflow_item: Option<ExtensionItem>,
     dragging: Option<BarDrag>,
+    editing: Option<Option<WorkspaceId>>,
 }
 
 impl Bar {
@@ -88,6 +91,35 @@ fn visible_slots(length: Pixels, slot: Pixels, count: usize) -> usize {
         return count;
     }
     ((length - px(36.)) / slot).floor().max(0.) as usize
+}
+
+fn fit_bar_items(
+    items: &mut [(ExtensionItem, Pixels, bool)],
+    length: Pixels,
+    slot: Pixels,
+    overflow: Pixels,
+    vertical: bool,
+) -> usize {
+    if vertical {
+        for (_, width, compact) in &mut *items {
+            *width = slot;
+            *compact = true;
+        }
+    }
+    let mut total: Pixels = items.iter().map(|&(_, width, _)| width).sum();
+    for (_, width, compact) in items.iter_mut().rev() {
+        if total <= length {
+            break;
+        }
+        total -= *width - slot;
+        *width = slot;
+        *compact = true;
+    }
+    if total <= length {
+        items.len()
+    } else {
+        ((length - overflow) / slot).floor().max(0.) as usize
+    }
 }
 
 fn visible_status(
@@ -198,29 +230,61 @@ impl WorkspaceView {
         false
     }
 
+    pub(super) fn release_bar_drag(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bar.dragging.is_some() {
+            let owner = cx.weak_entity();
+            window.defer(cx, move |_, cx| {
+                let _ = owner.update(cx, |view, cx| {
+                    if view.bar.dragging.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            });
+        }
+    }
+
     fn bar_drop_target(
         &self,
         id: impl Into<ElementId>,
         location: ItemLocation,
         before: Option<ExtensionItem>,
+        vertical: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let workspace = self.active().map(|active| active.id);
-        div()
-            .id(id)
-            .drag_over::<BarDrag>(|style, _, _, cx| style.bg(cx.theme().list_active))
-            .on_drop(cx.listener(move |view, drag: &BarDrag, window, cx| {
-                view.bar.dragging = None;
-                if drag.workspace == workspace
-                    && Some(drag.item) != before
-                    && view.bar_item_enabled(drag.item, cx)
-                {
-                    view.edit_bar_at(workspace, window, cx, |bar| {
-                        bar.arrange(drag.item, location, before)
-                    });
-                }
-                cx.notify();
-            }))
+        let editing = self.bar_is_editing();
+        div().id(id).when(editing, |element| {
+            element
+                .drag_over::<BarDrag>(move |style, _, _, cx| {
+                    let style = if vertical {
+                        style.border_t_1()
+                    } else {
+                        style.border_l_1()
+                    };
+                    style.border_color(cx.theme().primary)
+                })
+                .on_drop(cx.listener(move |view, drag: &BarDrag, window, cx| {
+                    if view.bar.dragging.take() == Some(*drag)
+                        && view.bar_is_editing()
+                        && drag.workspace == workspace
+                        && view.bar_item_enabled(drag.item, cx)
+                    {
+                        let bar = view.effective_bar(cx);
+                        let unchanged = bar.item(drag.item).location == location
+                            && view
+                                .enabled_bar_items(&bar, location, cx)
+                                .skip_while(|&item| item != drag.item)
+                                .nth(1)
+                                == before;
+                        if !unchanged {
+                            view.edit_bar_at(workspace, window, cx, |bar| {
+                                bar.arrange(drag.item, location, before)
+                            });
+                        }
+                    }
+                    cx.notify();
+                }))
+        })
     }
 
     fn activate_bar_item(
@@ -283,32 +347,69 @@ impl WorkspaceView {
         visible_status(status, preference.visibility, focused)
     }
 
-    fn open_bar_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if settings::is_open(window, cx) {
-            return;
+    fn presented_bar_status(&self, item: ExtensionItem, cx: &App) -> Option<(BarStatus, bool)> {
+        if self.bar_is_editing() {
+            return self
+                .bar_item_enabled(item, cx)
+                .then(|| (BarStatus::default(), false));
         }
-        self.bar.popover = None;
-        self.prepare_settings(window, cx);
-        settings::show_page(Some(cx.weak_entity()), 3, window, cx);
+        self.item_status(item, cx)
     }
 
-    fn edit_bar_at(
+    fn bar_item_width(
         &self,
-        workspace: Option<WorkspaceId>,
-        window: &mut Window,
-        cx: &mut App,
-        edit: impl FnOnce(&mut crate::settings::extension_bar::ExtensionBar),
-    ) {
-        let active = self.active();
-        if active.map(|active| active.id) != workspace {
-            return;
+        item: ExtensionItem,
+        status: &BarStatus,
+        window: &Window,
+        cx: &App,
+    ) -> Pixels {
+        if self.bar_is_editing() {
+            return px(32.);
         }
-        let mut panel = self.effective_bar(cx);
-        edit(&mut panel);
-        if let Some(root) = active.and_then(|active| active.root.to_str()) {
-            settings::edit_project_bar(window, cx, root.to_owned(), panel);
-        } else if workspace.is_none() {
-            settings::edit_global_bar(window, cx, panel);
+        match self.effective_bar(cx).item(item).display {
+            ItemDisplay::Status | ItemDisplay::Text => {
+                let content = if status.text.is_empty() {
+                    item.label()
+                } else {
+                    status.text.as_str()
+                };
+                let width = window
+                    .text_system()
+                    .shape_line(
+                        content.to_owned().into(),
+                        px(12.),
+                        &[TextRun {
+                            len: content.len(),
+                            font: window.text_style().font(),
+                            color: cx.theme().foreground,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        None,
+                    )
+                    .width
+                    .ceil()
+                    .min(px(130.));
+                let chrome = if self.effective_bar(cx).item(item).display == ItemDisplay::Status {
+                    30.
+                } else {
+                    12.
+                };
+                (width + px(chrome)).max(px(32.))
+            }
+            ItemDisplay::Custom => px(142.),
+            ItemDisplay::Indicator => px(44.),
+            ItemDisplay::Badge
+                if status
+                    .badge_text
+                    .as_ref()
+                    .is_some_and(|text| !text.is_empty()) =>
+            {
+                px(62.)
+            }
+            ItemDisplay::Badge if status.badge.is_some() => px(52.),
+            _ => px(32.),
         }
     }
 
@@ -317,12 +418,17 @@ impl WorkspaceView {
         item: ExtensionItem,
         anchor: Anchor,
         compact: bool,
+        vertical: bool,
+        width: Pixels,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let workspace = self.active().map(|active| active.id);
-        let (status, active) = self.item_status(item, cx)?;
+        let editing = self.bar_is_editing();
+        let (status, active) = self.presented_bar_status(item, cx)?;
         let preference = self.effective_bar(cx).item(item);
-        let display = if compact || !item.supports(preference.display) {
+        let display = if editing {
+            ItemDisplay::Icon
+        } else if compact || !item.supports(preference.display) {
             ItemDisplay::Badge
         } else {
             preference.display
@@ -353,7 +459,9 @@ impl WorkspaceView {
             .ghost()
             .small()
             .selected(active)
-            .when(compact, |button| button.w(px(32.)))
+            .w(width)
+            .when(vertical, |button| button.h(px(23.)))
+            .px_1()
             .accessibility_label(label.clone())
             .tooltip(label.clone())
             .child(
@@ -371,7 +479,7 @@ impl WorkspaceView {
                     )
                     .children(
                         matches!(display, ItemDisplay::Status | ItemDisplay::Text).then(|| {
-                            div().w(px(130.)).truncate().text_xs().child(
+                            div().min_w_0().truncate().text_size(px(12.)).child(
                                 if status.text.is_empty() {
                                     item.label().into()
                                 } else {
@@ -411,17 +519,21 @@ impl WorkspaceView {
                             .overflow_hidden()
                             .child(element)
                     }))
-                    .children((display == ItemDisplay::Badge && !compact).then(|| {
-                        div()
-                            .w(px(if status.badge_text.is_some() {
-                                30.
-                            } else {
-                                20.
-                            }))
-                            .text_xs()
-                            .text_center()
-                            .child(badge.clone())
-                    }))
+                    .children(
+                        (display == ItemDisplay::Badge && !compact && !badge.is_empty()).then(
+                            || {
+                                div()
+                                    .w(px(if status.badge_text.is_some() {
+                                        30.
+                                    } else {
+                                        20.
+                                    }))
+                                    .text_xs()
+                                    .text_center()
+                                    .child(badge.clone())
+                            },
+                        ),
+                    )
                     .children((compact && !badge.is_empty()).then(|| {
                         div()
                             .absolute()
@@ -445,7 +557,9 @@ impl WorkspaceView {
                     })),
             );
         let origin = self.origin();
-        let opened = if let Some(render) = item.registration().1.popover {
+        let opened = if editing {
+            button.into_any_element()
+        } else if let Some(render) = item.registration().1.popover {
             let owner = cx.weak_entity();
             self.extension_popover(PopoverTrigger::Item(item), anchor, button, cx)
                 .content(move |_, window, cx| {
@@ -465,92 +579,35 @@ impl WorkspaceView {
                 }))
                 .into_any_element()
         };
+        let edit_owner = cx.weak_entity();
         let owner = cx.weak_entity();
         Some(
             self.bar_drop_target(
                 format!("bar-item-{}", item.key()),
                 preference.location,
                 Some(item),
+                vertical,
                 cx,
             )
-            .on_drag(BarDrag { workspace, item }, {
-                let owner = owner.clone();
-                move |drag, _, _, cx| {
-                    let _ = owner.update(cx, |view, cx| {
-                        view.bar.dragging = Some(*drag);
-                        cx.notify();
-                    });
-                    cx.new(|_| DragLabel(drag.item.label()))
-                }
+            .when(self.bar_is_editing(), |element| {
+                element.cursor_grab().on_drag(BarDrag { workspace, item }, {
+                    let owner = owner.clone();
+                    move |drag, _, _, cx| {
+                        let _ = owner.update(cx, |view, cx| {
+                            view.bar.dragging = Some(*drag);
+                            cx.notify();
+                        });
+                        cx.new(|_| DragLabel(drag.item.label()))
+                    }
+                })
             })
             .child(opened)
             .context_menu(move |menu, window, cx| {
-                let mut menu = menu;
-                for (location, title) in LOCATIONS {
-                    let title = match location {
-                        ItemLocation::Hidden => "Hide from Extension Bar".into(),
-                        _ => format!("Move to {title}"),
-                    };
-                    let owner = owner.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(title)
-                            .checked(preference.location == location)
-                            .on_click(move |_, window, cx| {
-                                let _ = owner.update(cx, |view, cx| {
-                                    view.edit_bar_at(workspace, window, cx, |bar| {
-                                        bar.arrange(item, location, None)
-                                    })
-                                });
-                            }),
-                    );
+                if editing {
+                    Self::arrange_item_menu(menu, item, workspace, &owner, window, cx)
+                } else {
+                    menu.item(Self::edit_bar_menu_item(edit_owner.clone()))
                 }
-                let display_owner = owner.clone();
-                let visibility_owner = owner.clone();
-                let menu = menu
-                    .submenu("Display", window, cx, move |menu, _, _| {
-                        item.displays()
-                            .into_iter()
-                            .fold(menu, |menu, (display, label)| {
-                                let owner = display_owner.clone();
-                                menu.item(
-                                    PopupMenuItem::new(label)
-                                        .checked(display == preference.display)
-                                        .on_click(move |_, window, cx| {
-                                            let _ = owner.update(cx, |view, cx| {
-                                                view.edit_bar_at(workspace, window, cx, |bar| {
-                                                    bar.item_mut(item).display = display
-                                                })
-                                            });
-                                        }),
-                                )
-                            })
-                    })
-                    .submenu("Visibility", window, cx, move |menu, _, _| {
-                        item.visibilities(preference.display).into_iter().fold(
-                            menu,
-                            |menu, (visibility, label)| {
-                                let owner = visibility_owner.clone();
-                                menu.item(
-                                    PopupMenuItem::new(label)
-                                        .checked(visibility == preference.visibility)
-                                        .on_click(move |_, window, cx| {
-                                            let _ = owner.update(cx, |view, cx| {
-                                                view.edit_bar_at(workspace, window, cx, |bar| {
-                                                    bar.item_mut(item).visibility = visibility
-                                                })
-                                            });
-                                        }),
-                                )
-                            },
-                        )
-                    });
-                let owner = owner.clone();
-                menu.separator()
-                    .item(PopupMenuItem::new("Customize Extension Bar…").on_click(
-                        move |_, window, cx| {
-                            let _ = owner.update(cx, |view, cx| view.open_bar_settings(window, cx));
-                        },
-                    ))
             })
             .into_any_element(),
         )
@@ -576,30 +633,47 @@ impl WorkspaceView {
             BarPosition::Hidden => return None,
         };
         let groups = [ItemLocation::Leading, ItemLocation::Trailing];
+        let editing = self.bar_is_editing();
         let mut visible: Vec<_> = groups
             .into_iter()
             .flat_map(|location| bar.items(location))
-            .filter(|&item| self.item_status(item, cx).is_some())
+            .filter_map(|item| {
+                let (status, _) = self.presented_bar_status(item, cx)?;
+                Some((item, self.bar_item_width(item, &status, window, cx), false))
+            })
             .collect();
         let size = window.viewport_size();
-        let width = size.width - sidebar.unwrap_or_default();
+        let target_length = if editing { px(12.) } else { px(0.) };
+        let padding = window.rem_size() / 2.;
         let length = if vertical {
-            size.height - px(super::TITLE_BAR_HEIGHT + 32.)
+            size.height
+                - px(super::TITLE_BAR_HEIGHT)
+                - if editing {
+                    px(Self::BAR_EDITOR_HEIGHT)
+                } else {
+                    px(0.)
+                }
         } else {
-            width - px(36.)
+            size.width - sidebar.unwrap_or_default()
+        } - padding
+            - target_length * 2.;
+        let slot = if vertical { px(23.) } else { px(32.) };
+        let overflow_size = if vertical { px(23.) } else { px(32.) };
+        let capacity = fit_bar_items(&mut visible, length, slot, overflow_size, vertical);
+        let overflow = visible
+            .split_off(capacity)
+            .into_iter()
+            .map(|(item, _, _)| item)
+            .collect::<Vec<_>>();
+        let target = |location, id, label| {
+            self.bar_drop_target(id, location, None, vertical, cx)
+                .test_support()
+                .role(Role::Group)
+                .aria_label(label)
+                .when(vertical, |this| this.w_full().min_h(target_length))
+                .when(!vertical, |this| this.h_full().min_w(target_length))
         };
-        let expanded_width: f32 = visible
-            .iter()
-            .map(|&item| match bar.item(item).display {
-                ItemDisplay::Status | ItemDisplay::Text | ItemDisplay::Custom => 164.,
-                ItemDisplay::Indicator => 50.,
-                ItemDisplay::Icon | ItemDisplay::Badge => 44.,
-            })
-            .sum();
-        let compact = vertical || width < px(510.) || length < px(expanded_width);
-        let capacity = visible_slots(length, px(34.), visible.len()).min(visible.len());
-        let overflow = visible.split_off(capacity);
-        let group = |location, id, label| {
+        let group = |location, append| {
             div()
                 .flex()
                 .flex_shrink_0()
@@ -610,18 +684,21 @@ impl WorkspaceView {
                     visible
                         .iter()
                         .copied()
-                        .filter(|&item| bar.item(item).location == location)
-                        .filter_map(|item| self.bar_item(item, anchor, compact, cx)),
+                        .filter(|&(item, _, _)| bar.item(item).location == location)
+                        .filter_map(|(item, width, compact)| {
+                            self.bar_item(
+                                item,
+                                anchor,
+                                compact,
+                                vertical,
+                                if vertical { px(32.) } else { width },
+                                cx,
+                            )
+                        }),
                 )
-                .child(
-                    self.bar_drop_target(id, location, None, cx)
-                        .test_support()
-                        .role(Role::Group)
-                        .aria_label(label)
-                        .when(vertical, |this| this.w_full().h(px(14.)))
-                        .when(!vertical, |this| this.w(px(14.)).h_full()),
-                )
+                .children(append)
         };
+        let owner = cx.weak_entity();
         let theme = cx.theme();
         let thickness = bar.density.thickness(vertical);
         let extensions = div()
@@ -644,17 +721,34 @@ impl WorkspaceView {
             .when(position == BarPosition::Right, |this| this.border_l_1())
             .border_color(theme.border)
             .bg(theme.sidebar)
-            .child(group(
-                ItemLocation::Leading,
-                "drop-bar-leading",
-                "Drop in Leading",
-            ))
-            .child(div().flex_1())
+            .child(group(ItemLocation::Leading, None))
+            .when(editing, |this| {
+                this.child(
+                    target(ItemLocation::Leading, "drop-bar-leading", "Drop in Leading").flex_1(),
+                )
+                .child(
+                    target(
+                        ItemLocation::Trailing,
+                        "drop-bar-trailing-space",
+                        "Append to Trailing",
+                    )
+                    .flex_1(),
+                )
+            })
+            .when(!editing, |this| this.child(div().flex_1()))
             .child(group(
                 ItemLocation::Trailing,
-                "drop-bar-trailing",
-                "Drop in Trailing",
+                editing.then(|| {
+                    target(
+                        ItemLocation::Trailing,
+                        "drop-bar-trailing",
+                        "Drop in Trailing",
+                    )
+                    .when(vertical, |this| this.h(target_length))
+                    .when(!vertical, |this| this.w(target_length))
+                }),
             ))
+            .context_menu(move |menu, _, _| menu.item(Self::edit_bar_menu_item(owner.clone())))
             .children((!overflow.is_empty()).then(|| {
                 self.overflow_menu(
                     PopoverTrigger::BarOverflow,
@@ -813,35 +907,39 @@ impl WorkspaceView {
         let bar = self.effective_bar(cx);
         let mut pinned: Vec<_> = bar
             .items(ItemLocation::TitleBar)
-            .filter(|&item| self.item_status(item, cx).is_some())
+            .filter(|&item| self.presented_bar_status(item, cx).is_some())
             .collect();
         // Keep a readable title and the workspace return button within the chrome.
-        let budget = (available - px(200.)).max(px(0.));
+        let edit_space = if self.bar_is_editing() {
+            px(18.)
+        } else {
+            px(0.)
+        };
+        let budget = (available - px(200.) - edit_space).max(px(0.));
         let slots = visible_slots(budget, px(36.), pinned.len() + controls.len());
         let system_slots = slots.min(controls.len());
         let hidden_pins = pinned.split_off(slots.saturating_sub(system_slots).min(pinned.len()));
         let mut controls = controls;
         let hidden_controls = controls.split_off(system_slots);
-        let show_separator =
-            !pinned.is_empty() || self.bar.dragging.is_some_and(|_| cx.has_active_drag());
+        let show_separator = !pinned.is_empty() || self.bar_is_editing();
         div()
             .flex()
             .items_center()
             .flex_shrink_0()
             .gap_1()
-            .child(
-                self.bar_drop_target("drop-title-bar", ItemLocation::TitleBar, None, cx)
+            .children(
+                pinned.into_iter().filter_map(|item| {
+                    self.bar_item(item, Anchor::TopRight, true, false, px(32.), cx)
+                }),
+            )
+            .children(self.bar_is_editing().then(|| {
+                self.bar_drop_target("drop-title-bar", ItemLocation::TitleBar, None, false, cx)
                     .test_support()
                     .role(Role::Group)
                     .aria_label("Drop in Title Bar")
                     .w(px(14.))
-                    .h(px(24.)),
-            )
-            .children(
-                pinned
-                    .into_iter()
-                    .filter_map(|item| self.bar_item(item, Anchor::TopRight, true, cx)),
-            )
+                    .h(px(24.))
+            }))
             .children((show_separator && !controls.is_empty()).then(|| {
                 div()
                     .h(px(17.))
@@ -877,7 +975,7 @@ impl WorkspaceView {
         let detail = self
             .bar
             .overflow_item
-            .filter(|item| items.contains(item))
+            .filter(|item| !self.bar_is_editing() && items.contains(item))
             .and_then(|item| {
                 let render = item.registration().1.popover?;
                 Some((item, render, self.item_status(item, cx)?.0))
@@ -888,7 +986,13 @@ impl WorkspaceView {
             }
             _ => ("extension-bar-overflow", "More extension items"),
         };
+        let editing = self.bar_is_editing();
         let button = Button::new(id)
+            .w(px(32.))
+            .when(
+                matches!(anchor, Anchor::LeftCenter | Anchor::RightCenter),
+                |button| button.h(px(23.)),
+            )
             .small()
             .ghost()
             .icon(IconName::Ellipsis)
@@ -920,29 +1024,34 @@ impl WorkspaceView {
                         let popover = cx.weak_entity();
                         div()
                             .id(format!("overflow-drag-{}", item.key()))
-                            .on_drag(
-                                BarDrag {
-                                    workspace: origin.workspace,
-                                    item,
-                                },
-                                move |drag, _, window, cx| {
-                                    let _ =
-                                        popover.update(cx, |state, cx| state.dismiss(window, cx));
-                                    let _ = drag_owner.update(cx, |view, cx| {
-                                        view.bar.popover = None;
-                                        view.bar.overflow_item = None;
-                                        view.bar.dragging = Some(*drag);
-                                        cx.notify();
-                                    });
-                                    cx.new(|_| DragLabel(drag.item.label()))
-                                },
-                            )
+                            .when(editing, |element| {
+                                element.cursor_grab().on_drag(
+                                    BarDrag {
+                                        workspace: origin.workspace,
+                                        item,
+                                    },
+                                    move |drag, _, window, cx| {
+                                        let _ = popover
+                                            .update(cx, |state, cx| state.dismiss(window, cx));
+                                        let _ = drag_owner.update(cx, |view, cx| {
+                                            view.bar.popover = None;
+                                            view.bar.overflow_item = None;
+                                            view.bar.dragging = Some(*drag);
+                                            cx.notify();
+                                        });
+                                        cx.new(|_| DragLabel(drag.item.label()))
+                                    },
+                                )
+                            })
                             .child(
                                 Button::new(format!("overflow-{}", item.key()))
                                     .small()
                                     .ghost()
                                     .label(item.label())
                                     .on_click(cx.listener(move |state, _, window, cx| {
+                                        if editing {
+                                            return;
+                                        }
                                         let has_popover = item.registration().1.popover.is_some();
                                         if !has_popover {
                                             state.dismiss(window, cx);
@@ -1000,7 +1109,8 @@ impl WorkspaceView {
 #[cfg(test)]
 mod tests {
     use super::{
-        Bar, ExtensionItem, ItemVisibility, Origin, PopoverTrigger, visible_slots, visible_status,
+        Bar, ExtensionItem, ItemVisibility, Origin, PopoverTrigger, fit_bar_items, visible_slots,
+        visible_status,
     };
 
     #[test]
@@ -1041,6 +1151,28 @@ mod tests {
                 .1
         );
         assert!(visible_status(status, ItemVisibility::Hidden, false).is_none());
+    }
+
+    #[test]
+    fn fitting_keeps_short_statuses_and_compacts_before_overflowing() {
+        let entries = [
+            (ExtensionItem::Git, px(82.), false),
+            (ExtensionItem::Editor, px(32.), false),
+            (ExtensionItem::Git, px(160.), false),
+        ];
+        for (length, count, widths) in [
+            (274., 3, [82., 32., 160.]),
+            (146., 3, [82., 32., 32.]),
+            (96., 3, [32., 32., 32.]),
+            (95., 1, [32., 32., 32.]),
+        ] {
+            let mut items = entries;
+            assert_eq!(
+                fit_bar_items(&mut items, px(length), px(32.), px(32.), false),
+                count
+            );
+            assert_eq!(items.map(|(_, width, _)| width), widths.map(px));
+        }
     }
 
     #[test]
