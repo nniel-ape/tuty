@@ -66,9 +66,11 @@ Click Editor to open its working view. Click Git to inspect the branch and appro
 
 ## Signature themes
 
-Startup and **Reset to Defaults** select **Tuty Dark**, with a near-black interface (`#0A0A0A`) and a black terminal. **Tuty Porcelain** uses warm `#FFF8EE` for both backgrounds. **Tuty Aubergine** uses deep plum `#410B35` for both. **System** follows the saved light and dark choices. Missing or mismatched interface themes fall back to Porcelain for light mode and Dark for dark mode.
+Startup and **Reset to Defaults** select **Tuty Dark**, with a near-black interface (`#0A0A0A`) and a black terminal. **Tuty Porcelain** uses warm `#FFF8EE` for both backgrounds. **Tuty Aubergine** uses smoky plum `#1C181E` with `#221D25` panels. **System** follows the saved light and dark choices. Missing or mismatched interface themes fall back to Porcelain for light mode and Dark for dark mode.
 
-Tangerine (`#FF621F`) marks primary actions and focus. Primary labels stay black on Soft Orange (`#FF854D`) hover. Dark themes use Soft Orange links. Porcelain uses dark orange links (`#873400`) so Markdown underlines stay orange. Command-hover in the terminal uses a Soft Orange underline. Sidebar notification text and counts use the link foreground. Selection uses Muted Plum (`#35172D`) on Dark, lighter plum on Aubergine and a pale plum tint on Porcelain. Normal and muted text, links, primary labels and default terminal text target at least 4.5:1 contrast.
+Dark and Aubergine use `#F47A42` for focus, the active tab indicator and primary buttons. Links and primary button hover use `#F59869`. Dark uses graphite `#262626` for active rows and `#404040` for text selection. Aubergine uses `#352E39` and `#4A3F4F` respectively. Porcelain retains Tangerine (`#FF621F`), Soft Orange hover (`#FF854D`), dark orange links (`#873400`) and pale plum selection. Sidebar notification text and counts use the link foreground. Command-hover underlines follow the terminal palette. Normal and muted text, links, primary labels and default terminal text target at least 4.5:1 contrast.
+
+**Appearance → Dock icon** defaults to **Follow Theme**. The running app uses **Plum** for dark interfaces and **Orange** for light interfaces, independent of terminal colors. Choosing either icon explicitly pins it across theme changes and restarts. The application bundle uses Plum in Finder.
 
 **Terminal → Colors → Inherit** follows interface changes in open shells. A separate terminal palette stays fixed across interface changes. Programs keep explicit RGB colors.
 
