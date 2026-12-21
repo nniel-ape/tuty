@@ -8,6 +8,7 @@ import signal
 import socket as unix_socket
 import struct
 import subprocess
+import sys
 import tempfile
 
 from smoke import AppProcess, BIN, Wire, until
@@ -540,6 +541,27 @@ def check_agent_mail(root, socket, cli, sender):
     assert "pending_messages" not in next(item for item in after["surfaces"] if item["id"] == surface)
 
 
+def check_large_terminal_buffer(root, socket, cli):
+    # Keep the process alive after printing so the request reads history, not the archived viewport.
+    token = "क्‍ष"
+    child = ("import sys,time; sys.stdout.write((" + repr(token * 250 + "\n")
+             + ") * 9800 + 'END\\n'); sys.stdout.flush(); time.sleep(60)")
+    wire = Wire(socket)
+    try:
+        session = wire.request("create", {
+            "cwd": str(root), "program": sys.executable, "args": ["-c", child],
+            "size": {"columns": 500, "rows": 24, "cell_width": 8, "cell_height": 16},
+        })["value"]["id"]
+    finally:
+        wire.close()
+    try:
+        until(lambda: "END" in cli("session", "text", session).splitlines(), timeout=15)
+        body = cli("session", "text", session, "--all", json_result=True)
+        assert body.endswith("\nEND") and body.count(token) == 2_450_000
+    finally:
+        cli("session", "terminate", session)
+
+
 def main():
     root = Path(tempfile.mkdtemp(prefix="tuty-automation-", dir="/tmp"))
     root.chmod(0o700)
@@ -855,6 +877,7 @@ args = [{json.dumps(str(removed_hook_marker))}]
         assert [event["kind"] for event in restarted_events] == ["activity", "exited"], restarted_events
         assert all(event["workspace"] == destination for event in restarted_events), restarted_events
         check_agent_mail(root, socket, cli, peer)
+        check_large_terminal_buffer(root, socket, cli)
         print(json.dumps({"passed": True, "artifacts": str(root), "events": batch["cursor"],
                           "moved_session": id, "exit_code": 7}, indent=2))
     finally:

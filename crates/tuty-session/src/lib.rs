@@ -317,7 +317,13 @@ impl Session {
 
     fn call(&self, operation: Operation) -> Result<Reply> {
         let mut socket = UnixStream::connect(&self.endpoint)?;
-        socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+        // A full scrollback snapshot can take longer to assemble and encode than a viewport.
+        let response_timeout = if matches!(operation, Operation::Buffer(_)) {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(500)
+        };
+        socket.set_read_timeout(Some(response_timeout))?;
         socket.set_write_timeout(Some(Duration::from_millis(500)))?;
         write_message(&mut socket, &operation)?;
         read_message(socket)
