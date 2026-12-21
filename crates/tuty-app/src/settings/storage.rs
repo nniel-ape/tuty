@@ -251,6 +251,42 @@ mod tests {
     };
 
     #[test]
+    fn signature_theme_storage_system_override_and_reset() {
+        use super::super::{Catalog, ThemeMode, resolve_theme};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.toml");
+        let dir = root.path().join(".config/zed/themes");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("paper.json"), r##"{"themes":[{"name":"Paper","appearance":"light","style":{"terminal.background":"#fedcba"}}]}"##).unwrap();
+        let catalog = Catalog::from_home(Some(root.path()));
+        let defaults = Appearance::default();
+        let mut a = defaults.clone();
+        a.appearance.theme = ColorMode::System;
+        a.appearance.dark = "Tuty Aubergine".into();
+        a.appearance.light = "Paper · Zed/paper".into();
+        a.terminal.theme = "Tuty Dark".into();
+        save(&path, &Edit::between(&defaults, &a, false)).unwrap();
+        let mut saved = load(&path).unwrap();
+        assert!(saved == a);
+        for (system, bg) in [(ThemeMode::Light, 0xfedcba), (ThemeMode::Dark, 0x410b35)] {
+            let (mode, _, colors) = resolve_theme(&saved, system, &catalog);
+            assert_eq!(mode, system);
+            assert_eq!(colors.background, 0);
+            let mut inherited = saved.clone();
+            inherited.terminal.theme = "Inherit".into();
+            assert_eq!(resolve_theme(&inherited, system, &catalog).2.background, bg);
+        }
+        save(&path, &Edit::between(&saved, &defaults, true)).unwrap();
+        saved = load(&path).unwrap();
+        assert!(saved == defaults);
+        assert!(
+            resolve_theme(&saved, ThemeMode::Light, &catalog)
+                .0
+                .is_dark()
+        );
+    }
+
+    #[test]
     fn preferences_round_trip_reset_and_report_invalid_paths() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("settings/settings.toml");

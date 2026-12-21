@@ -226,14 +226,43 @@ def main():
         for page in ("General", "Interface", "Terminal", "Appearance"):
             window.command("click id:" + page)
             window.command("screenshot " + str(root / (page + "-dark.png")))
-        if theme := os.environ.get("TUTY_TEST_DARK_THEME"):
+
+        def choose_dark(theme):
             window.command("click id:dark-theme")
             until(lambda: any(e["focused"] for e in window.command("find role:textinput")["elements"]))
             window.command("type delay=2 " + theme)
             window.command("key enter")
             until(lambda: any(theme in e["value"] for e in shown("dark-theme")))
+
+        def signature_theme(name, background):
+            window.command("screenshot " + str(root / f"settings-{name}.png"))
+            window.command("key escape")
+            until(lambda: not shown("appearance-settings"))
+            mark("shell-" + name, "Alpha", session)
+            image = root / f"shell-{name}.png"
+            window.command("screenshot " + str(image))
+            # macOS ships sips. BMP exposes the terminal fill as BGR bytes.
+            bitmap = image.with_suffix(".bmp")
+            subprocess.run(["sips", "-c", "200", "200", "-s", "format", "bmp", image, "--out", bitmap],
+                           check=True, stdout=subprocess.DEVNULL)
+            data = bitmap.read_bytes()
+            bitmap.unlink()
+            assert data.count(bytes.fromhex(background)[::-1]) > 10000, name
+            window.command("key cmd-,")
+            until(lambda: shown("appearance-settings"))
+            window.command("click id:Appearance")
+
+        signature_theme("dark", "000000")
+        choose_dark("Tuty Aubergine")
+        signature_theme("aubergine", "410b35")
+        window.command("click id:theme-light")
+        signature_theme("porcelain", "fff8ee")
+        window.command("click id:theme-dark")
+        if theme := os.environ.get("TUTY_TEST_DARK_THEME"):
+            choose_dark(theme)
             window.command("screenshot " + str(root / "imported-theme.png"))
             checked.append("selected installed Zed theme " + theme)
+        checked.append("signature themes repaint the same live shell")
         window.command("click id:theme-light")
         for page, control, font in (
             ("Appearance", "interface-font", "Helvetica"),

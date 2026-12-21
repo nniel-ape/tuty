@@ -1,9 +1,13 @@
 //! Read color data only. Never load Zed extension code.
 use super::{TerminalColors, Theme};
-use gpui_kit::{Global, Hsla, rgba};
+use gpui_kit::{Global, Hsla, rgb, rgba};
 use serde::Deserialize;
 use serde_json_lenient::Value;
 use std::{fs, path::Path};
+
+pub(super) const DARK: &str = "Tuty Dark";
+pub(super) const LIGHT: &str = "Tuty Porcelain";
+const TANGERINE: u32 = 0xff621f;
 
 pub(super) struct Catalog(pub Vec<Entry>);
 impl Global for Catalog {}
@@ -24,7 +28,21 @@ pub(super) struct Ui {
     hover: Hsla,
     selected: Hsla,
     accent: Hsla,
+    link: Hsla,
+    highlight: Hsla,
 }
+fn luminance(color: Hsla) -> f32 {
+    let c = color.to_rgb();
+    let linear = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
+
 impl Ui {
     pub fn apply(self, t: &mut Theme) {
         let c = &mut t.colors;
@@ -40,19 +58,32 @@ impl Ui {
         c.muted = self.surface;
         c.accent = self.hover;
         c.accent_foreground = self.text;
+        c.list = self.surface;
+        c.list_even = self.surface;
+        c.list_active_border = self.accent;
+        c.selection = self.selected;
+        c.link = self.link;
+        c.link_hover = self.link;
+        c.link_active = self.link;
         c.list_hover = self.hover;
         c.list_active = self.selected;
         c.sidebar_accent = self.selected;
         c.sidebar_accent_foreground = self.text;
+        c.button = self.surface;
         c.button_foreground = self.text;
         c.button_hover = self.hover;
         c.button_active = self.selected;
         c.button_primary = self.accent;
-        c.button_primary_foreground = if self.accent.l > 0.6 {
+        c.button_primary_hover = self.highlight;
+        c.button_primary_active = self.accent;
+        c.button_primary_foreground = if luminance(self.accent) >= 0.175 {
             gpui_kit::black()
         } else {
             gpui_kit::white()
         };
+        c.primary_foreground = c.button_primary_foreground;
+        c.primary_hover = self.highlight;
+        c.primary_active = self.accent;
         c.title_bar = self.background;
         c.title_bar_border = self.border;
         c.primary = self.accent;
@@ -95,19 +126,23 @@ impl Entry {
         let color = |k: &str, d: u32, l: u32| -> Hsla {
             rgba(hex(&s[k]).unwrap_or(((if dark { d } else { l }) << 8) | 255)).into()
         };
+        let accent = color("text.accent", TANGERINE, TANGERINE);
+        let highlight = hex(&s["text.accent"])
+            .map_or(rgb(super::SOFT_ORANGE), rgba)
+            .into();
         let ui = Ui {
-            background: color("background", 0x0a0a0a, 0xfafafa),
+            background: color("background", 0x0a0a0a, 0xfff8ee),
             text: color(
                 if s["text"].is_null() {
                     "foreground"
                 } else {
                     "text"
                 },
-                0xbbbbbb,
-                0x303238,
+                0xdedede,
+                0x35172d,
             ),
-            muted: color("text.muted", 0x888888, 0x676970),
-            border: color("border", 0x333333, 0xdedee2),
+            muted: color("text.muted", 0xb0a9ac, 0x614650),
+            border: color("border", 0x333333, 0xe0cdbf),
             panel: color(
                 if s["panel.background"].is_null() {
                     "background"
@@ -115,12 +150,14 @@ impl Entry {
                     "panel.background"
                 },
                 0x0a0a0a,
-                0xf6f6f7,
+                0xf9efe3,
             ),
             surface: color("elevated_surface.background", 0x1a1a1a, 0xffffff),
-            hover: color("element.hover", 0x252525, 0xececef),
-            selected: color("element.selected", 0x303033, 0xdde5f4),
-            accent: color("text.accent", 0x78aaff, 0x235ecb),
+            hover: color("element.hover", 0x342018, 0xffdfca),
+            selected: color("element.selected", 0x35172d, 0xe1cdd4),
+            accent,
+            highlight,
+            link: color("link_text.hover", super::SOFT_ORANGE, 0x61243c),
         };
         let mut colors = TerminalColors::new(dark);
         let rgb = |v: &Value| hex(v).map(|n| n >> 8);
@@ -157,15 +194,32 @@ impl Entry {
 }
 impl Catalog {
     pub fn builtin() -> Self {
-        Self(vec![
-            Entry::new("Tuty Dark".into(), true, &Value::Null),
-            Entry::new("Tuty Light".into(), false, &Value::Null),
-        ])
+        let dark = Entry::new(DARK.into(), true, &Value::Null);
+        let light = Entry::new(LIGHT.into(), false, &Value::Null);
+        let mut plum = Entry::new("Tuty Aubergine".into(), true, &Value::Null);
+        plum.ui = Ui {
+            background: rgb(0x410b35).into(),
+            panel: rgb(0x36092c).into(),
+            surface: rgb(0x50143f).into(),
+            border: rgb(0x76385e).into(),
+            text: rgb(0xfff1f8).into(),
+            muted: rgb(0xe4bcd5).into(),
+            hover: rgb(0x592136).into(),
+            selected: rgb(0x63234e).into(),
+            ..plum.ui
+        };
+        plum.colors.background = 0x410b35;
+        plum.colors.foreground = 0xfff1f8;
+        plum.colors.selection = plum.ui.selected;
+        Self(vec![dark, light, plum])
     }
     pub fn load() -> Self {
+        Self::from_home(std::env::var_os("HOME").as_deref().map(Path::new))
+    }
+    pub(super) fn from_home(home: Option<&Path>) -> Self {
         let mut result = Self::builtin();
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = Path::new(&home);
+        let builtins = result.0.len();
+        if let Some(home) = home {
             result.scan(
                 &home.join("Library/Application Support/Tuty/themes"),
                 "Tuty",
@@ -179,7 +233,7 @@ impl Catalog {
                 );
             }
         }
-        result.0[2..].sort_by(|a, b| a.label.cmp(&b.label));
+        result.0[builtins..].sort_by(|a, b| a.label.cmp(&b.label));
         result
     }
     fn scan(&mut self, dir: &Path, source: &str) {
@@ -228,6 +282,96 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn signature_theme_brand_roles_and_contrast() {
+        let check = |fg: Hsla, bg: Hsla| {
+            let a = luminance(fg) + 0.05;
+            let b = luminance(bg) + 0.05;
+            let ratio = a.max(b) / a.min(b);
+            assert!(ratio >= 4.5, "{fg:?} on {bg:?}: {ratio}");
+        };
+        for entry in Catalog::builtin().0 {
+            let mut theme = Theme::default();
+            entry.ui.apply(&mut theme);
+            let c = theme.colors;
+            assert_eq!(c.ring, Hsla::from(rgb(0xff621f)));
+            assert_eq!(c.primary, c.ring);
+            assert_eq!(c.button_primary, c.primary);
+            assert_eq!(c.button_primary_hover, Hsla::from(rgb(0xff854d)));
+            assert_eq!(
+                c.link,
+                if entry.dark {
+                    c.button_primary_hover
+                } else {
+                    rgb(0x61243c).into()
+                }
+            );
+            assert_eq!(c.selection, entry.colors.selection);
+            assert_eq!(
+                c.selection,
+                Hsla::from(rgb(match entry.label.as_str() {
+                    "Tuty Dark" => 0x35172d,
+                    "Tuty Aubergine" => 0x63234e,
+                    _ => 0xe1cdd4,
+                }))
+            );
+            for bg in [
+                c.background,
+                c.sidebar,
+                c.popover,
+                c.list_hover,
+                c.list_active,
+                c.selection,
+                c.button,
+                c.button_hover,
+                c.button_active,
+            ] {
+                for fg in [
+                    c.foreground,
+                    c.muted_foreground,
+                    c.link,
+                    c.link_hover,
+                    c.link_active,
+                ] {
+                    check(fg, bg);
+                }
+            }
+            for bg in [
+                c.button_primary,
+                c.button_primary_hover,
+                c.button_primary_active,
+            ] {
+                check(c.button_primary_foreground, bg);
+            }
+            for bg in [entry.colors.background_hsla(), entry.colors.selection] {
+                check(entry.colors.foreground_hsla(), bg);
+            }
+        }
+    }
+
+    #[test]
+    fn signature_theme_imports_follow_builtins_sorted_by_label() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".config/zed/themes");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("pair.json"),r#"{"themes":[{"name":"Zulu","appearance":"dark","style":{}},{"name":"Alpha","appearance":"light","style":{}}]}"#).unwrap();
+        let catalog = Catalog::from_home(Some(root.path()));
+        assert_eq!(
+            catalog
+                .0
+                .iter()
+                .map(|e| e.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Tuty Dark",
+                "Tuty Porcelain",
+                "Tuty Aubergine",
+                "Alpha · Zed/pair",
+                "Zulu · Zed/pair"
+            ]
+        );
+    }
+
     #[test]
     fn skips_broken_files_and_maps_both_variants() {
         let dir = tempfile::tempdir().unwrap();

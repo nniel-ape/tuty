@@ -873,10 +873,15 @@ impl TerminalView {
                 } else {
                     self.cell_width
                 };
-                if cell.underline || hovered.as_ref().is_some_and(|range| range.contains(&index)) {
+                let link = hovered.as_ref().is_some_and(|range| range.contains(&index));
+                if cell.underline || link {
                     window.paint_quad(fill(
                         Bounds::new(point(x, y + self.cell_height - px(2.)), size(width, px(1.))),
-                        color(foreground),
+                        if link {
+                            rgb(settings::SOFT_ORANGE).into()
+                        } else {
+                            color(foreground)
+                        },
                     ));
                 }
                 if cell.strike {
@@ -1259,7 +1264,96 @@ fn icon_overhang(text: &str, col: usize, columns: usize, next: Option<&str>) -> 
 }
 #[cfg(test)]
 mod tests {
-    use super::icon_overhang;
+    use super::{
+        Arc, ColorSources, Command, Connection, PathBuf, Rgb, SessionId, SessionInfo, Size, Status,
+        TerminalView, Updates, icon_overhang, settings,
+    };
+    use gpui_kit::{Hsla, TestAppContext, component::ActiveTheme, rgb};
+    #[gpui_kit::test]
+    fn signature_theme_live_terminal(cx: &mut TestAppContext) {
+        use settings::ColorMode::{Dark, Light};
+        let (connection, requests) = Connection::for_test();
+        let id = SessionId::new();
+        let mut emulator = tuty_terminal::Terminal::new(Size::default());
+        emulator.advance(b"X\x1b[38;2;1;2;3mY");
+        let screen = Arc::new(emulator.screen(0, Status::Running));
+        cx.update(gpui_kit::init);
+        let handle = cx.add_window(|window, cx| {
+            settings::Startup::for_test().install(window, cx);
+            let mut view = TerminalView::with_connection(connection, window, cx);
+            view.apply(
+                Updates {
+                    active: Some(SessionInfo {
+                        id,
+                        pid: 42,
+                        cwd: PathBuf::from("/tmp"),
+                        title: "Test".into(),
+                        status: Status::Running,
+                    }),
+                    connected: Some(true),
+                    screen: Some(screen.clone()),
+                    ..Updates::default()
+                },
+                cx,
+            );
+            view
+        });
+        for (mode, dark, terminal, ui, bg) in [
+            (Dark, "Tuty Dark", "Inherit", 0x0a0a0a, 0),
+            (Dark, "Tuty Aubergine", "Inherit", 0x410b35, 0x410b35),
+            (Light, "Tuty Aubergine", "Inherit", 0xfff8ee, 0xfff8ee),
+            (Light, "Tuty Aubergine", "Tuty Dark", 0xfff8ee, 0),
+            (Dark, "Tuty Aubergine", "Tuty Dark", 0x410b35, 0),
+            (Dark, "Tuty Aubergine", "Inherit", 0x410b35, 0x410b35),
+        ] {
+            cx.update(|cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        settings::change_for_test(window, cx, |a| {
+                            a.appearance.theme = mode;
+                            a.appearance.dark = dark.into();
+                            a.terminal.theme = terminal.into();
+                        });
+                    })
+                    .unwrap()
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                handle
+                    .update(cx, |view, _, cx| {
+                        assert_eq!(cx.theme().background, Hsla::from(rgb(ui)));
+                        let colors = settings::colors(cx);
+                        assert_eq!(colors.background, bg);
+                        let active = view.active.as_ref().unwrap();
+                        assert_eq!((active.id, active.pid), (id, 42));
+                        assert!(Arc::ptr_eq(view.screen.as_ref().unwrap(), &screen));
+                        let mut sources = ColorSources::decode(&screen.color_sources);
+                        for (i, expected) in [colors.terminal_palette().foreground, Rgb(1, 2, 3)]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let source = sources.next().unwrap_or_default();
+                            assert_eq!(
+                                colors.resolve(
+                                    source.foreground,
+                                    screen.cells[i].foreground,
+                                    false
+                                ),
+                                expected
+                            );
+                        }
+                        assert_eq!(view.palette, Some(colors.terminal_palette()));
+                    })
+                    .unwrap()
+            });
+        }
+        assert!(
+            requests
+                .try_iter()
+                .any(|cmd| matches!(cmd, Command::Palette(_)))
+        );
+    }
+
     #[test]
     fn nerd_icons_can_use_a_space_but_not_text_or_the_next_row() {
         assert!(icon_overhang("", 1, 5, Some(" ")));
