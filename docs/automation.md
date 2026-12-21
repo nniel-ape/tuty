@@ -1,5 +1,7 @@
 # Automation
 
+See [AGTerm local CLI coverage](agterm-cli.md) for the command-by-command port status.
+
 The running Tuty application owns workspaces, control events and hooks. CLI commands can create a layout and run programs after the last window closes. After Command-Q, use `tuty open` to restart the workspace API. Terminal helpers keep running across application exits.
 
 ## Script a layout
@@ -26,7 +28,62 @@ tuty events --json
 - `session text` returns the current viewport. Use `--scroll N` to move it back by N rows.
 - Shells inherit `TUTY_SOCKET`, `TUTY_SESSION_ID`, and, for workspace terminals, `TUTY_WORKSPACE_ID` and `TUTY_SURFACE_ID`. Explicit IDs take precedence. An exited ID fails input requests.
 - The automation command `tuty terminal close --surface <id>` removes the surface and leaves its session running. Use `tuty open --session <id>` to attach in a dedicated window or `tuty session terminate <id>` to stop it. The [workspace window's close actions](workspace.md#closing-terminals) stop the selected sessions.
-- `events --json` streams newline-delimited objects. `--after 0` replays available history. `--once` returns a batch including its cursor and whether retained history has a gap. Event sequence numbers belong to one application instance. After a disconnect, reconnect and read the current layout and session status. Hooks and live events pause while the application is closed. Events that occurred during that interval are observed through the resulting session status.
+- `events --json` streams newline-delimited objects. `--after 0` replays available history. `--once` returns a batch including its cursor and whether retained history has a gap. Use `--kind message,status` to filter and `--limit N` to page through matching events. A JSON batch includes the server's `run` ID. Pass it with `--run ID --after CURSOR` when resuming across CLI invocations. An old instance is rejected even when its cursor happens to match the new instance's sequence. Event sequence numbers belong to one application instance. After a disconnect, reconnect and read the current layout and session status. Hooks and live events pause while the application is closed. Events that occurred during that interval are observed through the resulting session status.
+
+## Control a tab and its panes
+
+```sh
+session=$(tuty session new --workspace "$workspace" --cwd "$PWD" --name Build -- cargo test)
+tuty session new --after "$session" --no-select -- cargo check
+tuty session select --target "$session"
+tuty session rename "Tests" --target "$session"
+tuty session context "Review PR 42" --target "$session"
+tuty session seen --target "$session"
+tuty session focus right --target "$session"
+tuty session swap --target "$session"
+tuty session resize --split-ratio 0.65 --target "$session"
+printf '%s' 'git status' | tuty session paste --stdin --target "$session"
+```
+
+The tab commands resolve a session ID to its current tab when applying the operation. Without `--target`, they use the caller's session when present, or the selected tab. Selecting a tab preserves its focused surface. Swapping panes preserves their processes, focus and divider fraction. Resizing uses the same 10–90 percent limits as Tuty's divider. `session reveal` queries the focused terminal owner for the live working directory and reveals it in Finder. An exited terminal uses its recorded directory. `session paste` uses the session's negotiated paste mode and reads the local clipboard unless given `--stdin`. It rejects empty input and NUL, preserves tabs and line endings, and replaces other ASCII control bytes with spaces.
+
+Open, hide, or show a split with `tuty session split visibility on|off|toggle --target ID`. The Command Palette offers **Toggle split visibility** for an existing split. The `--axis horizontal` option stacks the panes under a horizontal divider. `--axis vertical` places them side by side. Hidden panes keep running and remain addressable by session ID. `session split close` removes the secondary pane even while hidden. A busy terminal requires `--force`. Close an Editor or Git pane through its native close action.
+
+Use `session move WORKSPACE --target ID` to append a whole tab to a workspace, or `--before SESSION` and `--after SESSION` to place it beside a tab. Repeat `--target` to move several tabs in the supplied order. Two IDs in the same split identify one tab. Use `--to up|down|top|bottom` for one tab within its workspace. Both terminal processes and the tab-scoped scratch session keep their IDs and directories. Activity and exit events use the current placement or the last placement when a surface has been removed. The last placement of a live detached session survives application restarts. Shell environment variables still describe where the shell started. To transfer a tab containing a native tool to another project, move the tool out of that tab first.
+
+`session go --to next|prev|first|last|N` selects by tab order across workspaces. `N` is one-based. The command returns the selected tab’s focused session ID, or another terminal’s ID if a native tool has focus. A tab with no session returns JSON `null` and prints no ID in text mode. `workspace go --to next|prev` wraps across workspaces and restores each workspace's selected tab. `workspace move --to up|down|top|bottom` changes the project order.
+
+`session context TEXT` sets durable purpose text in the window title bar and in the tab's `context` field. Either pane of a split addresses the same context. The service trims outer spaces and requires a single printable line of at most 256 UTF-8 bytes. Use `session context --clear` to remove it. `session seen` dismisses the notification for one terminal. It leaves the selection, pane focus, activity status and progress intact. Both commands honor an explicit `--target`, then the caller's session if set.
+
+`session new --before SESSION` and `session new --after SESSION` insert a tab next to the anchor in its own project. Use `active` for the selected tab or a session ID from either pane. Relative placement supplies the workspace, so it cannot be combined with `--workspace`. `--no-select` preserves the active workspace, tab and pane. The new tab starts in the destination project's root unless given `--cwd`.
+
+`session duplicate --target SESSION` opens a fresh login shell after the source and selects it. Without `--target`, it uses `TUTY_SESSION_ID` when set and otherwise uses the selected tab. Pass `--target active` to select the source from the current workspace even when the caller belongs to another tab. It reads the live directory of the source tab's focused terminal. If a native tool has focus, it uses the tab's terminal. The new tab has its own session ID and automatic title. The tab menu and Command Palette offer **Duplicate Session**.
+
+`session close --target SESSION` removes the whole terminal tab and stops its sessions, including a hidden split pane. Repeat `--target` for several tabs. Two pane IDs in the same split still close one tab. Without an explicit target, Tuty uses `TUTY_SESSION_ID` if set or the selected tab. Use `--target active` to select the current tab explicitly. Every target is checked before the service commits the close. A busy terminal requires `--force`. Close tabs containing Editor or Git through their native close actions. The JSON reply lists the removed tab IDs in `tabs`, their count in `affected`, and the session IDs with confirmed exits in `closed`. If an exit is still unconfirmed after two seconds, its ID appears in `pending` and the CLI exits with an error. Tuty retains pending closes across restarts, retries through owners that are available, and clears each entry once exit is confirmed. A lost owner appears as a failed session while its close is pending.
+
+`session close --undoable` removes one or more tabs from view for a 10-second grace period. Their sessions keep running. Use the JSON reply's `undoID` with `session undo --target UNDO_ID`, or choose **Reopen Closed Tab** in the Command Palette for the latest eligible group. Reopening restores the same panes and their live sessions. The group and its deadline survive application restart. Tuty queues expired groups for the usual confirmed stop, including on startup if the app quit during the grace period. The workspace stays available for reopening until the close expires.
+
+`tuty surface cursor` prints the zero-based column of the selected tab's terminal, even while Scratch has input focus. Pass `--target SURFACE_ID` to read another terminal, including Scratch or a hidden split, or `--target quick` to read the Quick Terminal once it has been opened. A hidden Quick Terminal remains readable. With `--pane-id SURFACE_ID`, the target is `active` or the session ID of either pane in the same tab. JSON output contains `id` and `cursor.column`. The read leaves focus and layout intact. After natural exit the retained viewport supplies the final column while the surface still exists.
+
+`tuty workspace collapse` and `tuty workspace expand` set whether the sidebar shows the tabs of one project. They return its workspace ID. Without `--target`, they use the caller's workspace when set, then the active project. Explicit disclosure is persisted in the workspace's `collapsed` field. `tuty sidebar expand` shows every project's tabs. `tuty sidebar collapse` leaves the active project expanded, folds all other projects and scrolls the active project row into view. Repeating it can scroll the sidebar again without writing a new layout. The Command Palette offers **Expand Workspaces** and **Collapse Workspaces** for the same operations. The active project, selected tab and running terminals are preserved.
+
+## Session mail
+
+Each live terminal session has a mailbox. **Send Message** in Command Palette opens a recipient picker and a multiline composer. **Open Inbox** shows the current terminal's pending messages. Copying leaves the message pending. Acknowledging removes the message from the same queue that CLI readers see. Send to an explicit session ID, use `--peer` for the other terminal in the sender's split, or use `--workspace ID` to queue a copy for each other live terminal in that workspace. The sender defaults to `TUTY_SESSION_ID`. A script with no session context can send to explicit recipients or a workspace.
+
+```sh
+tuty msg send --peer 'Review the latest changes'
+tuty msg read --wait --timeout 30 --json
+tuty msg ack <message-id>
+tuty session wait --until 'Running tests' --timeout 30
+tuty session wait --id <session-id> --exit --json
+```
+
+Messages queue even when the recipient has yet to connect a reader. Reading leaves the oldest 32 messages pending. Acknowledge only after the recipient accepts the message. An adapter can wait in `msg read` or use the `message` event to wake up. The event carries the message ID and sender and recipient IDs. The message body is available through the mailbox.
+
+Messages can contain up to 64 KiB of UTF-8. Each mailbox holds up to 256 messages and 1 MiB of bodies. A send reports queued and rejected recipients separately, even when it exits with an error after a partial delivery. Queued means the workspace service recorded the message for a session it still observes as running. A process can exit before the service observes the exit or before it reads the message. Moving a session preserves its mail. Exiting a session or quitting the workspace service discards its pending mail. Terminal processes can continue running across a workspace service restart.
+
+`session wait --until` matches the current status text or a new status event. An unset status is `idle`. `--exit` waits for the process result instead. Mail reads and session waits exit with code 124 on timeout.
 
 ## User commands
 
@@ -54,7 +111,9 @@ The built-in shortcuts include `cmd-a` for selecting visible terminal text, `cmd
 
 ### Hooks
 
-Hooks run locally with the private runtime directory as their working directory. They inherit `TUTY_EVENT_JSON`, `TUTY_SOCKET` and the IDs present on the event. Supported triggers are `started`, `exited`, `layout`, `status`, `progress` and `notification`. The application queues events that match the loaded hooks and reports hook failures and queue gaps in the event stream. A hook gets five seconds to finish. Event payloads carry metadata, while reading terminal text is an explicit CLI operation.
+Hooks run locally with the private runtime directory as their working directory. They inherit `TUTY_EVENT_JSON`, `TUTY_SOCKET` and the IDs present on the event. Supported triggers are `app.launched`, `session.selected`, `pane.focused`, `started`, `exited`, `layout`, `status`, `progress`, `notification` and `message`. The app launch trigger fires once after the service starts. `session.selected` follows changes to the selected tab or workspace, including when the selection clears. `pane.focused` follows a surface change within the same selected tab.
+
+Use `tuty hooks list --json` to see the loaded hooks, current event sequence for a running hook, pending calls, completion and failure counts, and dropped calls. The queue retains up to 128 events and drops the oldest waiting event at capacity. `tuty hooks reload` reloads the same trusted configuration as `tuty reload-config`. Unchanged hooks preserve their pending calls and counters. Removing or replacing a hook discards its pending calls and lets its current invocation finish. An invalid reload leaves the active configuration in place. The application queues events that match the loaded hooks and reports hook failures and queue gaps in the event stream. A hook gets five seconds to finish. Event payloads carry metadata, while reading terminal text is an explicit CLI operation.
 
 ## Verification
 

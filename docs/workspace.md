@@ -1,6 +1,6 @@
 # Workspace model
 
-A window shows a collapsible tree of workspaces and their main tabs in the left sidebar. Selecting a tab opens its workspace and focuses that tab’s active pane. Each workspace has one project root for file navigation, Git and language services. Shells can change directory independently.
+A window shows a collapsible tree of workspaces and their main tabs in the left sidebar. Explicitly collapsing or expanding a project saves that preference. Selecting a tab opens its workspace and focuses that tab’s active pane, including when its project is collapsed in the sidebar. Each workspace has one project root for file navigation, Git and language services. Shells can change directory independently.
 
 ```text
 Window
@@ -18,7 +18,7 @@ A **session** owns a running terminal environment in an independent session proc
 
 Workspaces, tabs, surfaces and sessions have stable IDs. A pane position is a location, unsuitable for addressing a moving session. Moving an instance changes its placement while preserving identity, selection, cursor and unsaved edits.
 
-Each main tab has a layout tree. A leaf holds a surface. A split stores direction, size ratio and two children. Expose one surface or two resizable side-by-side panes in v1. Reserve nested and vertical splits for later.
+Each main tab has a layout tree. A leaf holds a surface. A split stores direction, size ratio and two children. Expose one surface or two resizable panes, side by side or stacked. Hiding a split shows its focused surface and keeps the other surface and session available. Selecting the hidden pane while maximized shows it without expanding the split. Nested splits remain reserved for later.
 
 ## Fullscreen tools
 
