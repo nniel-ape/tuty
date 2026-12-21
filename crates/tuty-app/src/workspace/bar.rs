@@ -25,6 +25,22 @@ use tuty_protocol::WorkspaceId;
 
 mod editor;
 
+#[derive(Clone, Copy)]
+enum Activation {
+    Popover(tuty_extension::BarPopover),
+    Direct { toggle: bool },
+}
+
+fn activation(item: ExtensionItem, show_git_popup: bool) -> Activation {
+    if item == ExtensionItem::Git && !show_git_popup {
+        return Activation::Direct { toggle: false };
+    }
+    match item.registration().1.popover {
+        Some(render) => Activation::Popover(render),
+        None => Activation::Direct { toggle: true },
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PopoverTrigger {
     Item(ExtensionItem),
@@ -557,27 +573,30 @@ impl WorkspaceView {
                     })),
             );
         let origin = self.origin();
-        let opened = if editing {
-            button.into_any_element()
-        } else if let Some(render) = item.registration().1.popover {
-            let owner = cx.weak_entity();
-            self.extension_popover(PopoverTrigger::Item(item), anchor, button, cx)
-                .content(move |_, window, cx| {
-                    render(
-                        &status,
-                        Self::popover_action(item, origin, &owner, cx),
-                        Self::popover_workspace(item, origin, &owner),
-                        window,
-                        cx,
-                    )
-                })
-                .into_any_element()
-        } else {
-            button
+        let opened = match activation(
+            item,
+            settings::current(cx).interface.show_git_popup_on_click,
+        ) {
+            _ if editing => button.into_any_element(),
+            Activation::Popover(render) => {
+                let owner = cx.weak_entity();
+                self.extension_popover(PopoverTrigger::Item(item), anchor, button, cx)
+                    .content(move |_, window, cx| {
+                        render(
+                            &status,
+                            Self::popover_action(item, origin, &owner, cx),
+                            Self::popover_workspace(item, origin, &owner),
+                            window,
+                            cx,
+                        )
+                    })
+                    .into_any_element()
+            }
+            Activation::Direct { toggle } => button
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    view.activate_bar_item(item, origin, true, window, cx);
+                    view.activate_bar_item(item, origin, toggle, window, cx);
                 }))
-                .into_any_element()
+                .into_any_element(),
         };
         let edit_owner = cx.weak_entity();
         let owner = cx.weak_entity();
@@ -972,12 +991,15 @@ impl WorkspaceView {
     ) -> Popover {
         let owner = cx.weak_entity();
         let origin = self.origin();
+        let show_git_popup = settings::current(cx).interface.show_git_popup_on_click;
         let detail = self
             .bar
             .overflow_item
             .filter(|item| !self.bar_is_editing() && items.contains(item))
             .and_then(|item| {
-                let render = item.registration().1.popover?;
+                let Activation::Popover(render) = activation(item, show_git_popup) else {
+                    return None;
+                };
                 Some((item, render, self.item_status(item, cx)?.0))
             });
         let (id, label) = match trigger {
@@ -1052,28 +1074,30 @@ impl WorkspaceView {
                                         if editing {
                                             return;
                                         }
-                                        let has_popover = item.registration().1.popover.is_some();
-                                        if !has_popover {
-                                            state.dismiss(window, cx);
-                                        }
-                                        let _ = owner.update(cx, |view, cx| {
-                                            if view.bar_item_origin(item)
-                                                == super::contributions::bar_origin(
-                                                    item.owner(),
-                                                    origin,
-                                                )
-                                                && view.bar_item_enabled(item, cx)
-                                            {
-                                                if has_popover {
-                                                    view.bar.overflow_item = Some(item);
-                                                    cx.notify();
-                                                } else {
+                                        match activation(item, show_git_popup) {
+                                            Activation::Direct { toggle } => {
+                                                state.dismiss(window, cx);
+                                                let _ = owner.update(cx, |view, cx| {
                                                     view.activate_bar_item(
-                                                        item, origin, true, window, cx,
+                                                        item, origin, toggle, window, cx,
                                                     );
-                                                }
+                                                });
                                             }
-                                        });
+                                            Activation::Popover(_) => {
+                                                let _ = owner.update(cx, |view, cx| {
+                                                    if view.bar_item_origin(item)
+                                                        == super::contributions::bar_origin(
+                                                            item.owner(),
+                                                            origin,
+                                                        )
+                                                        && view.bar_item_enabled(item, cx)
+                                                    {
+                                                        view.bar.overflow_item = Some(item);
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }
+                                        }
                                     })),
                             )
                     }))
@@ -1112,6 +1136,25 @@ mod tests {
         Bar, ExtensionItem, ItemVisibility, Origin, PopoverTrigger, fit_bar_items, visible_slots,
         visible_status,
     };
+
+    #[test]
+    fn git_click_selects_open_or_popup_without_changing_editor_toggle() {
+        use super::{Activation, activation};
+        assert!(matches!(
+            activation(ExtensionItem::Git, false),
+            Activation::Direct { toggle: false }
+        ));
+        assert!(matches!(
+            activation(ExtensionItem::Git, true),
+            Activation::Popover(_)
+        ));
+        for enabled in [false, true] {
+            assert!(matches!(
+                activation(ExtensionItem::Editor, enabled),
+                Activation::Direct { toggle: true }
+            ));
+        }
+    }
 
     #[test]
     fn disappearing_item_clears_its_direct_and_overflow_popover_state() {

@@ -31,6 +31,31 @@ def main():
         window = Window(root, None)
         command = window.command
 
+        settings = root / "settings.toml"
+
+        def toggle_popup(expected):
+            command("key cmd-,")
+            command("click id:Extensions")
+            command('click id:"Show Git popup on click"')
+            until(lambda: settings.exists() and tomllib.loads(settings.read_text()).get(
+                "interface", {}).get("show_git_popup_on_click") is expected)
+            command("key escape")
+            until(lambda: not shown("appearance-settings"))
+
+        def open_git(overflow=None):
+            if overflow:
+                command("click id:" + overflow)
+                first("overflow-git")
+                command("click id:overflow-git")
+            else:
+                command("click id:extension-bar-git")
+            until(lambda: shown("git") and not shown("workspace-dashboard"))
+            assert not shown("git-bar-status") and not shown("overflow-git")
+
+        def close_git():
+            command("key cmd-alt-g")
+            until(lambda: not shown("return-to-workspace") and shown("terminal"))
+
         def shown(id):
             return command("find id:" + id)["elements"]
 
@@ -90,6 +115,23 @@ def main():
         until(lambda: not shown("sidebar-actions") and first("extension-bar")["bounds"]["x"] == 0)
         command("resize 1000 700")
         check_bottom_row(27)
+        open_git()
+        open_git()
+        close_git()
+        command("key cmd-alt-0")
+        first("workspace-dashboard")
+        open_git()
+        close_git()
+        begin_edit()
+        command("click id:extension-bar-git")
+        assert shown("finish-extension-bar-edit") and not shown("git") and not shown("git-bar-status")
+        done_edit()
+        # Leave room for only the overflow trigger.
+        command("resize 70 700")
+        open_git("extension-bar-overflow")
+        command("resize 1000 700")
+        close_git()
+        toggle_popup(True)
         before = size("before-popover")
         until(lambda: any("Git · x ·" in item["label"] for item in shown("extension-bar-git")))
         assert first("extension-bar")["bounds"]["y"] > 600
@@ -165,7 +207,6 @@ def main():
         command('click id:"editor-Always"')
         first("drag-extension-editor")
         command('drag id:drag-extension-editor id:extension-settings-git duration=320')
-        settings = root / "settings.toml"
 
         def editor_order():
             if settings.exists():
@@ -205,6 +246,16 @@ def main():
         actions = first("sidebar-actions")["bounds"]
         divider = first("sidebar-divider")["bounds"]
         assert actions["y"] + actions["height"] == divider["y"] + divider["height"]
+        toggle_popup(False)
+        assert first("extension-bar-git")["bounds"]["y"] < 50
+        open_git()
+        open_git()
+        close_git()
+        command("resize 420 450")
+        open_git("pinned-extension-overflow")
+        command("resize 1000 700")
+        close_git()
+        toggle_popup(True)
         command("resize 420 450")
         command("click id:pinned-extension-overflow")
         first("overflow-git")
@@ -456,7 +507,22 @@ def main():
         live = wire.request("list")["value"]
         assert any(info["id"] == terminal["session"]["id"]
                    and info["pid"] == terminal["session"]["pid"] for info in live)
-        print("Bar status, popover focus, PTY size, pinning, overflow and local Git actions passed.")
+        # Reopen the same profile and exercise the saved non-default choice.
+        window.disconnect()
+        window = None
+        wire.close()
+        wire = None
+        server.kill()
+        server.wait(timeout=5)
+        server = AppProcess(socket)
+        window = Window(root, None)
+        command = window.command
+        command("resize 1200 700")
+        first("extension-bar-git")
+        command("click id:extension-bar-git")
+        first("git-bar-status")
+        assert not shown("git")
+        print("Git click preferences, bar status, popover focus, PTY size, pinning, overflow and local Git actions passed.")
     finally:
         if window:
             window.disconnect()
