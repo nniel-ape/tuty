@@ -1,4 +1,4 @@
-use gpui_kit::{Hsla, rgb, rgba};
+use gpui_kit::{Hsla, rgb};
 use tuty_protocol::{PaletteColor, Rgb, TerminalPalette};
 
 #[derive(Clone)]
@@ -16,25 +16,25 @@ impl TerminalColors {
         if dark {
             Self {
                 cursor: None,
-                foreground: 0xbbbbbb,
+                foreground: 0xdedede,
                 background: 0x000000,
                 ansi: [
                     0x000000, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
                     0x5c6370, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xffffff,
                 ],
-                selection: rgba(0x528bff66).into(),
+                selection: rgb(0x35172d).into(),
                 composition: rgb(0x343b48).into(),
             }
         } else {
             Self {
                 cursor: None,
-                foreground: 0x262a33,
-                background: 0xf8f9fc,
+                foreground: 0x35172d,
+                background: 0xfff8ee,
                 ansi: [
                     0x282c34, 0xa62a36, 0x3e7027, 0x815b12, 0x145da0, 0x8c3999, 0x136b75, 0x536074,
                     0x626976, 0xc23a48, 0x4e7b35, 0x926000, 0x1466b5, 0x9b40a5, 0x16808c, 0x344055,
                 ],
-                selection: rgba(0x175fa93c).into(),
+                selection: rgb(0xe1cdd4).into(),
                 composition: rgb(0xe4eafa).into(),
             }
         }
