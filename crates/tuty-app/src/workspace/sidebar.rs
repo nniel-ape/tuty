@@ -354,7 +354,7 @@ impl WorkspaceView {
                             .saturating_sub(2)
                             .clamp(10, 15),
                     )))
-                    .text_color(theme.primary)
+                    .text_color(settings::notification_text(theme))
                     .child(Icon::new(IconName::BellDot).with_size(px(12.)))
                     .child(hidden_notifications.to_string())
                 }),
@@ -417,7 +417,7 @@ impl WorkspaceView {
                                 .clamp(10, 15),
                         )))
                         .text_color(if alert {
-                            theme.primary
+                            settings::notification_text(theme)
                         } else {
                             theme.muted_foreground
                         })

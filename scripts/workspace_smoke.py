@@ -234,8 +234,28 @@ def main():
             window.command("key enter")
             until(lambda: any(theme in e["value"] for e in shown("dark-theme")))
 
-        def signature_theme(name, background):
-            window.command("screenshot " + str(root / f"settings-{name}.png"))
+        def signature_theme(name, background, selection):
+            image = root / f"settings-{name}.png"
+            window.command("screenshot " + str(image))
+            # Normalize Retina captures to the 1000-point window set above.
+            bitmap = image.with_suffix(".bmp")
+            subprocess.run(["sips", "--resampleWidth", "1000", "-s", "format", "bmp",
+                            image, "--out", bitmap], check=True, stdout=subprocess.DEVNULL)
+            data = bitmap.read_bytes()
+            bitmap.unlink()
+            offset = int.from_bytes(data[10:14], "little")
+            height = int.from_bytes(data[22:26], "little", signed=True)
+            depth = int.from_bytes(data[28:30], "little") // 8
+            for control in ("Appearance", "theme-light" if name == "porcelain" else "theme-dark"):
+                bounds = shown(control)[0]["bounds"]
+                x, y = round(bounds["x"]), round(bounds["y"])
+                width, rows = round(bounds["width"]), round(bounds["height"])
+                pixels = 0
+                for row in range(y, y + rows):
+                    line = height - 1 - row if height > 0 else row
+                    start = offset + (line * 1000 + x) * depth
+                    pixels += data[start:start + width * depth].count(bytes.fromhex(selection)[::-1])
+                assert pixels > width * rows / 4, (name, control, pixels, bounds)
             window.command("key escape")
             until(lambda: not shown("appearance-settings"))
             mark("shell-" + name, "Alpha", session)
@@ -252,11 +272,11 @@ def main():
             until(lambda: shown("appearance-settings"))
             window.command("click id:Appearance")
 
-        signature_theme("dark", "000000")
+        signature_theme("dark", "000000", "35172d")
         choose_dark("Tuty Aubergine")
-        signature_theme("aubergine", "410b35")
+        signature_theme("aubergine", "410b35", "63234e")
         window.command("click id:theme-light")
-        signature_theme("porcelain", "fff8ee")
+        signature_theme("porcelain", "fff8ee", "e1cdd4")
         window.command("click id:theme-dark")
         if theme := os.environ.get("TUTY_TEST_DARK_THEME"):
             choose_dark(theme)

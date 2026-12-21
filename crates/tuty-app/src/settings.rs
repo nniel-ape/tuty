@@ -22,6 +22,10 @@ use std::{collections::BTreeMap, path::PathBuf};
 use storage::{Edit, Writer, load};
 use themes::Catalog;
 
+pub(crate) fn notification_text(theme: &Theme) -> Hsla {
+    theme.link
+}
+
 pub(crate) const SOFT_ORANGE: u32 = 0xff854d;
 const SYSTEM_FONT: &str = "System Default";
 const TERMINAL_FONT: &str = "Menlo";
@@ -1103,7 +1107,6 @@ impl Render for Panel {
             .map(|(mode, label, id)| {
                 Button::new(id)
                     .label(label)
-                    .outline()
                     .selected(appearance.appearance.theme == mode)
                     .aria_selected(appearance.appearance.theme == mode)
                     .on_click(cx.listener(move |panel, _, window, cx| {
