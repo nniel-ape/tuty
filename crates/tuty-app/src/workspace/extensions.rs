@@ -398,7 +398,7 @@ impl WorkspaceView {
                         .visible_tab()
                         .filter(|_| tool.is_none())
                         .into_iter()
-                        .flat_map(|tab| tab.surfaces()),
+                        .flat_map(|tab| tab.visible_surfaces()),
                 )
             })
             .collect();
@@ -1130,13 +1130,17 @@ mod tests {
                         id: tab,
                         name: "Editor".into(),
                         automatic_title: true,
+                        context: None,
                         left: id,
                         right: None,
+                        split_axis: Default::default(),
+                        split_hidden: false,
                         focus: id,
                         ratio: 500,
                     }],
                     fullscreen_tools: vec![],
                     active_tab: Some(tab),
+                    collapsed: None,
                 }],
                 ..Tree::default()
             },
@@ -1151,6 +1155,8 @@ mod tests {
             }],
             activity: Default::default(),
             activity_revision: 0,
+            sidebar_reveal: None,
+            undoable_close: None,
         };
         let mut host = None;
         let window = cx.add_window(|w, cx| {

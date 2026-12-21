@@ -509,13 +509,17 @@ mod tests {
                         id: tab,
                         name: "B".into(),
                         automatic_title: true,
+                        context: None,
                         left: surface,
                         right: None,
+                        split_axis: Default::default(),
+                        split_hidden: false,
                         focus: surface,
                         ratio: 500,
                     }],
                     fullscreen_tools: Vec::new(),
                     active_tab: Some(tab),
+                    collapsed: None,
                 }],
                 ..Tree::default()
             };

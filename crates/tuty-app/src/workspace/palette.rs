@@ -5,11 +5,15 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use tuty_protocol::{LayoutAction, WorkspaceId};
+use tuty_protocol::{LayoutAction, SessionId, WorkspaceId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Builtin(Builtin),
+    Mailbox {
+        command: Builtin,
+        session: SessionId,
+    },
     Extension {
         surface: tuty_protocol::SurfaceId,
         id: &'static str,
@@ -40,6 +44,7 @@ struct Row {
 
 pub(super) struct Palette {
     pub origin: Origin,
+    mail_source: Option<SessionId>,
     pub query: SharedString,
     selected: Option<Target>,
     scroll: ScrollHandle,
@@ -58,6 +63,7 @@ impl WorkspaceView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.palette = Some(Palette {
             origin: self.origin(),
+            mail_source: self.mail_session(),
             query: "".into(),
             selected: None,
             scroll: ScrollHandle::new(),
@@ -109,7 +115,19 @@ impl WorkspaceView {
             }
         };
         for &builtin in Builtin::ALL {
-            if self.available(builtin, cx) {
+            let mailbox = matches!(builtin, Builtin::SendMessage | Builtin::OpenInbox);
+            if mailbox && let Some(session) = palette.mail_source.filter(|_| self.connected) {
+                add(
+                    builtin.title(),
+                    "Command".into(),
+                    None,
+                    builtin.icon(),
+                    Target::Mailbox {
+                        command: builtin,
+                        session,
+                    },
+                );
+            } else if !mailbox && self.available(builtin, cx) {
                 let keys = builtin.shortcut(cx);
                 let title = if palette
                     .origin
@@ -565,6 +583,7 @@ mod tests {
                 surface: None,
                 tab: None,
             },
+            mail_source: None,
             query: "shell".into(),
             selected: Some(target.clone()),
             scroll: gpui_kit::ScrollHandle::new(),

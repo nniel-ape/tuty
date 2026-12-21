@@ -8,9 +8,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
-use tuty_protocol::{
-    ActivityUpdate, CommandList, EventKind, Launch, Placement, UserCommand, WorkspaceId,
-};
+use tuty_protocol::{CommandList, EventKind, Launch, Placement, UserCommand, WorkspaceId};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -29,7 +27,7 @@ struct Command {
     args: Vec<String>,
     shortcut: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Hook {
     pub id: String,
@@ -38,42 +36,41 @@ pub(crate) struct Hook {
     #[serde(default)]
     pub args: Vec<String>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Trigger {
+    #[serde(rename = "app.launched")]
+    AppLaunched,
+    #[serde(rename = "session.selected")]
+    SessionSelected,
+    #[serde(rename = "pane.focused")]
+    PaneFocused,
     Started,
     Exited,
     Layout,
     Status,
     Progress,
     Notification,
+    Message,
 }
 impl Trigger {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::AppLaunched => "app.launched",
+            Self::SessionSelected => "session.selected",
+            Self::PaneFocused => "pane.focused",
+            Self::Started => "started",
+            Self::Exited => "exited",
+            Self::Layout => "layout",
+            Self::Status => "status",
+            Self::Progress => "progress",
+            Self::Notification => "notification",
+            Self::Message => "message",
+        }
+    }
+
     pub fn matches(&self, event: &EventKind) -> bool {
-        matches!(
-            (self, event),
-            (Self::Started, EventKind::Started { .. })
-                | (Self::Exited, EventKind::Exited { .. })
-                | (Self::Layout, EventKind::Layout { .. })
-                | (
-                    Self::Status,
-                    EventKind::Activity {
-                        update: ActivityUpdate::Status { .. }
-                    }
-                )
-                | (
-                    Self::Progress,
-                    EventKind::Activity {
-                        update: ActivityUpdate::Progress { .. }
-                    }
-                )
-                | (
-                    Self::Notification,
-                    EventKind::Activity {
-                        update: ActivityUpdate::Notification { .. }
-                    }
-                )
-        )
+        self.name() == event.topic()
     }
 }
 impl Config {

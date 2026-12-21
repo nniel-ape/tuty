@@ -40,14 +40,18 @@ macro_rules! identifier {
 }
 
 identifier!(SessionId);
+identifier!(MessageId);
 mod automation;
 mod workspace;
 pub use automation::{
-    Activity, ActivityUpdate, CommandList, Event, EventBatch, EventKind, EventTarget, UserCommand,
+    Activity, ActivityUpdate, CommandList, Event, EventBatch, EventKind, EventTarget, HookInfo,
+    HookList, HookRuntime, Message, MessageBatch, MessageDelivery, MessageTarget, UserCommand,
 };
 pub use workspace::{
     AuxiliaryKey, AuxiliaryTerminal, CloseTarget, Extension, Launch, LaunchInfo, Layout,
-    LayoutAction, Placement, SurfaceId, SurfaceInfo, Tab, TabId, Tree, Workspace, WorkspaceId,
+    LayoutAction, Navigate, NewTab, NewTabPlacement, Order, Pane, Placement, SidebarReveal,
+    SplitAxis, SplitMode, SurfaceId, SurfaceInfo, SurfaceTarget, Tab, TabControl, TabId, TabMove,
+    Tree, UndoId, Workspace, WorkspaceId,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -401,7 +405,29 @@ pub enum Request {
         target: CloseTarget,
         confirmed: bool,
     },
+    CloseTabs {
+        sessions: Vec<Option<SessionId>>,
+        confirmed: bool,
+        #[serde(default)]
+        undoable: bool,
+    },
+    UndoClose {
+        id: UndoId,
+    },
+    SetSplit {
+        session: Option<SessionId>,
+        mode: SplitMode,
+        axis: Option<SplitAxis>,
+    },
+    CloseSplit {
+        target: CloseTarget,
+        confirmed: bool,
+    },
     Launch(Launch),
+    LaunchTab(NewTab),
+    DuplicateTab {
+        session: Option<SessionId>,
+    },
     OpenAuxiliary {
         key: AuxiliaryKey,
         cwd: Option<PathBuf>,
@@ -412,9 +438,19 @@ pub enum Request {
     Restore {
         surface: SurfaceId,
     },
+    SessionDirectory {
+        id: SessionId,
+    },
+    PasteText {
+        id: SessionId,
+        text: String,
+    },
     SessionText {
         id: SessionId,
         scroll_offset: usize,
+    },
+    SurfaceCursor {
+        target: SurfaceTarget,
     },
     SessionInput {
         id: SessionId,
@@ -423,6 +459,21 @@ pub enum Request {
     Activity {
         id: SessionId,
         update: ActivityUpdate,
+    },
+    SendMessage {
+        from: Option<SessionId>,
+        target: MessageTarget,
+        body: String,
+    },
+    ReadMessages {
+        id: SessionId,
+    },
+    AcknowledgeMessages {
+        id: SessionId,
+        messages: Vec<MessageId>,
+    },
+    ObserveSession {
+        id: SessionId,
     },
     Events {
         after: Option<u64>,
@@ -435,6 +486,8 @@ pub enum Request {
         id: String,
     },
     ReloadConfig,
+    ListHooks,
+    ReloadHooks,
     OpenWindow {
         session: Option<SessionId>,
     },
@@ -455,14 +508,38 @@ pub enum Response {
         target: CloseTarget,
         busy: Vec<SessionId>,
     },
+    ClosedTabs {
+        tabs: Vec<TabId>,
+        closed: Vec<SessionId>,
+        pending: Vec<SessionId>,
+    },
+    DeferredClose {
+        id: UndoId,
+        tabs: Vec<TabId>,
+        sessions: Vec<SessionId>,
+    },
     Workspace(WorkspaceId),
     Launched(LaunchInfo),
     EventBatch(EventBatch),
+    SessionObservation {
+        cursor: u64,
+        process: Status,
+        activity: Option<String>,
+    },
+    MessageDelivery(MessageDelivery),
+    Messages(MessageBatch),
+    AcknowledgedMessages(Vec<MessageId>),
     Commands(CommandList),
+    Hooks(HookList),
     Sessions(Vec<SessionInfo>),
     Screen(Screen),
     Preview(Preview),
     Text(String),
+    SurfaceCursor {
+        id: SurfaceId,
+        column: usize,
+    },
+    Directory(PathBuf),
     Unchanged,
     Ok,
     Error {

@@ -36,7 +36,6 @@ impl WorkspaceView {
             }
             None => workspace.name.clone(),
         };
-        let id = workspace.id;
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(name.clone())
@@ -53,9 +52,6 @@ impl WorkspaceView {
             input: input.clone(),
             _blur: blur,
         });
-        if target.tab.is_some() {
-            self.expanded.insert(id);
-        }
         self.reveal(target);
         handle.focus(window, cx);
         input.update(cx, |input, cx| input.select_all(window, cx));

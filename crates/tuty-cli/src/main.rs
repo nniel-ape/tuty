@@ -1,15 +1,15 @@
+mod automation;
+mod session;
 use anyhow::{Context, Result, bail};
+use automation::{EventOptions, HookOperation, MessageOperation};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
-use std::{
-    io::{self, Write},
-    path::PathBuf,
-    time::Duration,
-};
+use session::SessionOperation;
+use std::{path::PathBuf, time::Duration};
 use tuty_client::Client;
 use tuty_protocol::{
-    ActivityUpdate, Create, Input, Launch, Layout, LayoutAction, Placement, Request, Response,
-    SessionId, Size, SurfaceId, TabId, Workspace, WorkspaceId,
+    Launch, Layout, LayoutAction, Navigate, Order, Placement, Request, Response, SessionId,
+    SurfaceId, SurfaceTarget, TabId, Workspace, WorkspaceId,
 };
 
 #[derive(Parser)]
@@ -34,6 +34,10 @@ enum Operation {
         #[command(subcommand)]
         command: WorkspaceOperation,
     },
+    Sidebar {
+        #[command(subcommand)]
+        command: SidebarOperation,
+    },
     Tab {
         #[command(subcommand)]
         command: TabOperation,
@@ -49,9 +53,17 @@ enum Operation {
         #[command(subcommand)]
         command: TerminalOperation,
     },
+    Surface {
+        #[command(subcommand)]
+        command: SurfaceOperation,
+    },
     Session {
         #[command(subcommand)]
         command: SessionOperation,
+    },
+    Msg {
+        #[command(subcommand)]
+        command: MessageOperation,
     },
     Commands,
     Run {
@@ -60,17 +72,16 @@ enum Operation {
         workspace: Option<WorkspaceId>,
     },
     ReloadConfig,
-    Events {
-        /// Replay events strictly after this sequence before following.
-        #[arg(long)]
-        after: Option<u64>,
-        #[arg(long)]
-        once: bool,
+    Events(EventOptions),
+    Hooks {
+        #[command(subcommand)]
+        command: HookOperation,
     },
 }
 
 #[derive(Subcommand)]
 enum WorkspaceOperation {
+    #[command(visible_alias = "new")]
     Create {
         root: PathBuf,
         #[arg(long)]
@@ -83,10 +94,73 @@ enum WorkspaceOperation {
         id: WorkspaceId,
         name: String,
     },
+    Go {
+        #[arg(long, value_enum)]
+        to: WorkspaceDirection,
+    },
+    Move {
+        #[arg(long)]
+        target: Option<WorkspaceId>,
+        #[arg(long, value_enum)]
+        to: Reorder,
+    },
+    Collapse {
+        #[arg(long)]
+        target: Option<WorkspaceId>,
+    },
+    Expand {
+        #[arg(long)]
+        target: Option<WorkspaceId>,
+    },
+    #[command(visible_alias = "delete")]
     Close {
         id: WorkspaceId,
     },
 }
+#[derive(Subcommand)]
+enum SidebarOperation {
+    Collapse,
+    Expand,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum WorkspaceDirection {
+    Next,
+    #[value(name = "prev", alias = "previous")]
+    Previous,
+}
+
+#[derive(Subcommand)]
+enum SurfaceOperation {
+    /// Read the zero-based cursor column of an existing terminal surface.
+    Cursor {
+        /// A surface ID, active, or quick. With --pane-id, use a session ID or active.
+        #[arg(long, default_value = "active")]
+        target: String,
+        #[arg(long)]
+        pane_id: Option<SurfaceId>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Reorder {
+    Up,
+    Down,
+    Top,
+    Bottom,
+}
+
+impl From<Reorder> for Order {
+    fn from(order: Reorder) -> Self {
+        match order {
+            Reorder::Up => Self::Up,
+            Reorder::Down => Self::Down,
+            Reorder::Top => Self::Top,
+            Reorder::Bottom => Self::Bottom,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum TabOperation {
     New {
@@ -150,50 +224,6 @@ enum TerminalOperation {
         surface: Option<SurfaceId>,
     },
 }
-#[derive(Subcommand)]
-enum SessionOperation {
-    Create {
-        #[arg(long)]
-        cwd: Option<PathBuf>,
-        #[arg(last = true)]
-        command: Vec<String>,
-    },
-    List,
-    Terminate {
-        id: Option<SessionId>,
-    },
-    Text {
-        id: Option<SessionId>,
-        #[arg(long, default_value_t = 0)]
-        scroll: usize,
-    },
-    /// Send text to one shell. Use --enter to submit a line.
-    Type {
-        text: String,
-        #[arg(long)]
-        id: Option<SessionId>,
-        #[arg(long)]
-        enter: bool,
-        #[arg(long, conflicts_with = "enter")]
-        paste: bool,
-    },
-    Status {
-        text: Option<String>,
-        #[arg(long)]
-        id: Option<SessionId>,
-    },
-    Progress {
-        percent: Option<u8>,
-        #[arg(long)]
-        id: Option<SessionId>,
-    },
-    Notify {
-        text: Option<String>,
-        #[arg(long)]
-        id: Option<SessionId>,
-    },
-}
-
 fn main() -> Result<()> {
     let options = Options::parse();
     let socket = options
@@ -203,6 +233,28 @@ fn main() -> Result<()> {
     let command = options.command.unwrap_or(Operation::Open { session: None });
     if let Operation::Open { session } = command {
         return tuty_client::request_window(&socket, session);
+    }
+    let timeout = match &command {
+        Operation::Msg {
+            command: MessageOperation::Read { timeout, .. },
+        }
+        | Operation::Session {
+            command: SessionOperation::Wait { timeout, .. },
+        } => *timeout,
+        _ => None,
+    };
+    if let Some(seconds) = timeout {
+        if seconds == 0 {
+            std::process::exit(124);
+        }
+        // Both timed commands are read-only. Exiting the CLI also bounds a stalled
+        // socket connect or handshake, without changing ordinary client I/O.
+        std::thread::Builder::new()
+            .name("tuty-command-deadline".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(u64::from(seconds)));
+                std::process::exit(124);
+            })?;
     }
     let mut client = Client::connect(&socket).map_err(|error| {
         if tuty_client::app_absent(&error) {
@@ -222,6 +274,7 @@ fn main() -> Result<()> {
             }
         }
         Operation::Workspace { command } => {
+            let collapsed = matches!(command, WorkspaceOperation::Collapse { .. });
             let action = match command {
                 WorkspaceOperation::Create { root, name } => LayoutAction::CreateWorkspace {
                     root: root.canonicalize().context("resolve workspace root")?,
@@ -234,18 +287,54 @@ fn main() -> Result<()> {
                     id: workspace,
                     name,
                 } => LayoutAction::RenameWorkspace { workspace, name },
+                WorkspaceOperation::Go { to } => LayoutAction::NavigateWorkspaces {
+                    direction: match to {
+                        WorkspaceDirection::Next => Navigate::Next,
+                        WorkspaceDirection::Previous => Navigate::Previous,
+                    },
+                },
+                WorkspaceOperation::Move { target, to } => LayoutAction::MoveWorkspace {
+                    workspace: target,
+                    order: to.into(),
+                },
+                WorkspaceOperation::Collapse { target } | WorkspaceOperation::Expand { target } => {
+                    let workspace = selected_workspace(&tree(&mut client)?, target)?.id;
+                    change(
+                        &mut client,
+                        LayoutAction::SetWorkspaceCollapsed {
+                            workspace,
+                            collapsed,
+                        },
+                    )?;
+                    if json {
+                        output_json(&workspace)?;
+                    } else {
+                        println!("{workspace}");
+                    }
+                    return Ok(());
+                }
                 WorkspaceOperation::Close { id } => LayoutAction::CloseWorkspace { workspace: id },
             };
-            let created = matches!(action, LayoutAction::CreateWorkspace { .. });
+            let print_id = matches!(
+                action,
+                LayoutAction::CreateWorkspace { .. } | LayoutAction::NavigateWorkspaces { .. }
+            );
             let layout = change(&mut client, action)?;
-            if created {
-                let id = layout.tree.active.context("expected new workspace")?;
+            if print_id {
+                let id = layout.tree.active.context("expected selected workspace")?;
                 if json {
                     output_json(&id)?;
                 } else {
                     println!("{id}");
                 }
             } else if json {
+                output_json(&layout)?;
+            }
+        }
+        Operation::Sidebar { command } => {
+            let collapsed = matches!(command, SidebarOperation::Collapse);
+            let layout = change(&mut client, LayoutAction::SetSidebarCollapsed { collapsed })?;
+            if json {
                 output_json(&layout)?;
             }
         }
@@ -307,7 +396,37 @@ fn main() -> Result<()> {
             )?;
         }
         Operation::Terminal { command } => terminal(&mut client, command, json)?,
-        Operation::Session { command } => session(&mut client, command, json)?,
+        Operation::Surface {
+            command: SurfaceOperation::Cursor { target, pane_id },
+        } => {
+            let target = match (target.as_str(), pane_id) {
+                ("active", None) => SurfaceTarget::Active,
+                ("quick", None) => SurfaceTarget::Quick,
+                (id, None) => SurfaceTarget::Id {
+                    id: id.parse().context("expected a surface ID")?,
+                },
+                (id, Some(pane)) => SurfaceTarget::Pane {
+                    session: if id == "active" {
+                        None
+                    } else {
+                        Some(id.parse().context("expected a session ID with --pane-id")?)
+                    },
+                    id: pane,
+                },
+            };
+            let Response::SurfaceCursor { id, column } =
+                client.request(Request::SurfaceCursor { target })?
+            else {
+                bail!("expected a surface cursor");
+            };
+            if json {
+                output_json(&serde_json::json!({"id": id, "cursor": {"column": column}}))?;
+            } else {
+                println!("{column}");
+            }
+        }
+        Operation::Session { command } => session::run(&mut client, command, json)?,
+        Operation::Msg { command } => automation::messages(&mut client, command, json)?,
         Operation::Commands | Operation::ReloadConfig => {
             let request = if matches!(command, Operation::ReloadConfig) {
                 Request::ReloadConfig
@@ -337,108 +456,8 @@ fn main() -> Result<()> {
             let workspace = selected_workspace(&tree(&mut client)?, workspace)?.id;
             print_launch(client.request(Request::RunCommand { workspace, id })?, json)?;
         }
-        Operation::Events { after, once } => events(&mut client, after, once, json)?,
-    }
-    Ok(())
-}
-
-fn session(client: &mut Client, action: SessionOperation, json: bool) -> Result<()> {
-    match action {
-        SessionOperation::Create { cwd, command } => {
-            let cwd = cwd
-                .map_or_else(std::env::current_dir, Ok)?
-                .canonicalize()
-                .context("resolve working directory")?;
-            let create = Create {
-                cwd,
-                program: command.first().cloned(),
-                args: command.into_iter().skip(1).collect(),
-                size: Size::default(),
-            };
-            let Response::Created(info) = client.request(Request::Create(create))? else {
-                bail!("expected created session");
-            };
-            if json {
-                output_json(&info)?;
-            } else {
-                println!("{}", info.id);
-            }
-        }
-        SessionOperation::List => {
-            let Response::Sessions(items) = client.request(Request::List)? else {
-                bail!("expected sessions");
-            };
-            if json {
-                output_json(&items)?;
-            } else {
-                for session in items {
-                    println!(
-                        "{}  pid={}  {:?}  {}  {}",
-                        session.id,
-                        session.pid,
-                        session.status,
-                        session.cwd.display(),
-                        session.title
-                    );
-                }
-            }
-        }
-        SessionOperation::Terminate { id } => {
-            client.request(Request::Terminate {
-                id: session_id(id)?,
-            })?;
-        }
-        SessionOperation::Text { id, scroll } => {
-            let Response::Text(text) = client.request(Request::SessionText {
-                id: session_id(id)?,
-                scroll_offset: scroll,
-            })?
-            else {
-                bail!("expected terminal text");
-            };
-            if json {
-                output_json(&text)?;
-            } else {
-                println!("{text}");
-            }
-        }
-        SessionOperation::Type {
-            mut text,
-            id,
-            enter,
-            paste,
-        } => {
-            if enter {
-                text.push('\r');
-            }
-            let input = if paste {
-                Input::Paste(text)
-            } else {
-                Input::Text(text)
-            };
-            client.request(Request::SessionInput {
-                id: session_id(id)?,
-                input,
-            })?;
-        }
-        SessionOperation::Status { text, id } => {
-            client.request(Request::Activity {
-                id: session_id(id)?,
-                update: ActivityUpdate::Status { text },
-            })?;
-        }
-        SessionOperation::Notify { text, id } => {
-            client.request(Request::Activity {
-                id: session_id(id)?,
-                update: ActivityUpdate::Notification { text },
-            })?;
-        }
-        SessionOperation::Progress { percent, id } => {
-            client.request(Request::Activity {
-                id: session_id(id)?,
-                update: ActivityUpdate::Progress { percent },
-            })?;
-        }
+        Operation::Events(options) => automation::events(&mut client, options, json)?,
+        Operation::Hooks { command } => automation::hooks(&mut client, command, json)?,
     }
     Ok(())
 }
@@ -513,37 +532,6 @@ fn terminal(client: &mut Client, command: TerminalOperation, json: bool) -> Resu
         output_json(&layout)?;
     }
     Ok(())
-}
-
-fn events(client: &mut Client, mut after: Option<u64>, once: bool, json: bool) -> Result<()> {
-    loop {
-        let Response::EventBatch(batch) = client.request(Request::Events { after })? else {
-            bail!("expected event batch");
-        };
-        if once {
-            if json {
-                output_json(&batch)?;
-            } else {
-                for event in batch.events {
-                    println!("{}  {:?}  {:?}", event.sequence, event.target, event.kind);
-                }
-            }
-            return Ok(());
-        }
-        if batch.missed {
-            eprintln!("event history gap; refresh the workspace tree");
-        }
-        for event in batch.events {
-            if json {
-                output_json(&event)?;
-            } else {
-                println!("{}  {:?}  {:?}", event.sequence, event.target, event.kind);
-            }
-        }
-        io::stdout().flush()?;
-        after = Some(batch.cursor);
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }
 
 fn tree(client: &mut Client) -> Result<Layout> {

@@ -44,6 +44,7 @@ pub(super) struct Session {
 enum Action {
     Input(Input, usize),
     Resize(Size),
+    Directory(SyncSender<Option<PathBuf>>),
 }
 impl Session {
     pub fn spawn(
@@ -51,11 +52,12 @@ impl Session {
         create: Create,
         socket: &Path,
         mut target: EventTarget,
+        login_shell: bool,
     ) -> Result<Self> {
         anyhow::ensure!(create.size.is_valid(), "invalid terminal dimensions");
         anyhow::ensure!(create.cwd.is_dir(), "working directory does not exist");
         target.session = Some(id);
-        let mut process = pty::Process::spawn(&create, socket, target)?;
+        let mut process = pty::Process::spawn(&create, socket, target, login_shell)?;
         let pid = process.pid;
         let state = Arc::new(Mutex::new(State {
             terminal: Terminal::new(create.size),
@@ -99,6 +101,26 @@ impl Session {
                                         "PTY input backlog exceeded"
                                     );
                                     pending.extend(bytes);
+                                }
+                                Action::Directory(reply) => {
+                                    let directory = if exit.is_none() {
+                                        process.current_directory().inspect(|directory| {
+                                            shared
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .directory
+                                                .clone_from(directory);
+                                        })
+                                    } else {
+                                        Some(
+                                            shared
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .directory
+                                                .clone(),
+                                        )
+                                    };
+                                    let _ = reply.try_send(directory);
                                 }
                                 Action::Resize(size) => {
                                     process.resize(&size)?;
@@ -225,6 +247,19 @@ impl Session {
             status: state.status.clone(),
         }
     }
+    pub fn directory(&self) -> Result<PathBuf, ErrorCode> {
+        let info = self.info();
+        if info.status != Status::Running {
+            return Ok(info.cwd);
+        }
+        let (reply, response) = mpsc::sync_channel(1);
+        self.enqueue(Action::Directory(reply))?;
+        response
+            .recv_timeout(Duration::from_millis(200))
+            .map_err(|_| ErrorCode::SessionUnavailable)?
+            .ok_or(ErrorCode::SessionUnavailable)
+    }
+
     pub fn status(&self) -> Status {
         self.state
             .lock()
@@ -264,6 +299,14 @@ impl Session {
             .terminal
             .visible_text(offset)
     }
+    pub fn cursor_column(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminal
+            .cursor_column()
+    }
+
     pub fn screen(&self, revision: Option<u64>, offset: usize) -> Option<Screen> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if revision == Some(state.terminal.revision()) {

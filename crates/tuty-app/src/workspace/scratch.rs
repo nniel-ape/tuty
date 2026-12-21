@@ -20,7 +20,7 @@ struct Attached {
 
 #[derive(Default)]
 pub(super) struct Scratch {
-    shown: HashSet<AuxiliaryKey>,
+    shown: HashSet<SurfaceId>,
     opening: Option<AuxiliaryKey>,
     attached: Option<Attached>,
     expanded: bool,
@@ -43,8 +43,11 @@ impl Scratch {
 
 impl WorkspaceView {
     pub(super) fn clear_scratch_visibility(&mut self, layout: &Layout, cx: &App) {
-        if let Some(key) = self.scratch_key(layout, cx) {
-            self.scratch.shown.remove(&key);
+        if let Some(surface) = self
+            .scratch_key(layout, cx)
+            .and_then(|key| layout.tree.auxiliary(key))
+        {
+            self.scratch.shown.remove(&surface);
         }
     }
 
@@ -92,29 +95,31 @@ impl WorkspaceView {
         let Some(key) = self.scratch_key(&layout, cx) else {
             return;
         };
-        if !self.scratch.shown.remove(&key) {
-            self.scratch.shown.insert(key);
-            if layout
-                .tree
-                .auxiliary(key)
-                .and_then(|id| layout.surface(id)?.session)
-                .is_none()
-            {
-                self.scratch.opening = Some(key);
-                self.navigate(
-                    Request::OpenAuxiliary {
-                        key,
-                        cwd: self.active().map(|workspace| {
-                            self.project_config(workspace.id)
-                                .and_then(|config| config.scratch.directory.clone())
-                                .unwrap_or_else(|| workspace.root.clone())
-                        }),
-                    },
-                    window,
-                    cx,
-                );
-                return;
+        let surface = layout.tree.auxiliary(key);
+        if let Some(surface) = surface.filter(|surface| {
+            layout
+                .surface(*surface)
+                .and_then(|info| info.session)
+                .is_some()
+        }) {
+            if !self.scratch.shown.remove(&surface) {
+                self.scratch.shown.insert(surface);
             }
+        } else {
+            self.scratch.opening = Some(key);
+            self.navigate(
+                Request::OpenAuxiliary {
+                    key,
+                    cwd: self.active().map(|workspace| {
+                        self.project_config(workspace.id)
+                            .and_then(|config| config.scratch.directory.clone())
+                            .unwrap_or_else(|| workspace.root.clone())
+                    }),
+                },
+                window,
+                cx,
+            );
+            return;
         }
         self.sync_scratch(&layout, window, cx);
         self.restore_focus(window, cx);
@@ -127,23 +132,45 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.scratch.shown.retain(|key| {
-            Some(*key) == self.scratch.opening || layout.tree.auxiliary(*key).is_some()
+        self.scratch.shown.retain(|surface| {
+            layout
+                .tree
+                .auxiliary_terminals
+                .iter()
+                .any(|entry| entry.surface == *surface)
         });
-        let next = self
-            .scratch_key(layout, cx)
-            .filter(|key| self.scratch.shown.contains(key))
-            .and_then(|key| {
-                let surface = layout.tree.auxiliary(key)?;
-                Some((key, surface, layout.surface(surface)?.session?))
+        if let Some(key) = self.scratch.opening {
+            let surface = layout.tree.auxiliary(key).or_else(|| {
+                let AuxiliaryKey::TabScratch { tab, .. } = key else { return None };
+                layout.tree.auxiliary_terminals.iter()
+                    .find(|entry| matches!(entry.key, AuxiliaryKey::TabScratch { tab: owner, .. } if owner == tab))
+                    .map(|entry| entry.surface)
             });
-        if self
-            .scratch
-            .attached
-            .as_ref()
-            .map(|entry| (entry.key, entry.surface, entry.pane.session))
-            == next
+            if let Some(surface) = surface.filter(|surface| {
+                layout
+                    .surface(*surface)
+                    .and_then(|info| info.session)
+                    .is_some()
+            }) {
+                self.scratch.shown.insert(surface);
+            }
+        }
+        let next = self.scratch_key(layout, cx).and_then(|key| {
+            let surface = layout.tree.auxiliary(key)?;
+            self.scratch.shown.contains(&surface).then_some((
+                key,
+                surface,
+                layout.surface(surface)?.session?,
+            ))
+        });
+        if let Some(attached) = &mut self.scratch.attached
+            && let Some((key, surface, session)) = next
+            && (attached.surface, attached.pane.session) == (surface, session)
         {
+            attached.key = key;
+            return;
+        }
+        if self.scratch.attached.is_none() && next.is_none() {
             return;
         }
         if let Some(old) = self.scratch.attached.take() {
@@ -171,17 +198,13 @@ impl WorkspaceView {
         });
     }
 
-    pub(super) fn finish_scratch_open(&mut self, failed: bool) {
-        if let Some(key) = self.scratch.opening.take()
-            && failed
-        {
-            self.scratch.shown.remove(&key);
-        }
+    pub(super) fn finish_scratch_open(&mut self) {
+        self.scratch.opening = None;
     }
 
     pub(super) fn hide_scratch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(entry) = &self.scratch.attached {
-            self.scratch.shown.remove(&entry.key);
+            self.scratch.shown.remove(&entry.surface);
             self.apply_scratch_scope(window, cx);
         }
     }

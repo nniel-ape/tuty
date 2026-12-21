@@ -122,6 +122,10 @@ impl Terminal {
             self.changed();
         }
     }
+    pub fn cursor_column(&self) -> usize {
+        self.term.renderable_content().cursor.point.column.0
+    }
+
     pub fn screen(&self, offset: usize, status: Status) -> Screen {
         let history = self.term.grid().history_size();
         let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);

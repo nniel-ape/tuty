@@ -36,12 +36,21 @@ impl WorkspaceView {
 
     pub(super) fn set_expanded(&mut self, id: WorkspaceId, expanded: bool, cx: &mut Context<Self>) {
         self.pending_fold = None;
-        if expanded {
-            self.expanded.insert(id);
-        } else {
-            self.expanded.remove(&id);
-        }
-        cx.notify();
+        self.action(
+            LayoutAction::SetWorkspaceCollapsed {
+                workspace: id,
+                collapsed: !expanded,
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn workspace_expanded(&self, workspace: &Workspace) -> bool {
+        self.rename.as_ref().is_some_and(|rename| {
+            rename.target.workspace == Some(workspace.id) && rename.target.tab.is_some()
+        }) || !workspace
+            .collapsed
+            .unwrap_or_else(|| !self.visited_workspaces.contains(&workspace.id))
     }
 
     pub(super) fn reveal_active(&self) {
@@ -54,7 +63,7 @@ impl WorkspaceView {
         let Some(layout) = &self.layout else { return };
         let mut index = 0;
         for workspace in &layout.tree.workspaces {
-            let expanded = self.expanded.contains(&workspace.id);
+            let expanded = self.workspace_expanded(workspace);
             if Some(workspace.id) == target.workspace {
                 if expanded
                     && let Some(i) = workspace
@@ -79,7 +88,7 @@ impl WorkspaceView {
             for workspace in &layout.tree.workspaces {
                 let active = Some(workspace.id) == layout.tree.active;
                 rows.push(self.workspace_row(workspace, active, cx).into_any_element());
-                if self.expanded.contains(&workspace.id) {
+                if self.workspace_expanded(workspace) {
                     for tab in &workspace.tabs {
                         let source = TabDrag {
                             workspace: workspace.id,
@@ -209,7 +218,7 @@ impl WorkspaceView {
         let prefs = settings::current(cx);
         let style = &prefs.appearance;
         let height = px(f32::from(style.row_height.max(style.sidebar_size + 6)));
-        let expanded = self.expanded.contains(&workspace);
+        let expanded = self.workspace_expanded(item);
         let target = Origin::workspace(workspace);
         let editing = self
             .rename
@@ -321,7 +330,11 @@ impl WorkspaceView {
                                         .timer(std::time::Duration::from_millis(350))
                                         .await;
                                     let _ = view.update(cx, |view, cx| {
-                                        if view.origin().workspace == Some(workspace) {
+                                        if view.origin().workspace == Some(workspace)
+                                            && view.active().is_some_and(|item| {
+                                                view.workspace_expanded(item) == expanded
+                                            })
+                                        {
                                             view.set_expanded(workspace, !expanded, cx);
                                         }
                                     });
@@ -329,7 +342,6 @@ impl WorkspaceView {
                             }
                             view.restore_focus(window, cx);
                         } else {
-                            view.expanded.insert(workspace);
                             view.navigate(
                                 Request::Layout(LayoutAction::ActivateWorkspace { workspace }),
                                 window,

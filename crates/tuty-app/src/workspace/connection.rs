@@ -302,7 +302,7 @@ impl Worker {
                 .active_workspace()
                 .and_then(|item| item.visible_tab())
                 .into_iter()
-                .flat_map(|tab| tab.surfaces())
+                .flat_map(|tab| tab.visible_surfaces())
                 .filter(|&id| {
                     layout.surface(id).is_some_and(|surface| {
                         surface.extension.is_none() && surface.session.is_none()

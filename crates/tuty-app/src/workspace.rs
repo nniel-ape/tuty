@@ -10,6 +10,7 @@ mod extensions;
 pub(crate) use extensions::{
     registered_bar_items, registered_extensions, registered_project_extensions,
 };
+mod mail;
 mod menus;
 mod palette;
 mod project_settings;
@@ -56,8 +57,8 @@ use switcher::{History, Switcher};
 use tab_drag::TabDrag;
 use tokio::sync::Notify;
 use tuty_protocol::{
-    Launch, Layout, LayoutAction, Placement, Request, SessionId, SurfaceId, Tab, TabId, Workspace,
-    WorkspaceId,
+    Launch, Layout, LayoutAction, Placement, Request, SessionId, SplitAxis, SurfaceId, Tab, TabId,
+    Workspace, WorkspaceId,
 };
 
 actions!(workspace, [OpenPalette]);
@@ -76,8 +77,34 @@ fn icon_button(id: impl Into<ElementId>) -> Button {
 
 #[derive(Clone, Copy)]
 enum Divider {
-    Sidebar { width: f32 },
-    Split { tab: TabId, ratio: u16 },
+    Sidebar {
+        width: f32,
+    },
+    Split {
+        tab: TabId,
+        ratio: u16,
+        axis: SplitAxis,
+    },
+}
+
+impl Divider {
+    fn stacked(self) -> bool {
+        matches!(
+            self,
+            Self::Split {
+                axis: SplitAxis::Horizontal,
+                ..
+            }
+        )
+    }
+
+    fn coordinate(self, position: Point<Pixels>) -> Pixels {
+        if self.stacked() {
+            position.y
+        } else {
+            position.x
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -92,13 +119,13 @@ impl DividerDrag {
     fn new(divider: Divider, event: &MouseDownEvent) -> Self {
         Self {
             divider,
-            start: event.position.x,
-            current: event.position.x,
+            start: divider.coordinate(event.position),
+            current: divider.coordinate(event.position),
             double_click: event.click_count == 2,
         }
     }
 
-    fn preview(self, viewport: Pixels, split: Pixels) -> Divider {
+    fn preview(self, viewport: Pixels, split: Size<Pixels>) -> Divider {
         let delta = self.current - self.start;
         match self.divider {
             Divider::Sidebar { width } => {
@@ -113,14 +140,20 @@ impl DividerDrag {
                     },
                 }
             }
-            Divider::Split { tab, ratio } => {
-                let usable = (split - px(DIVIDER_WIDTH)).max(px(1.));
+            Divider::Split { tab, ratio, axis } => {
+                let span = if self.divider.stacked() {
+                    split.height
+                } else {
+                    split.width
+                };
+                let usable = (span - px(DIVIDER_WIDTH)).max(px(1.));
                 let next = (f32::from(ratio) + delta / usable * 1000.)
                     .round()
                     .clamp(100., 900.);
                 Divider::Split {
                     tab,
                     ratio: next as u16,
+                    axis,
                 }
             }
         }
@@ -147,7 +180,7 @@ pub(super) struct WorkspaceView {
     layout: Option<Layout>,
     project_reload: Arc<Notify>,
     project_settings: HashMap<WorkspaceId, settings::projects::Loaded>,
-    expanded: HashSet<WorkspaceId>,
+    visited_workspaces: HashSet<WorkspaceId>,
     pending_fold: Option<Task<()>>,
     panes: HashMap<SurfaceId, Pane>,
     bar: bar::Bar,
@@ -264,7 +297,7 @@ impl WorkspaceView {
             layout: None,
             project_reload,
             project_settings: HashMap::new(),
-            expanded: HashSet::new(),
+            visited_workspaces: HashSet::new(),
             pending_fold: None,
             panes: HashMap::new(),
             bar: bar::Bar::default(),
@@ -469,14 +502,15 @@ impl WorkspaceView {
                     .is_some_and(|surface| surface.session == Some(pane.session))
             });
             for (&id, pane) in &mut self.panes {
-                let shown = visible.is_some_and(|tab| tab.surfaces().any(|surface| surface == id));
+                let shown =
+                    visible.is_some_and(|tab| tab.visible_surfaces().any(|surface| surface == id));
                 if pane.visible != shown {
                     pane.visible = shown;
                     pane.view.update(cx, |view, cx| view.visibility(shown, cx));
                 }
             }
             let mut needs_focus = false;
-            for id in visible.into_iter().flat_map(Tab::surfaces) {
+            for id in visible.into_iter().flat_map(Tab::visible_surfaces) {
                 if !self.panes.contains_key(&id)
                     && let Some(session) = layout.surface(id).and_then(|surface| surface.session)
                 {
@@ -485,9 +519,16 @@ impl WorkspaceView {
                     needs_focus |= visible.is_some_and(|tab| tab.focus == id);
                 }
             }
-            self.expanded
+            self.visited_workspaces
                 .retain(|id| layout.tree.workspace(*id).is_some());
             let previous_origin = self.origin();
+            let sidebar_reveal = layout.sidebar_reveal.filter(|reveal| {
+                layout.tree.active == Some(reveal.workspace)
+                    && self
+                        .layout
+                        .as_ref()
+                        .is_some_and(|previous| previous.sidebar_reveal != Some(*reveal))
+            });
             self.switch_history.observe(&layout.tree);
             if layout.tree.workspaces.iter().any(|workspace| {
                 self.layout
@@ -510,10 +551,13 @@ impl WorkspaceView {
             if previous_origin.workspace != current.workspace || previous_origin.tab != current.tab
             {
                 if let Some(id) = current.workspace {
-                    self.expanded.insert(id);
+                    self.visited_workspaces.insert(id);
                 }
                 self.drag = None;
                 self.reveal_active();
+            }
+            if let Some(reveal) = sidebar_reveal {
+                self.reveal(Origin::workspace(reveal.workspace));
             }
             if self
                 .menu
@@ -555,7 +599,7 @@ impl WorkspaceView {
             self.restore_focus(window, cx);
         }
         if completed {
-            self.finish_scratch_open(navigation_failed);
+            self.finish_scratch_open();
             if navigation_failed {
                 self.pending_intent = None;
             } else {
@@ -730,6 +774,7 @@ impl WorkspaceView {
                     self.perform(command, window, cx);
                 }
             }
+            Target::Mailbox { command, session } => self.open_mail(command, session, window, cx),
             Target::Extension { surface, id } => self.extension_command(surface, id, window, cx),
             Target::Contribution { key, id } => {
                 self.restore_focus(window, cx);
@@ -745,7 +790,7 @@ impl WorkspaceView {
 
     fn divider_preview(&self) -> Option<Divider> {
         self.drag
-            .map(|drag| drag.preview(self.viewport.width, self.split_bounds.get().size.width))
+            .map(|drag| drag.preview(self.viewport.width, self.split_bounds.get().size))
     }
 
     fn resize_split(&mut self, tab: TabId, ratio: u16, cx: &mut Context<Self>) {
@@ -761,8 +806,8 @@ impl WorkspaceView {
         let Some(mut drag) = self.drag.take() else {
             return;
         };
-        drag.current = event.position.x;
-        match drag.preview(self.viewport.width, self.split_bounds.get().size.width) {
+        drag.current = drag.divider.coordinate(event.position);
+        match drag.preview(self.viewport.width, self.split_bounds.get().size) {
             Divider::Sidebar { width } => {
                 if width == 0. {
                     self.sidebar_hidden = true;
@@ -771,7 +816,7 @@ impl WorkspaceView {
                 }
                 self.restore_focus(window, cx);
             }
-            Divider::Split { tab, ratio } => {
+            Divider::Split { tab, ratio, .. } => {
                 // Only a split has a double-click action. A second press can
                 // still start a drag, so wait for release before balancing.
                 let reset = drag.double_click && (drag.current - drag.start).abs() <= px(2.);
@@ -1067,15 +1112,24 @@ impl WorkspaceView {
         let Some(tab) = workspace.visible_tab() else {
             return self.empty_area(Some(workspace), cx).into_any_element();
         };
+        if tab.split_hidden {
+            return self.pane(tab.focus, true, true, cx).into_any_element();
+        }
         let left = self.pane(tab.left, tab.focus == tab.left, tab.right.is_some(), cx);
         let Some(right) = tab.right else {
             return left.into_any_element();
         };
         let tab_id = tab.id;
+        let axis = tab.split_axis;
+        let stacked = axis == SplitAxis::Horizontal;
         let preview = self.divider_preview();
         let ratio = preview
             .and_then(|divider| match divider {
-                Divider::Split { tab, ratio } if tab == tab_id => Some(ratio),
+                Divider::Split {
+                    tab,
+                    ratio,
+                    axis: dragging_axis,
+                } if tab == tab_id && dragging_axis == axis => Some(ratio),
                 _ => None,
             })
             .or_else(|| {
@@ -1091,11 +1145,12 @@ impl WorkspaceView {
             .min_w_0()
             .min_h_0()
             .flex()
+            .when(stacked, |element| element.flex_col())
             .on_children_prepainted(move |children, _, _| {
                 if let (Some(first), Some(last)) = (children.first(), children.last()) {
                     bounds.set(Bounds::new(
                         first.origin,
-                        size(last.right() - first.left(), first.size.height),
+                        size(last.right() - first.left(), last.bottom() - first.top()),
                     ));
                 }
             })
@@ -1106,7 +1161,8 @@ impl WorkspaceView {
                     .flex_grow(f32::from(ratio))
                     .min_w_0()
                     .flex_shrink_0()
-                    .h_full()
+                    .when(stacked, |element| element.w_full().min_h_0())
+                    .when(!stacked, |element| element.h_full())
                     .child(left),
             )
             .child(
@@ -1117,19 +1173,38 @@ impl WorkspaceView {
                 .test_support()
                 .role(Role::Splitter)
                 .aria_label("Split divider")
-                .w(px(DIVIDER_WIDTH))
-                .h_full()
                 .flex_shrink_0()
-                .cursor_col_resize()
                 .flex()
-                .justify_center()
+                .when(stacked, |element| {
+                    element
+                        .w_full()
+                        .h(px(DIVIDER_WIDTH))
+                        .cursor_row_resize()
+                        .items_center()
+                })
+                .when(!stacked, |element| {
+                    element
+                        .w(px(DIVIDER_WIDTH))
+                        .h_full()
+                        .cursor_col_resize()
+                        .justify_center()
+                })
                 .bg(settings::colors(cx).background_hsla())
-                .child(div().w(px(1.)).h_full().bg(divider))
+                .child(
+                    div()
+                        .when(stacked, |line| line.w_full().h(px(1.)))
+                        .when(!stacked, |line| line.w(px(1.)).h_full())
+                        .bg(divider),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |view, event: &MouseDownEvent, _, cx| {
                         view.drag = Some(DividerDrag::new(
-                            Divider::Split { tab: tab_id, ratio },
+                            Divider::Split {
+                                tab: tab_id,
+                                ratio,
+                                axis,
+                            },
                             event,
                         ));
                         cx.stop_propagation();
@@ -1142,7 +1217,8 @@ impl WorkspaceView {
                     .flex_1()
                     .flex_grow(f32::from(1000 - ratio))
                     .min_w_0()
-                    .h_full()
+                    .when(stacked, |element| element.w_full().min_h_0())
+                    .when(!stacked, |element| element.h_full())
                     .child(self.pane(right, right == tab.focus, true, cx)),
             )
             .into_any_element()
@@ -1252,9 +1328,13 @@ impl WorkspaceView {
                 tab.filter(|_| opts.session_name)
                     .map(|tab| self.tab_title(tab, cx))
             });
+        let context = tab
+            .filter(|_| tool.is_none() && !dashboard)
+            .and_then(|tab| tab.context.clone());
         let full = name
             .iter()
             .chain(session.iter())
+            .chain(context.iter())
             .cloned()
             .collect::<Vec<_>>()
             .join("  /  ");
@@ -1291,6 +1371,7 @@ impl WorkspaceView {
             session.is_none() || viewport - leading > px(78.) + window.rem_size() * 10.
         });
         let both = name.is_some() && session.is_some();
+        let show_context_separator = context.is_some() && (name.is_some() || session.is_some());
         let title = title
             .on_double_click(|_, window, _| window.titlebar_double_click())
             .test_support()
@@ -1334,6 +1415,17 @@ impl WorkspaceView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .child(s)
+            }))
+            .children(show_context_separator.then(|| div().flex_shrink_0().child("·")))
+            .children(context.map(|context| {
+                div()
+                    .id("tab-context")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(context.clone())
+                    .min_w_0()
+                    .truncate()
+                    .child(context)
             }));
         let left = div()
             .w(leading)
@@ -1711,11 +1803,18 @@ impl Render for WorkspaceView {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .cursor_col_resize()
+                    .when(
+                        self.drag.is_some_and(|drag| drag.divider.stacked()),
+                        |element| element.cursor_row_resize(),
+                    )
+                    .when(
+                        self.drag.is_some_and(|drag| !drag.divider.stacked()),
+                        |element| element.cursor_col_resize(),
+                    )
                     .on_mouse_move(cx.listener(|view, e: &MouseMoveEvent, _, cx| {
                         if let Some(drag) = &mut view.drag {
                             if e.pressed_button == Some(MouseButton::Left) {
-                                drag.current = e.position.x;
+                                drag.current = drag.divider.coordinate(e.position);
                             } else {
                                 view.drag = None;
                             }

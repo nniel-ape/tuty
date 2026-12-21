@@ -19,12 +19,16 @@ use tokio::{
 };
 use tuty_protocol::{
     CloseTarget, Create, ErrorCode, EventKind, EventTarget, Launch, LaunchInfo, Layout,
-    LayoutAction, MAX_REQUEST_FRAME, MAX_RESPONSE_FRAME, Request, Response, SessionId, Size,
-    Status, SurfaceId, VERSION,
+    LayoutAction, MAX_REQUEST_FRAME, MAX_RESPONSE_FRAME, NewTab, NewTabPlacement, Placement,
+    Request, Response, SessionId, Size, Status, SurfaceId, VERSION,
+};
+use tuty_protocol::{
+    Message, MessageDelivery, MessageId, MessageTarget, SidebarReveal, SplitAxis, SplitMode, TabId,
+    UndoId,
 };
 use tuty_session::{CloseState, Session};
 use uuid::Uuid;
-use workspace::Store;
+use workspace::{Model, SplitChange, Store};
 
 pub struct OpenWindow {
     pub session: Option<SessionId>,
@@ -37,6 +41,8 @@ struct Registry {
     attachments: HashMap<SessionId, Uuid>,
     running: HashSet<SessionId>,
     automation: Automation,
+    sidebar_reveal: Option<SidebarReveal>,
+    mailboxes: automation::mailbox::Mailboxes,
     socket: PathBuf,
     session_executable: Option<PathBuf>,
     windows: Option<tokio::sync::mpsc::Sender<OpenWindow>>,
@@ -53,33 +59,180 @@ impl Registry {
         self.sessions.insert(session.id, session);
     }
 
-    fn observe_exits(&mut self) {
+    fn observe_exits(&mut self, layout: &Model) {
         self.running.retain(|id| {
             let session = &self.sessions[id];
             let status = session.status();
             if matches!(status, Status::Running) {
                 true
             } else {
+                self.mailboxes.remove(*id);
                 self.automation.clear_activity(*id);
                 self.automation
-                    .publish(session.target, EventKind::Exited { status });
+                    .publish(event_target(layout, session), EventKind::Exited { status });
                 false
             }
         });
     }
 
+    fn live_session(&self, id: SessionId) -> Result<(), ErrorCode> {
+        let session = self.sessions.get(&id).ok_or(ErrorCode::UnknownSession)?;
+        match session.status() {
+            Status::Running => Ok(()),
+            Status::Exited { .. } => Err(ErrorCode::Exited),
+            Status::Failed { .. } => Err(ErrorCode::SessionUnavailable),
+        }
+    }
+
+    fn send_message(
+        &mut self,
+        layout: &Layout,
+        from: Option<SessionId>,
+        target: MessageTarget,
+        body: String,
+    ) -> Result<MessageDelivery, Failure> {
+        if let Some(from) = from {
+            self.live_session(from).map_err(message_error)?;
+        }
+        let targets = match target {
+            MessageTarget::Sessions { ids } => ids,
+            MessageTarget::Workspace { id } => {
+                let workspace = layout
+                    .tree
+                    .workspace(id)
+                    .ok_or_else(|| invalid("unknown workspace"))?;
+                workspace
+                    .surfaces()
+                    .chain(
+                        layout
+                            .tree
+                            .auxiliary_terminals
+                            .iter()
+                            .filter(|terminal| terminal.key.workspace() == Some(id))
+                            .map(|terminal| terminal.surface),
+                    )
+                    .filter_map(|surface| layout.surface(surface)?.session)
+                    .filter(|session| Some(*session) != from && self.live_session(*session).is_ok())
+                    .collect()
+            }
+            MessageTarget::Peer => {
+                let from = from.ok_or_else(|| invalid("peer targeting requires a sender"))?;
+                let peer = layout
+                    .tree
+                    .workspaces
+                    .iter()
+                    .flat_map(|workspace| workspace.tabs())
+                    .filter_map(|tab| {
+                        let left = layout.surface(tab.left)?.session?;
+                        let right = layout.surface(tab.right?)?.session?;
+                        if from == left {
+                            Some(right)
+                        } else if from == right {
+                            Some(left)
+                        } else {
+                            None
+                        }
+                    })
+                    .next()
+                    .ok_or_else(|| invalid("sender has no terminal peer in its split"))?;
+                vec![peer]
+            }
+        };
+        let id = MessageId::new();
+        let mut delivery = MessageDelivery {
+            id,
+            queued: Vec::new(),
+            rejected: Vec::new(),
+        };
+        let mut seen = HashSet::new();
+        for to in targets.into_iter().filter(|to| seen.insert(*to)) {
+            let accepted = self.live_session(to).and_then(|()| {
+                self.mailboxes.enqueue(Message {
+                    id,
+                    from,
+                    to,
+                    body: body.clone(),
+                })
+            });
+            match accepted {
+                Ok(()) => {
+                    let surface = layout
+                        .surfaces
+                        .iter()
+                        .find(|surface| surface.session == Some(to))
+                        .map(|surface| surface.id);
+                    let workspace = surface.and_then(|surface| {
+                        layout
+                            .tree
+                            .workspaces
+                            .iter()
+                            .find(|workspace| workspace.surfaces().any(|id| id == surface))
+                            .map(|workspace| workspace.id)
+                            .or_else(|| {
+                                layout
+                                    .tree
+                                    .auxiliary_terminals
+                                    .iter()
+                                    .find(|terminal| terminal.surface == surface)?
+                                    .key
+                                    .workspace()
+                            })
+                    });
+                    self.automation.publish(
+                        EventTarget {
+                            session: Some(to),
+                            workspace,
+                            surface,
+                        },
+                        EventKind::Message { id, from },
+                    );
+                    delivery.queued.push(to);
+                }
+                Err(error) => delivery.rejected.push((to, error)),
+            }
+        }
+        Ok(delivery)
+    }
+
+    fn publish_selection(
+        &mut self,
+        previous: (Option<TabId>, EventTarget),
+        current: (Option<TabId>, EventTarget),
+    ) {
+        let (old_tab, old_target) = previous;
+        let (tab, target) = current;
+        if old_tab != tab || old_target.workspace != target.workspace {
+            self.automation
+                .publish(target, EventKind::SessionSelected { tab });
+        } else if tab.is_some() && old_target.surface != target.surface {
+            self.automation
+                .publish(target, EventKind::PaneFocused { tab });
+        }
+    }
+
     fn project(&self, mut layout: Layout) -> Response {
         layout.activity_revision = self.automation.activity_revision;
         layout.activity.clone_from(&self.automation.activity);
+        layout.sidebar_reveal = self.sidebar_reveal;
         Response::Layout(layout)
     }
 }
+fn event_target(layout: &Model, session: &Session) -> EventTarget {
+    session
+        .target
+        .surface
+        .and_then(|surface| layout.session_target(surface, session.id))
+        .or_else(|| layout.detached_target(session.id))
+        .unwrap_or(session.target)
+}
+
 type Shared = Arc<Mutex<Registry>>;
 #[derive(Clone)]
 struct Workspaces {
     store: Arc<Mutex<Store>>,
     /// Keep a mutation in flight until it finishes even if its client task is canceled.
     mutation: Arc<tokio::sync::Mutex<()>>,
+    close_requested: Arc<tokio::sync::Notify>,
 }
 impl Workspaces {
     async fn save_directories(&self, registry: &Shared, refresh: bool) -> Result<()> {
@@ -87,7 +240,8 @@ impl Workspaces {
         let registry = registry.clone();
         tokio::task::spawn_blocking(move || {
             let (sessions, pending): (Vec<_>, Vec<_>) = {
-                let store = store.lock().unwrap_or_else(|e| e.into_inner());
+                let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+                store.expire_undoable_closes()?;
                 let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
                 let sessions = store
                     .model
@@ -108,7 +262,7 @@ impl Workspaces {
                 .filter(|(_, session)| {
                     session
                         .as_ref()
-                        .is_none_or(|session| session.discard().is_ok())
+                        .is_some_and(|session| session.discard() == Ok(true))
                 })
                 .map(|(id, _)| id)
                 .collect();
@@ -125,7 +279,15 @@ impl Workspaces {
                 .collect();
             let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
             store.finish_close(&completed)?;
-            let targets = store.checkpoint_directories(directories)?;
+            let exited_detached: Vec<_> = {
+                let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                store
+                    .model
+                    .detached_sessions()
+                    .filter(|id| !registry.running.contains(id))
+                    .collect()
+            };
+            let targets = store.checkpoint_directories(directories, &exited_detached)?;
             if !targets.is_empty() {
                 let revision = store.model.revision();
                 let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,11 +308,11 @@ impl Workspaces {
         loop {
             tokio::select! {
                 _ = &mut stop => break,
-                _ = ticks.tick() => {
-                    if let Err(error) = self.save_directories(&registry, false).await {
-                        eprintln!("save terminal directories: {error:#}");
-                    }
-                }
+                _ = ticks.tick() => {}
+                _ = self.close_requested.notified() => {}
+            }
+            if let Err(error) = self.save_directories(&registry, false).await {
+                eprintln!("save terminal directories: {error:#}");
             }
         }
     }
@@ -209,7 +371,9 @@ impl Server {
             );
             fs::remove_file(path)?;
         }
-        let sessions: HashMap<_, _> = Session::discover(path)?
+        let mut store = Store::open(directory.join("layout.json"))?;
+        store.expire_undoable_closes()?;
+        let sessions: HashMap<_, _> = Session::discover(path, &store.protected_close_sessions())?
             .into_iter()
             .map(|session| (session.id, Arc::new(session)))
             .collect();
@@ -218,7 +382,6 @@ impl Server {
             .filter(|(_, session)| matches!(session.status(), Status::Running))
             .map(|(&id, _)| id)
             .collect();
-        let mut store = Store::open(directory.join("layout.json"))?;
         store.reconcile(|id| sessions.contains_key(&id))?;
         let completed: Vec<_> = store
             .pending_close()
@@ -227,13 +390,14 @@ impl Server {
             .filter(|id| {
                 sessions
                     .get(id)
-                    .is_none_or(|session| session.discard().is_ok())
+                    .is_some_and(|session| session.discard() == Ok(true))
             })
             .collect();
         store.finish_close(&completed)?;
         let workspaces = Workspaces {
             store: Arc::new(Mutex::new(store)),
             mutation: Arc::new(tokio::sync::Mutex::new(())),
+            close_requested: Arc::new(tokio::sync::Notify::new()),
         };
         let listener = UnixListener::bind(path).context("bind control socket")?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
@@ -246,6 +410,8 @@ impl Server {
                 sessions,
                 attachments: HashMap::new(),
                 running,
+                mailboxes: Default::default(),
+                sidebar_reveal: None,
                 automation: Automation::new(
                     config
                         .map(|path| std::env::current_dir().map(|directory| directory.join(path)))
@@ -291,6 +457,7 @@ impl Server {
                 _ = &mut shutdown => break Ok(()),
                 _ = lifecycle.tick() => {
                     let registry = self.registry.clone();
+                    let store = self.workspaces.store.clone();
                     if refresh.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
                         refresh = Some(tokio::task::spawn_blocking(move || {
                             let sessions: Vec<_> = {
@@ -300,7 +467,8 @@ impl Server {
                             for session in sessions {
                                 let _ = session.try_info();
                             }
-                            registry.lock().unwrap_or_else(|e| e.into_inner()).observe_exits();
+                            let store = store.lock().unwrap_or_else(|e| e.into_inner());
+                            registry.lock().unwrap_or_else(|e| e.into_inner()).observe_exits(&store.model);
                         }));
                     }
                 },
@@ -354,21 +522,39 @@ struct Connection {
 }
 enum LaunchRequest {
     Terminal(Launch),
+    Tab(NewTab),
+    Duplicate(Option<SessionId>),
     Restore(SurfaceId),
     EnsureTab(tuty_protocol::WorkspaceId),
     Auxiliary(tuty_protocol::AuxiliaryKey, Option<PathBuf>),
+    Split {
+        session: Option<SessionId>,
+        mode: SplitMode,
+        axis: Option<SplitAxis>,
+    },
 }
 
 enum LayoutEdit {
     Apply(LayoutAction),
-    Close {
+    Close { scope: CloseScope, confirmed: bool },
+}
+enum CloseScope {
+    Single {
         target: CloseTarget,
-        confirmed: bool,
+        split_only: bool,
+    },
+    Tabs {
+        targets: Vec<CloseTarget>,
+        undoable: bool,
     },
 }
 enum EditResult {
     Done(Response),
-    Recheck(CloseTarget),
+    Recheck(CloseScope),
+    TabsClosed {
+        tabs: Vec<TabId>,
+        sessions: Vec<Arc<Session>>,
+    },
 }
 impl Connection {
     fn session(&self, id: SessionId, attached: bool) -> Result<Arc<Session>, Failure> {
@@ -402,10 +588,18 @@ impl Connection {
         loop {
             match self.try_edit(edit, deadline).await? {
                 EditResult::Done(reply) => return Ok(reply),
-                EditResult::Recheck(target) => {
+                EditResult::TabsClosed { tabs, sessions } => {
+                    self.workspaces.close_requested.notify_one();
+                    return tokio::task::spawn_blocking(move || {
+                        wait_for_closed_tabs(tabs, sessions)
+                    })
+                    .await
+                    .map_err(internal);
+                }
+                EditResult::Recheck(scope) => {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     edit = LayoutEdit::Close {
-                        target,
+                        scope,
                         confirmed: false,
                     };
                 }
@@ -425,18 +619,42 @@ impl Connection {
             let _mutation = mutation;
             let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
             let mut stop = Vec::new();
-            let action = match edit {
+            let (actions, closed_tabs, undoable) = match edit {
                 LayoutEdit::Apply(action) => {
                     store.model.check_detach(&action).map_err(invalid)?;
-                    action
+                    (vec![action], None, false)
                 }
-                LayoutEdit::Close { target, confirmed } => {
+                LayoutEdit::Close { scope, confirmed } => {
+                    if let CloseScope::Single {
+                        target,
+                        split_only: true,
+                    } = &scope
+                    {
+                        store.model.check_split_close(target).map_err(invalid)?;
+                    }
+                    let targets = match &scope {
+                        CloseScope::Single { target, .. } => std::slice::from_ref(target),
+                        CloseScope::Tabs { targets, .. } => targets.as_slice(),
+                    };
                     // A second client may have moved the tab or replaced a shell
                     // while the first client was showing the confirmation.
-                    let action = store.model.close_action(&target).map_err(invalid)?;
+                    let actions = targets
+                        .iter()
+                        .map(|target| {
+                            let action = store.model.close_action(target)?;
+                            if matches!(scope, CloseScope::Tabs { .. }) {
+                                store.model.check_detach(&action)?;
+                            }
+                            Ok(action)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                        .map_err(invalid)?;
                     {
                         let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
-                        for id in target.bindings.iter().filter_map(|(_, id)| *id) {
+                        for id in targets
+                            .iter()
+                            .flat_map(|target| target.bindings.iter().filter_map(|(_, id)| *id))
+                        {
                             let session = registry.sessions.get(&id).ok_or_else(|| {
                                 failure(ErrorCode::UnknownSession, "unknown session")
                             })?;
@@ -455,37 +673,104 @@ impl Connection {
                             busy.push(session.id);
                         }
                         if recheck && std::time::Instant::now() < deadline {
-                            return Ok(EditResult::Recheck(target));
+                            return Ok(EditResult::Recheck(scope));
                         }
                         if !busy.is_empty() {
-                            return Ok(EditResult::Done(Response::ConfirmClose { target, busy }));
+                            return match scope {
+                                CloseScope::Single { target, .. } => {
+                                    Ok(EditResult::Done(Response::ConfirmClose { target, busy }))
+                                }
+                                CloseScope::Tabs { .. } => Err(failure(
+                                    ErrorCode::Busy,
+                                    "a tab has a busy terminal; use --force to stop its job",
+                                )),
+                            };
                         }
                     }
-                    action
+                    let (tabs, undoable) = match scope {
+                        CloseScope::Single { .. } => (None, false),
+                        CloseScope::Tabs { targets, undoable } => (
+                            Some(
+                                targets
+                                    .into_iter()
+                                    .filter_map(|target| target.tab)
+                                    .collect(),
+                            ),
+                            undoable,
+                        ),
+                    };
+                    (actions, tabs, undoable)
                 }
             };
             let mut next = store.model.clone();
-            let target = next.layout_target(&action);
-            let changed = next.apply(action).map_err(invalid)?;
-            if changed {
-                next.queue_close(stop.iter().map(|session| session.id));
+            let previous_selection = next.selection();
+            let undo_id = if undoable {
+                Some(next.save_undoable_close(&actions).map_err(invalid)?)
+            } else {
+                None
+            };
+            let mut changed = Vec::new();
+            let mut reveal = None;
+            for action in actions {
+                if matches!(
+                    action,
+                    LayoutAction::SetSidebarCollapsed { collapsed: true }
+                ) {
+                    reveal = previous_selection.1.workspace;
+                }
+                let target = next.layout_target(&action);
+                if next.apply(action).map_err(invalid)? {
+                    changed.push(target);
+                }
+            }
+            if !changed.is_empty() {
+                if undo_id.is_none() {
+                    next.queue_close(stop.iter().map(|session| session.id));
+                }
+                next.remember_detached_targets(&store.model);
                 store.commit(next).map_err(internal)?;
                 // Never terminate a process before its exact binding was committed.
-                let completed: Vec<_> = stop
-                    .into_iter()
-                    .filter(|session| session.discard().is_ok())
-                    .map(|session| session.id)
-                    .collect();
-                store.finish_close(&completed).map_err(internal)?;
+                if closed_tabs.is_none() {
+                    let completed: Vec<_> = stop
+                        .iter()
+                        .filter(|session| session.discard() == Ok(true))
+                        .map(|session| session.id)
+                        .collect();
+                    store.finish_close(&completed).map_err(internal)?;
+                    if completed.len() < stop.len() {
+                        workspaces.close_requested.notify_one();
+                    }
+                }
             }
             let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
-            if changed {
+            if let Some(workspace) = reveal {
+                registry.automation.activity_revision += 1;
+                registry.sidebar_reveal = Some(SidebarReveal {
+                    workspace,
+                    sequence: registry.automation.activity_revision,
+                });
+            }
+            for target in changed {
                 registry.automation.publish(
                     target,
                     EventKind::Layout {
                         revision: store.model.revision(),
                     },
                 );
+            }
+            registry.publish_selection(previous_selection, store.model.selection());
+            if let Some(tabs) = closed_tabs {
+                if let Some(id) = undo_id {
+                    return Ok(EditResult::Done(Response::DeferredClose {
+                        id,
+                        tabs,
+                        sessions: stop.iter().map(|session| session.id).collect(),
+                    }));
+                }
+                return Ok(EditResult::TabsClosed {
+                    tabs,
+                    sessions: stop,
+                });
             }
             Ok(EditResult::Done(
                 registry.project(
@@ -500,7 +785,7 @@ impl Connection {
         .map_err(internal)?
     }
 
-    async fn launch(&self, request: LaunchRequest) -> Result<Response, Failure> {
+    async fn undo_close(&self, id: UndoId) -> Result<Response, Failure> {
         let workspaces = self.workspaces.clone();
         let registry = self.registry.clone();
         let mutation = workspaces.mutation.clone().lock_owned().await;
@@ -508,6 +793,76 @@ impl Connection {
             let _mutation = mutation;
             let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
             let mut next = store.model.clone();
+            let previous = next.selection();
+            let targets = {
+                let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                next.undo_close(id, |session| registry.sessions.contains_key(&session))
+                    .map_err(invalid)?
+            };
+            store.commit(next).map_err(internal)?;
+            let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+            for target in targets {
+                registry.automation.publish(
+                    target,
+                    EventKind::Layout {
+                        revision: store.model.revision(),
+                    },
+                );
+            }
+            registry.publish_selection(previous, store.model.selection());
+            Ok(registry.project(
+                store
+                    .model
+                    .projection(None)
+                    .expect("unconditional projection"),
+            ))
+        })
+        .await
+        .map_err(internal)?
+    }
+
+    async fn launch(&self, request: LaunchRequest) -> Result<Response, Failure> {
+        let login_shell = matches!(request, LaunchRequest::Duplicate(_));
+        let workspaces = self.workspaces.clone();
+        let registry = self.registry.clone();
+        let mutation = workspaces.mutation.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _mutation = mutation;
+            let request = match request {
+                LaunchRequest::Duplicate(session) => {
+                    let (directory, focused) = {
+                        let store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
+                        let (directory, focused) =
+                            store.model.duplicate_source(session).map_err(invalid)?;
+                        (directory.to_path_buf(), focused)
+                    };
+                    let cwd = match focused {
+                        Some(id) => {
+                            let session = registry
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .sessions
+                                .get(&id)
+                                .cloned()
+                                .ok_or_else(|| operation_error(ErrorCode::SessionUnavailable))?;
+                            session.directory().map_err(operation_error)?
+                        }
+                        None => directory,
+                    };
+                    LaunchRequest::Tab(NewTab {
+                        placement: NewTabPlacement::After { session },
+                        cwd: Some(cwd),
+                        name: None,
+                        program: None,
+                        args: Vec::new(),
+                        background: false,
+                    })
+                }
+                request => request,
+            };
+            let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next = store.model.clone();
+            let previous_selection = next.selection();
             let request = match request {
                 LaunchRequest::Auxiliary(key, cwd) => {
                     let directory = next.auxiliary_directory(key).map_err(invalid)?;
@@ -553,9 +908,71 @@ impl Connection {
                     } else {
                         workspace.root.clone()
                     };
-                    let surface = next.add(&launch, cwd.clone()).map_err(invalid)?;
+                    let (surface, _) = next.add(&launch, cwd.clone(), false).map_err(invalid)?;
                     (surface, cwd, launch.program, launch.args)
                 }
+                LaunchRequest::Tab(tab) => {
+                    let (workspace, anchor, after) =
+                        next.new_tab_location(tab.placement).map_err(invalid)?;
+                    let root = &next.workspace(workspace).map_err(invalid)?.root;
+                    let cwd = tab.cwd.unwrap_or_else(|| root.clone());
+                    if !cwd.is_absolute() || !cwd.is_dir() {
+                        return Err(invalid("Expected an existing absolute terminal directory"));
+                    }
+                    let launch = Launch {
+                        cwd: None,
+                        workspace,
+                        placement: Placement::Tab,
+                        name: tab.name,
+                        program: tab.program,
+                        args: tab.args,
+                    };
+                    let (surface, tab_id) = next
+                        .add(&launch, cwd.clone(), tab.background)
+                        .map_err(invalid)?;
+                    if anchor.is_some() {
+                        next.apply(LayoutAction::MoveTab {
+                            workspace,
+                            tab: tab_id,
+                            anchor,
+                            after,
+                        })
+                        .map_err(invalid)?;
+                    }
+                    (surface, cwd, launch.program, launch.args)
+                }
+                LaunchRequest::Duplicate(_) => {
+                    unreachable!("duplicate source resolved before launching")
+                }
+                LaunchRequest::Split {
+                    session,
+                    mode,
+                    axis,
+                } => match next.configure_split(session, mode, axis).map_err(invalid)? {
+                    SplitChange::Launch { surface, cwd } => (surface, cwd, None, Vec::new()),
+                    change => {
+                        if let SplitChange::Updated(target) = change {
+                            store.commit(next).map_err(internal)?;
+                            registry
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .automation
+                                .publish(
+                                    target,
+                                    EventKind::Layout {
+                                        revision: store.model.revision(),
+                                    },
+                                );
+                        }
+                        let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                        return Ok(registry.project(
+                            store
+                                .model
+                                .projection(None)
+                                .expect("unconditional projection"),
+                        ));
+                    }
+                },
                 LaunchRequest::Restore(surface) => {
                     let (saved, existing) = next.restore(surface).map_err(invalid)?;
                     let existing = existing.and_then(|id| {
@@ -622,11 +1039,19 @@ impl Connection {
             let previous = store.model.clone();
             next.bind(surface, id, create.cwd.clone())
                 .map_err(internal)?;
+            next.remember_detached_targets(&previous);
             store.commit(next).map_err(internal)?;
-            let session = match Session::spawn(id, create, &socket, target, executable.as_deref()) {
+            let session = match Session::spawn(
+                id,
+                create,
+                &socket,
+                target,
+                executable.as_deref(),
+                login_shell,
+            ) {
                 Ok(session) => Arc::new(session),
                 Err(error) => {
-                    let recovered = Session::discover(&socket)
+                    let recovered = Session::discover(&socket, &store.protected_close_sessions())
                         .map_err(internal)?
                         .into_iter()
                         .find(|session| session.id == id);
@@ -651,6 +1076,7 @@ impl Connection {
                 },
             );
             registry.register(session);
+            registry.publish_selection(previous_selection, store.model.selection());
             Ok(Response::Launched(LaunchInfo {
                 surface,
                 session: info,
@@ -694,6 +1120,7 @@ impl Connection {
                             &socket,
                             EventTarget::default(),
                             executable.as_deref(),
+                            false,
                         )
                     })
                     .await
@@ -821,10 +1248,32 @@ impl Connection {
                 }
                 Request::Layout(action) => self.change_layout(LayoutEdit::Apply(action)).await?,
                 Request::CloseTerminals { target, confirmed } => {
-                    self.change_layout(LayoutEdit::Close { target, confirmed })
-                        .await?
+                    self.change_layout(LayoutEdit::Close {
+                        scope: CloseScope::Single { target, split_only: false }, confirmed,
+                    }).await?
+                }
+                Request::CloseSplit { target, confirmed } => {
+                    self.change_layout(LayoutEdit::Close {
+                        scope: CloseScope::Single { target, split_only: true }, confirmed,
+                    }).await?
+                }
+                Request::CloseTabs { sessions, confirmed, undoable } => {
+                    if sessions.len() > 512 {
+                        return Err(invalid("provide at most 512 session IDs"));
+                    }
+                    let targets = self.workspaces.store.lock().unwrap_or_else(|e| e.into_inner())
+                        .model.close_tabs(&sessions).map_err(invalid)?;
+                    self.change_layout(LayoutEdit::Close {
+                        scope: CloseScope::Tabs { targets, undoable }, confirmed,
+                    }).await?
+                }
+                Request::UndoClose { id } => self.undo_close(id).await?,
+                Request::SetSplit { session, mode, axis } => {
+                    self.launch(LaunchRequest::Split { session, mode, axis }).await?
                 }
                 Request::Launch(launch) => self.launch(LaunchRequest::Terminal(launch)).await?,
+                Request::LaunchTab(tab) => self.launch(LaunchRequest::Tab(tab)).await?,
+                Request::DuplicateTab { session } => self.launch(LaunchRequest::Duplicate(session)).await?,
                 Request::OpenAuxiliary { key, cwd } => {
                     self.launch(LaunchRequest::Auxiliary(key, cwd)).await?
                 }
@@ -851,7 +1300,11 @@ impl Connection {
                         .map_err(invalid)?;
                     self.launch(LaunchRequest::Terminal(launch)).await?
                 }
-                Request::ReloadConfig => {
+                Request::ListHooks => {
+                    let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    Response::Hooks(registry.automation.hooks())
+                }
+                Request::ReloadConfig | Request::ReloadHooks => {
                     let path = self
                         .registry
                         .lock()
@@ -870,12 +1323,13 @@ impl Connection {
                         .map_err(internal)?;
                     let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                     registry.automation.reload(loaded).map_err(invalid)?;
-                    Response::Commands(
-                        registry
-                            .automation
-                            .commands(None)
-                            .expect("unconditional command list"),
-                    )
+                    if matches!(request, Request::ReloadHooks) {
+                        Response::Hooks(registry.automation.hooks())
+                    } else {
+                        Response::Commands(
+                            registry.automation.commands(None).expect("unconditional command list"),
+                        )
+                    }
                 }
                 Request::OpenWindow { session } => {
                     let (sender, controlled) = {
@@ -904,11 +1358,32 @@ impl Connection {
                         .map_err(internal)??;
                     Response::Ok
                 }
+                Request::SessionDirectory { id } => {
+                    let session = self.session(id, false)?;
+                    Response::Directory(tokio::task::spawn_blocking(move || session.directory())
+                        .await.map_err(internal)?.map_err(operation_error)?)
+                }
+                Request::PasteText { id, text } => {
+                    let text = automation::paste_text(text)?;
+                    self.session(id, false)?
+                        .input(tuty_protocol::Input::Paste(text))
+                        .map_err(operation_error)?;
+                    Response::Ok
+                }
                 Request::SessionText { id, scroll_offset } => Response::Text(
                     self.session(id, false)?
                         .text(scroll_offset)
                         .map_err(operation_error)?,
                 ),
+                Request::SurfaceCursor { target } => {
+                    let (id, session) = self.workspaces.store.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .model.terminal_surface(target).map_err(invalid)?;
+                    let session = self.session(session, false)?;
+                    let column = tokio::task::spawn_blocking(move || session.cursor_column())
+                        .await.map_err(internal)?.map_err(operation_error)?;
+                    Response::SurfaceCursor { id, column }
+                }
                 Request::SessionInput { id, input } => {
                     if !matches!(
                         input,
@@ -928,19 +1403,57 @@ impl Connection {
                 }
                 Request::Activity { id, update } => {
                     let session = self.session(id, false)?;
-                    let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-                    if !matches!(session.status(), Status::Running) {
-                        return Err(operation_error(ErrorCode::Exited));
+                    let store = self.workspaces.store.clone();
+                    let registry = self.registry.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                        if !matches!(session.status(), Status::Running) {
+                            return Err(operation_error(ErrorCode::Exited));
+                        }
+                        let target = event_target(&store.model, &session);
+                        registry.automation.update(id, target, update).map_err(invalid)?;
+                        Ok(Response::Ok)
+                    }).await.map_err(internal)??
+                }
+                Request::SendMessage { from, target, body } => {
+                    if body.is_empty() || body.len() > automation::mailbox::MAX_MESSAGE_BYTES {
+                        return Err(invalid("message must contain 1 to 65536 UTF-8 bytes"));
                     }
-                    registry
-                        .automation
-                        .update(id, session.target, update)
-                        .map_err(invalid)?;
-                    Response::Ok
+                    if matches!(&target, MessageTarget::Sessions { ids } if ids.is_empty() || ids.len() > 256) {
+                        return Err(invalid("provide 1 to 256 recipient IDs"));
+                    }
+                    let store = self.workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
+                    let layout = store.model.projection(None).expect("unconditional projection");
+                    let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    Response::MessageDelivery(registry.send_message(&layout, from, target, body)?)
+                }
+                Request::ReadMessages { id } => {
+                    let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    registry.live_session(id).map_err(message_error)?;
+                    Response::Messages(registry.mailboxes.read(id))
+                }
+                Request::AcknowledgeMessages { id, messages } => {
+                    if messages.len() > 256 {
+                        return Err(invalid("at most 256 IDs may be acknowledged at once"));
+                    }
+                    let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    registry.live_session(id).map_err(message_error)?;
+                    Response::AcknowledgedMessages(registry.mailboxes.acknowledge(id, &messages))
+                }
+                Request::ObserveSession { id } => {
+                    let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    let session = registry.sessions.get(&id)
+                        .ok_or_else(|| message_error(ErrorCode::UnknownSession))?;
+                    Response::SessionObservation {
+                        cursor: registry.automation.events(None).cursor,
+                        process: session.status(),
+                        activity: registry.automation.activity.get(&id)
+                            .and_then(|activity| activity.status.clone()),
+                    }
                 }
                 Request::Events { after } => {
-                    let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-                    registry.observe_exits();
+                    let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                     Response::EventBatch(registry.automation.events(after))
                 }
                 Request::Terminate { id } => {
@@ -970,6 +1483,29 @@ impl Drop for Connection {
     }
 }
 type Failure = (ErrorCode, String);
+
+fn wait_for_closed_tabs(tabs: Vec<TabId>, sessions: Vec<Arc<Session>>) -> Response {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut remaining: Vec<_> = sessions.iter().collect();
+    loop {
+        remaining.retain(|session| !session.discard_complete());
+        if remaining.is_empty() || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let pending: HashSet<_> = remaining.iter().map(|session| session.id).collect();
+    Response::ClosedTabs {
+        tabs,
+        closed: sessions
+            .iter()
+            .filter(|session| !pending.contains(&session.id))
+            .map(|session| session.id)
+            .collect(),
+        pending: remaining.iter().map(|session| session.id).collect(),
+    }
+}
+
 fn failure(code: ErrorCode, message: impl Into<String>) -> Failure {
     (code, message.into())
 }
@@ -985,6 +1521,12 @@ fn operation_error(code: ErrorCode) -> Failure {
             _ => "invalid terminal operation",
         },
     )
+}
+fn message_error(code: ErrorCode) -> Failure {
+    if code == ErrorCode::UnknownSession {
+        return failure(code, "unknown session");
+    }
+    operation_error(code)
 }
 fn validate_create(create: &Create) -> Result<(), Failure> {
     if create.args.len() > 4096

@@ -1,4 +1,4 @@
-use crate::{SessionId, Status, SurfaceId, WorkspaceId};
+use crate::{ErrorCode, MessageId, SessionId, Status, SurfaceId, TabId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -14,7 +14,7 @@ pub enum ActivityUpdate {
     Progress { percent: Option<u8> },
     Notification { text: Option<String> },
 }
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct EventTarget {
     pub session: Option<SessionId>,
     pub workspace: Option<WorkspaceId>,
@@ -31,17 +31,119 @@ pub struct Event {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventKind {
-    Started { pid: u32 },
-    Exited { status: Status },
-    Layout { revision: u64 },
-    Activity { update: ActivityUpdate },
-    HookFailed { hook: String, message: String },
+    #[serde(rename = "app.launched")]
+    AppLaunched,
+    #[serde(rename = "session.selected")]
+    SessionSelected {
+        tab: Option<TabId>,
+    },
+    #[serde(rename = "pane.focused")]
+    PaneFocused {
+        tab: Option<TabId>,
+    },
+    Started {
+        pid: u32,
+    },
+    Exited {
+        status: Status,
+    },
+    Layout {
+        revision: u64,
+    },
+    Activity {
+        update: ActivityUpdate,
+    },
+    HookFailed {
+        hook: String,
+        message: String,
+    },
+    Message {
+        id: MessageId,
+        from: Option<SessionId>,
+    },
 }
+impl EventKind {
+    /// The filter and hook name. Activity events retain their existing wire shape.
+    pub fn topic(&self) -> &'static str {
+        match self {
+            Self::AppLaunched => "app.launched",
+            Self::SessionSelected { .. } => "session.selected",
+            Self::PaneFocused { .. } => "pane.focused",
+            Self::Started { .. } => "started",
+            Self::Exited { .. } => "exited",
+            Self::Layout { .. } => "layout",
+            Self::HookFailed { .. } => "hook_failed",
+            Self::Message { .. } => "message",
+            Self::Activity { update } => match update {
+                ActivityUpdate::Status { .. } => "status",
+                ActivityUpdate::Progress { .. } => "progress",
+                ActivityUpdate::Notification { .. } => "notification",
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct HookRuntime {
+    pub running_sequence: Option<u64>,
+    pub pending: usize,
+    pub dropped: u64,
+    pub completed: u64,
+    pub failures: u64,
+    pub last_failure: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HookInfo {
+    pub id: String,
+    pub on: String,
+    #[serde(flatten)]
+    pub runtime: HookRuntime,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HookList {
+    pub path: Option<std::path::PathBuf>,
+    pub revision: u64,
+    pub error: Option<String>,
+    pub dropped_events: u64,
+    pub hooks: Vec<HookInfo>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EventBatch {
     pub cursor: u64,
     pub missed: bool,
     pub events: Vec<Event>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MessageTarget {
+    Sessions { ids: Vec<SessionId> },
+    Workspace { id: WorkspaceId },
+    Peer,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Message {
+    pub id: MessageId,
+    pub from: Option<SessionId>,
+    pub to: SessionId,
+    pub body: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct MessageBatch {
+    pub messages: Vec<Message>,
+    pub remaining: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MessageDelivery {
+    pub id: MessageId,
+    pub queued: Vec<SessionId>,
+    pub rejected: Vec<(SessionId, ErrorCode)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -56,4 +158,14 @@ pub struct CommandList {
     pub commands: Vec<UserCommand>,
     pub palette_shortcut: Option<String>,
     pub error: Option<String>,
+}
+
+impl std::fmt::Debug for MessageBatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MessageBatch")
+            .field("count", &self.messages.len())
+            .field("remaining", &self.remaining)
+            .finish()
+    }
 }

@@ -6,6 +6,21 @@ use std::path::PathBuf;
 identifier!(WorkspaceId);
 identifier!(TabId);
 identifier!(SurfaceId);
+identifier!(UndoId);
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SurfaceTarget {
+    Active,
+    Quick,
+    Id {
+        id: SurfaceId,
+    },
+    Pane {
+        session: Option<SessionId>,
+        id: SurfaceId,
+    },
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Tree {
@@ -63,6 +78,9 @@ pub struct Workspace {
     pub tabs: Vec<Tab>,
     pub fullscreen_tools: Vec<SurfaceId>,
     pub active_tab: Option<TabId>,
+    /// An explicit sidebar preference. Without one, visiting a workspace reveals its tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed: Option<bool>,
 }
 impl Workspace {
     pub fn tabs(&self) -> impl Iterator<Item = &Tab> {
@@ -81,6 +99,24 @@ impl Workspace {
         self.visible_tab().map(|tab| tab.focus)
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitAxis {
+    /// A vertical divider places panes side by side.
+    #[default]
+    Vertical,
+    /// A horizontal divider stacks panes.
+    Horizontal,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitMode {
+    On,
+    Off,
+    Toggle,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Tab {
     pub id: TabId,
@@ -88,15 +124,30 @@ pub struct Tab {
     /// Follow the focused surface's title, falling back to the stored name.
     #[serde(default)]
     pub automatic_title: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
     pub left: SurfaceId,
     pub right: Option<SurfaceId>,
+    #[serde(default)]
+    pub split_axis: SplitAxis,
+    #[serde(default)]
+    pub split_hidden: bool,
     pub focus: SurfaceId,
-    /// Left pane width in thousandths of the split.
+    /// First pane fraction in thousandths of the split.
     pub ratio: u16,
 }
 impl Tab {
     pub fn surfaces(&self) -> impl Iterator<Item = SurfaceId> {
         std::iter::once(self.left).chain(self.right)
+    }
+
+    pub fn visible_surfaces(&self) -> impl Iterator<Item = SurfaceId> {
+        let first = if self.split_hidden {
+            self.focus
+        } else {
+            self.left
+        };
+        std::iter::once(first).chain(self.right.filter(|_| !self.split_hidden))
     }
 }
 
@@ -107,9 +158,21 @@ pub struct Layout {
     pub surfaces: Vec<SurfaceInfo>,
     #[serde(default)]
     pub activity: BTreeMap<SessionId, Activity>,
+    /// Revision of the runtime projection, including activity and sidebar reveal requests.
     #[serde(default)]
     pub activity_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_reveal: Option<SidebarReveal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoable_close: Option<UndoId>,
 }
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SidebarReveal {
+    pub workspace: WorkspaceId,
+    pub sequence: u64,
+}
+
 impl Layout {
     pub fn surface(&self, id: SurfaceId) -> Option<&SurfaceInfo> {
         self.surfaces.iter().find(|surface| surface.id == id)
@@ -195,6 +258,67 @@ pub enum Placement {
     Right { tab: TabId },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pane {
+    Left,
+    Right,
+    Other,
+}
+
+/// Resolve the target against the workspace tree when applying the operation.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum TabControl {
+    Select,
+    Focus {
+        pane: Pane,
+    },
+    Rename {
+        name: String,
+    },
+    Context {
+        /// A JSON null explicitly clears the context. The field is required.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        text: Option<String>,
+    },
+    Swap,
+    Resize {
+        ratio: u16,
+    },
+    Grow {
+        delta: i16,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Order {
+    Up,
+    Down,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(tag = "destination", rename_all = "snake_case")]
+pub enum TabMove {
+    Workspace { id: WorkspaceId },
+    Before { session: SessionId },
+    After { session: SessionId },
+    Relative { order: Order },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(tag = "direction", rename_all = "snake_case")]
+pub enum Navigate {
+    Next,
+    Previous,
+    First,
+    Last,
+    Index { index: usize },
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LayoutAction {
@@ -220,12 +344,23 @@ pub enum LayoutAction {
     ActivateWorkspace {
         workspace: WorkspaceId,
     },
+    SetWorkspaceCollapsed {
+        workspace: WorkspaceId,
+        collapsed: bool,
+    },
+    SetSidebarCollapsed {
+        collapsed: bool,
+    },
     ActivateTab {
         workspace: WorkspaceId,
         tab: TabId,
     },
     Focus {
         surface: SurfaceId,
+    },
+    ControlTab {
+        session: Option<SessionId>,
+        operation: TabControl,
     },
     Move {
         surface: SurfaceId,
@@ -236,6 +371,20 @@ pub enum LayoutAction {
         surface: SurfaceId,
         session: SessionId,
         workspace: WorkspaceId,
+    },
+    MoveSessionTabs {
+        sessions: Vec<SessionId>,
+        destination: TabMove,
+    },
+    NavigateTabs {
+        direction: Navigate,
+    },
+    MoveWorkspace {
+        workspace: Option<WorkspaceId>,
+        order: Order,
+    },
+    NavigateWorkspaces {
+        direction: Navigate,
     },
     MoveTab {
         workspace: WorkspaceId,
@@ -250,6 +399,9 @@ pub enum LayoutAction {
     Resize {
         tab: TabId,
         ratio: u16,
+    },
+    ToggleSplit {
+        tab: TabId,
     },
     RenameTab {
         tab: TabId,
@@ -273,6 +425,26 @@ pub struct Launch {
     pub program: Option<String>,
     pub args: Vec<String>,
 }
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(tag = "placement", rename_all = "snake_case")]
+pub enum NewTabPlacement {
+    Workspace { workspace: Option<WorkspaceId> },
+    Before { session: Option<SessionId> },
+    After { session: Option<SessionId> },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NewTab {
+    pub placement: NewTabPlacement,
+    pub cwd: Option<PathBuf>,
+    pub name: Option<String>,
+    pub program: Option<String>,
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub background: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LaunchInfo {
     pub surface: SurfaceId,

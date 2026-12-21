@@ -132,7 +132,12 @@ pub(super) struct Process {
     reaped: bool,
 }
 impl Process {
-    pub fn spawn(create: &Create, socket: &Path, target: EventTarget) -> Result<Self> {
+    pub fn spawn(
+        create: &Create,
+        socket: &Path,
+        target: EventTarget,
+        login_shell: bool,
+    ) -> Result<Self> {
         let pair = portable_pty::native_pty_system().openpty(size(&create.size))?;
         let raw = pair
             .master
@@ -144,12 +149,22 @@ impl Process {
         let writer = reader.try_clone()?;
         let flags = OFlag::from_bits_truncate(fcntl(&reader, FcntlArg::F_GETFL)?);
         fcntl(&reader, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
-        let program = create
-            .program
-            .clone()
-            .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()));
-        let mut command = CommandBuilder::new(program);
-        command.args(&create.args);
+        let mut command = if login_shell {
+            anyhow::ensure!(
+                create.program.is_none() && create.args.is_empty(),
+                "a login shell uses the default program"
+            );
+            // The Unix PTY builder starts the user's default shell with a login argv[0].
+            CommandBuilder::new_default_prog()
+        } else {
+            let program = create
+                .program
+                .clone()
+                .unwrap_or_else(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()));
+            let mut command = CommandBuilder::new(program);
+            command.args(&create.args);
+            command
+        };
         command.cwd(&create.cwd);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");

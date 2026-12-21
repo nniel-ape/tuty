@@ -7,6 +7,7 @@ pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
         create,
         control,
         target,
+        login_shell,
     } = read_message(std::io::stdin().lock())?;
     let id = target.session.context("missing terminal session ID")?;
     let listener = UnixListener::bind(endpoint).context("bind terminal session socket")?;
@@ -18,7 +19,7 @@ pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
     }
     let _socket = Socket(endpoint);
     listener.set_nonblocking(true)?;
-    let session = terminal::Session::spawn(id, create, &control, target)?;
+    let session = terminal::Session::spawn(id, create, &control, target, login_shell)?;
     save(
         record,
         &Record {
@@ -79,8 +80,12 @@ pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
         };
         let reply = match operation {
             Operation::Info => Reply::Info(session.info()),
+            Operation::Directory => session
+                .directory()
+                .map_or_else(Reply::Error, Reply::Directory),
             Operation::CloseState => Reply::CloseState(session.close_state()),
             Operation::Text(offset) => Reply::Text(session.text(offset)),
+            Operation::CursorColumn => Reply::CursorColumn(session.cursor_column()),
             Operation::Screen(revision, offset) => Reply::Screen(session.screen(revision, offset)),
             Operation::Copy(revision, offset, start, end) => session
                 .copy(revision, offset, start, end)

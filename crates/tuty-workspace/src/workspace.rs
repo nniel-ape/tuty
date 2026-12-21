@@ -1,16 +1,19 @@
 //! Authoritative placement and restorable metadata. Live session IDs stay in memory.
+mod closed_tabs;
+
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io,
     path::{Path, PathBuf},
 };
 use tuty_protocol::{
     AuxiliaryKey, AuxiliaryTerminal, CloseTarget, EventTarget, Extension, Launch, Layout,
-    LayoutAction, Placement, SessionId, SurfaceId, SurfaceInfo, Tab, TabId, Tree, Workspace,
-    WorkspaceId,
+    LayoutAction, Navigate, NewTabPlacement, Order, Pane, Placement, SessionId, SplitAxis,
+    SplitMode, SurfaceId, SurfaceInfo, SurfaceTarget, Tab, TabControl, TabId, TabMove, Tree,
+    UndoId, Workspace, WorkspaceId,
 };
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -19,6 +22,10 @@ pub(super) struct Model {
     surfaces: BTreeMap<SurfaceId, Surface>,
     #[serde(default)]
     pending_close: Vec<SessionId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    undoable_closes: BTreeMap<UndoId, closed_tabs::DeferredClose>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    detached_targets: BTreeMap<SessionId, EventTarget>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 struct Surface {
@@ -64,7 +71,9 @@ impl Store {
                 changed = true;
             }
         }
-        if changed {
+        let detached = next.detached_targets.len();
+        next.detached_targets.retain(|id, _| exists(*id));
+        if changed || detached != next.detached_targets.len() {
             self.commit(next)?;
         }
         Ok(())
@@ -73,6 +82,7 @@ impl Store {
     pub fn checkpoint_directories(
         &mut self,
         directories: impl IntoIterator<Item = (SurfaceId, SessionId, PathBuf)>,
+        exited_detached: &[SessionId],
     ) -> Result<Vec<EventTarget>> {
         let changes: Vec<_> = directories
             .into_iter()
@@ -82,10 +92,13 @@ impl Store {
                 })
             })
             .collect();
-        if changes.is_empty() {
+        if changes.is_empty() && exited_detached.is_empty() {
             return Ok(Vec::new());
         }
         let mut next = self.model.clone();
+        for id in exited_detached {
+            next.detached_targets.remove(id);
+        }
         let mut targets = Vec::with_capacity(changes.len());
         for (id, session, directory) in changes {
             next.surfaces
@@ -115,21 +128,64 @@ impl Store {
     }
 }
 
+pub(super) enum SplitChange {
+    Unchanged,
+    Updated(EventTarget),
+    Launch { surface: SurfaceId, cwd: PathBuf },
+}
+
 impl Model {
     pub fn queue_close(&mut self, ids: impl IntoIterator<Item = SessionId>) {
         self.pending_close.extend(ids);
+    }
+
+    pub fn remember_detached_targets(&mut self, previous: &Self) {
+        for (surface, id) in previous.bound_sessions() {
+            if !self.has_binding(surface, id)
+                && let Some(target) = previous.session_target(surface, id)
+            {
+                self.detached_targets.insert(id, target);
+            }
+        }
+    }
+
+    pub fn detached_target(&self, id: SessionId) -> Option<EventTarget> {
+        self.detached_targets.get(&id).copied()
+    }
+
+    pub fn detached_sessions(&self) -> impl Iterator<Item = SessionId> + '_ {
+        self.detached_targets.keys().copied()
+    }
+
+    pub fn has_binding(&self, surface: SurfaceId, session: SessionId) -> bool {
+        self.surfaces
+            .get(&surface)
+            .is_some_and(|item| item.session == Some(session))
+    }
+
+    pub fn session_target(&self, surface: SurfaceId, session: SessionId) -> Option<EventTarget> {
+        self.has_binding(surface, session).then(|| EventTarget {
+            workspace: self.owner(surface).ok().flatten(),
+            surface: Some(surface),
+            session: Some(session),
+        })
     }
 
     pub fn layout_target(&self, action: &LayoutAction) -> EventTarget {
         match *action {
             LayoutAction::OpenExtension { workspace, .. }
             | LayoutAction::ActivateWorkspace { workspace }
+            | LayoutAction::SetWorkspaceCollapsed { workspace, .. }
             | LayoutAction::RenameWorkspace { workspace, .. }
             | LayoutAction::CloseWorkspace { workspace }
             | LayoutAction::ActivateTab { workspace, .. }
             | LayoutAction::MoveTab { workspace, .. }
             | LayoutAction::CloseTab { workspace, .. } => EventTarget {
                 workspace: Some(workspace),
+                ..Default::default()
+            },
+            LayoutAction::MoveWorkspace { workspace, .. } => EventTarget {
+                workspace: workspace.or(self.tree.active),
                 ..Default::default()
             },
             LayoutAction::PromoteScratch {
@@ -139,6 +195,10 @@ impl Model {
                 surface: Some(surface),
                 session: self.surfaces.get(&surface).and_then(|item| item.session),
             },
+            LayoutAction::ControlTab { session, .. } => self.terminal_tab(session).map_or_else(
+                |_| EventTarget::default(),
+                |(workspace, tab)| self.tab_target(workspace, tab),
+            ),
             LayoutAction::Focus { surface }
             | LayoutAction::Close { surface }
             | LayoutAction::Move { surface, .. } => EventTarget {
@@ -150,6 +210,7 @@ impl Model {
                     .and_then(|surface| surface.session),
             },
             LayoutAction::Resize { tab, .. }
+            | LayoutAction::ToggleSplit { tab }
             | LayoutAction::UseTerminalTitle { tab }
             | LayoutAction::RenameTab { tab, .. } => EventTarget {
                 workspace: self
@@ -254,11 +315,77 @@ impl Model {
         })
     }
 
+    pub fn close_tabs(&self, sessions: &[Option<SessionId>]) -> Result<Vec<CloseTarget>> {
+        let mut seen = BTreeSet::new();
+        let mut targets = Vec::new();
+        for session in sessions
+            .iter()
+            .copied()
+            .chain(sessions.is_empty().then_some(None))
+        {
+            let (workspace, tab) = self.terminal_tab(session)?;
+            if seen.insert(tab.id) {
+                let bindings = tab
+                    .surfaces()
+                    .map(|surface| Ok((surface, self.restore(surface)?.1)))
+                    .collect::<Result<Vec<_>>>()?;
+                targets.push(CloseTarget {
+                    workspace,
+                    tab: Some(tab.id),
+                    pane: None,
+                    bindings,
+                });
+            }
+        }
+        Ok(targets)
+    }
+
+    pub fn selection(&self) -> (Option<TabId>, EventTarget) {
+        let workspace = self.tree.active_workspace();
+        let tab = workspace.and_then(Workspace::visible_tab);
+        let surface = tab.map(|tab| tab.focus);
+        (
+            tab.map(|tab| tab.id),
+            EventTarget {
+                workspace: workspace.map(|workspace| workspace.id),
+                surface,
+                session: surface.and_then(|surface| self.surfaces.get(&surface)?.session),
+            },
+        )
+    }
+
+    pub fn terminal_surface(&self, target: SurfaceTarget) -> Result<(SurfaceId, SessionId)> {
+        let surface = match target {
+            SurfaceTarget::Active => self.selection().1.surface.context("no active pane")?,
+            SurfaceTarget::Quick => self
+                .auxiliary(AuxiliaryKey::Quick)
+                .context("quick terminal has not been opened")?,
+            SurfaceTarget::Id { id } => id,
+            SurfaceTarget::Pane { session, id } => {
+                let (_, tab) = self.terminal_tab(session)?;
+                ensure!(
+                    tab.surfaces().any(|surface| surface == id),
+                    "unknown pane ID in target tab: {id}"
+                );
+                id
+            }
+        };
+        let session = self
+            .surfaces
+            .get(&surface)
+            .context("unknown surface")?
+            .session
+            .context("surface has no terminal session")?;
+        Ok((surface, session))
+    }
+
     pub fn projection(&self, revision: Option<u64>) -> Option<Layout> {
         (revision != Some(self.tree.revision)).then(|| Layout {
             tree: self.tree.clone(),
             activity: Default::default(),
             activity_revision: 0,
+            sidebar_reveal: None,
+            undoable_close: self.latest_undoable_close(),
             surfaces: self
                 .surfaces
                 .iter()
@@ -301,6 +428,10 @@ impl Model {
                     item.tabs.is_empty() && item.fullscreen_tools.is_empty(),
                     "close the workspace's surfaces first"
                 );
+                ensure!(
+                    !self.has_undoable_tabs(workspace),
+                    "workspace has tabs awaiting close"
+                );
                 self.remove_auxiliary(|key| key.workspace() == Some(workspace));
                 self.tree.workspaces.retain(|item| item.id != workspace);
                 if self.tree.active == Some(workspace) {
@@ -308,11 +439,34 @@ impl Model {
                 }
             }
             LayoutAction::ActivateWorkspace { workspace } => {
-                self.workspace(workspace)?;
-                return Ok(self.tree.active.replace(workspace) != Some(workspace));
+                let item = self.workspace_mut(workspace)?;
+                let needs_tab = item.active_tab.is_none() && !item.tabs.is_empty();
+                if needs_tab {
+                    item.active_tab = item.tabs.first().map(|tab| tab.id);
+                }
+                return Ok((self.tree.active.replace(workspace) != Some(workspace)) || needs_tab);
+            }
+            LayoutAction::SetWorkspaceCollapsed {
+                workspace,
+                collapsed,
+            } => {
+                let item = self.workspace_mut(workspace)?;
+                return Ok(item.collapsed.replace(collapsed) != Some(collapsed));
+            }
+            LayoutAction::SetSidebarCollapsed { collapsed } => {
+                let active = self.tree.active;
+                let mut changed = false;
+                for workspace in &mut self.tree.workspaces {
+                    let collapsed = collapsed && Some(workspace.id) != active;
+                    changed |= workspace.collapsed.replace(collapsed) != Some(collapsed);
+                }
+                return Ok(changed);
             }
             LayoutAction::ActivateTab { workspace, tab } => {
                 return self.activate_tab(workspace, tab);
+            }
+            LayoutAction::ControlTab { session, operation } => {
+                return self.control_tab(session, operation);
             }
             LayoutAction::Focus { surface } => {
                 let (workspace, tab) = self.locate(surface)?;
@@ -357,8 +511,7 @@ impl Model {
                                 || (matches!(placement, Placement::Right { .. })
                                     && tab.left == surface))
                         {
-                            tab.right = Some(tab.left);
-                            tab.left = right;
+                            swap_split(tab, right);
                             return Ok(true);
                         }
                         return Ok(false);
@@ -405,6 +558,60 @@ impl Model {
                     .auxiliary_terminals
                     .retain(|entry| entry.key != key);
                 self.activate_tab(workspace, tab)?;
+            }
+            LayoutAction::MoveSessionTabs {
+                sessions,
+                destination,
+            } => {
+                return self.move_session_tabs(&sessions, destination);
+            }
+            LayoutAction::NavigateTabs { direction } => {
+                let current = self.selection().0;
+                let tabs: Vec<_> = self
+                    .tree
+                    .workspaces
+                    .iter()
+                    .flat_map(|workspace| workspace.tabs().map(|tab| (workspace.id, tab.id)))
+                    .collect();
+                let index = navigated_index(
+                    direction,
+                    tabs.iter().position(|(_, tab)| Some(*tab) == current),
+                    tabs.len(),
+                )?;
+                let (workspace, tab) = tabs[index];
+                return self.activate_tab(workspace, tab);
+            }
+            LayoutAction::MoveWorkspace { workspace, order } => {
+                let workspace = workspace
+                    .or(self.tree.active)
+                    .context("no active workspace")?;
+                let index = self
+                    .tree
+                    .workspaces
+                    .iter()
+                    .position(|item| item.id == workspace)
+                    .context("unknown workspace")?;
+                let destination = reordered_index(order, index, self.tree.workspaces.len());
+                if index == destination {
+                    return Ok(false);
+                }
+                let item = self.tree.workspaces.remove(index);
+                self.tree.workspaces.insert(destination, item);
+            }
+            LayoutAction::NavigateWorkspaces { direction } => {
+                ensure!(
+                    self.tree.workspaces.len() > 1 || self.tree.active.is_none(),
+                    "no other workspace to navigate to"
+                );
+                let index = self
+                    .tree
+                    .workspaces
+                    .iter()
+                    .position(|item| Some(item.id) == self.tree.active);
+                let destination = navigated_index(direction, index, self.tree.workspaces.len())?;
+                return self.apply(LayoutAction::ActivateWorkspace {
+                    workspace: self.tree.workspaces[destination].id,
+                });
             }
             LayoutAction::MoveTab {
                 workspace,
@@ -460,6 +667,12 @@ impl Model {
                 tab.ratio = ratio;
                 return Ok(changed);
             }
+            LayoutAction::ToggleSplit { tab } => {
+                let tab = self.tab_mut(tab)?;
+                ensure!(tab.right.is_some(), "tab has no split");
+                tab.split_hidden = !tab.split_hidden;
+                return Ok(true);
+            }
             LayoutAction::RenameTab { tab, name } => {
                 let name = valid_name(name)?;
                 let tab = self.tab_mut(tab)?;
@@ -507,6 +720,7 @@ impl Model {
             tabs: Vec::new(),
             fullscreen_tools: Vec::new(),
             active_tab: None,
+            collapsed: None,
         });
         self.tree.active = Some(id);
         Ok(())
@@ -532,7 +746,7 @@ impl Model {
         if let Some(surface) = existing {
             return self.apply(LayoutAction::Focus { surface });
         }
-        ensure!(self.surfaces.len() < 512, "surface limit reached");
+        self.check_surface_capacity()?;
         let directory = project.root.clone();
         let surface = SurfaceId::new();
         self.workspace_mut(workspace)?
@@ -569,7 +783,7 @@ impl Model {
     }
 
     pub fn add_auxiliary(&mut self, key: AuxiliaryKey, directory: PathBuf) -> Result<SurfaceId> {
-        ensure!(self.surfaces.len() < 512, "surface limit reached");
+        self.check_surface_capacity()?;
         let surface = SurfaceId::new();
         self.surfaces.insert(
             surface,
@@ -607,8 +821,74 @@ impl Model {
         });
     }
 
-    pub fn add(&mut self, launch: &Launch, directory: PathBuf) -> Result<SurfaceId> {
-        ensure!(self.surfaces.len() < 512, "surface limit reached");
+    pub fn configure_split(
+        &mut self,
+        session: Option<SessionId>,
+        mode: SplitMode,
+        axis: Option<SplitAxis>,
+    ) -> Result<SplitChange> {
+        let (workspace, tab) = self.terminal_tab(session)?;
+        let should_show = match mode {
+            SplitMode::On => true,
+            SplitMode::Off => false,
+            SplitMode::Toggle => tab.right.is_none() || tab.split_hidden,
+        };
+        let id = tab.id;
+        let target = self.tab_target(workspace, tab);
+        if tab.right.is_some() {
+            let axis = axis.unwrap_or(tab.split_axis);
+            let hidden = !should_show;
+            if tab.split_hidden == hidden && tab.split_axis == axis {
+                return Ok(SplitChange::Unchanged);
+            }
+            let tab = self.tab_mut(id)?;
+            tab.split_hidden = hidden;
+            tab.split_axis = axis;
+            return Ok(SplitChange::Updated(target));
+        }
+        if !should_show {
+            return Ok(SplitChange::Unchanged);
+        }
+        self.check_surface_capacity()?;
+        let cwd = self.workspace(workspace)?.root.clone();
+        let surface = SurfaceId::new();
+        let tab = self.tab_mut(id)?;
+        tab.right = Some(surface);
+        tab.split_axis = axis.unwrap_or_default();
+        tab.focus = surface;
+        tab.ratio = 500;
+        self.surfaces.insert(
+            surface,
+            Surface {
+                directory: cwd.clone(),
+                extension: None,
+                session: None,
+            },
+        );
+        Ok(SplitChange::Launch { surface, cwd })
+    }
+
+    pub fn check_split_close(&self, target: &CloseTarget) -> Result<()> {
+        let tab = self
+            .workspace(target.workspace)?
+            .tabs()
+            .find(|tab| Some(tab.id) == target.tab)
+            .context("unknown split tab")?;
+        let right = tab
+            .right
+            .filter(|right| Some(*right) == target.pane)
+            .context("split pane changed before close")?;
+        self.restore(right)?;
+        Ok(())
+    }
+
+    pub fn add(
+        &mut self,
+        launch: &Launch,
+        directory: PathBuf,
+        background: bool,
+    ) -> Result<(SurfaceId, TabId)> {
+        self.check_surface_capacity()?;
         let name = valid_name(launch.name.clone().unwrap_or_else(|| "Terminal".into()))?;
         let surface = SurfaceId::new();
         let item = self.workspace_mut(launch.workspace)?;
@@ -621,8 +901,44 @@ impl Model {
                 session: None,
             },
         );
-        self.activate_tab(launch.workspace, tab)?;
-        Ok(surface)
+        if !background {
+            self.activate_tab(launch.workspace, tab)?;
+        }
+        Ok((surface, tab))
+    }
+
+    pub fn new_tab_location(
+        &self,
+        placement: NewTabPlacement,
+    ) -> Result<(WorkspaceId, Option<TabId>, bool)> {
+        match placement {
+            NewTabPlacement::Workspace { workspace } => Ok((
+                workspace
+                    .or(self.tree.active)
+                    .context("no active workspace")?,
+                None,
+                true,
+            )),
+            NewTabPlacement::Before { session } | NewTabPlacement::After { session } => {
+                let (workspace, tab) = self.terminal_tab(session)?;
+                Ok((
+                    workspace,
+                    Some(tab.id),
+                    matches!(placement, NewTabPlacement::After { .. }),
+                ))
+            }
+        }
+    }
+
+    pub fn duplicate_source(
+        &self,
+        session: Option<SessionId>,
+    ) -> Result<(&Path, Option<SessionId>)> {
+        let (_, tab) = self.terminal_tab(session)?;
+        std::iter::once(tab.focus)
+            .chain(tab.surfaces().filter(|&surface| surface != tab.focus))
+            .find_map(|surface| self.restore(surface).ok())
+            .context("tab has no terminal to duplicate")
     }
 
     pub fn bind(&mut self, surface: SurfaceId, id: SessionId, directory: PathBuf) -> Result<()> {
@@ -650,7 +966,7 @@ impl Model {
             return Ok(None);
         }
         let cwd = item.root.clone();
-        let surface = self.add(
+        let (surface, _) = self.add(
             &Launch {
                 cwd: None,
                 workspace,
@@ -660,6 +976,7 @@ impl Model {
                 args: Vec::new(),
             },
             cwd.clone(),
+            false,
         )?;
         Ok(Some((surface, cwd)))
     }
@@ -700,6 +1017,236 @@ impl Model {
             })
             .context("unknown surface")
     }
+    fn move_session_tabs(&mut self, sessions: &[SessionId], destination: TabMove) -> Result<bool> {
+        ensure!(sessions.len() <= 512, "too many move targets");
+        let mut sources = Vec::new();
+        let mut seen = BTreeSet::new();
+        for session in sessions
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(sessions.is_empty().then_some(None))
+        {
+            let (workspace, tab) = self.terminal_tab(session)?;
+            if seen.insert(tab.id) {
+                sources.push((workspace, tab.id));
+            }
+        }
+        let (destination_workspace, anchor, after) = match destination {
+            TabMove::Workspace { id } => (id, None, true),
+            TabMove::Before { session } | TabMove::After { session } => {
+                let (workspace, tab) = self.terminal_tab(Some(session))?;
+                if seen.contains(&tab.id) {
+                    ensure!(sources.len() == 1, "anchor is one of the tabs being moved");
+                    return Ok(false);
+                }
+                (
+                    workspace,
+                    Some(tab.id),
+                    matches!(destination, TabMove::After { .. }),
+                )
+            }
+            TabMove::Relative { order } => {
+                ensure!(
+                    sessions.len() <= 1,
+                    "relative moves require a single target"
+                );
+                let (workspace, tab) = sources[0];
+                let items = &self.workspace(workspace)?.tabs;
+                let index = items
+                    .iter()
+                    .position(|item| item.id == tab)
+                    .context("unknown tab")?;
+                let destination = reordered_index(order, index, items.len());
+                if index == destination {
+                    return Ok(false);
+                }
+                return self.apply(LayoutAction::MoveTab {
+                    workspace,
+                    tab,
+                    anchor: Some(items[destination].id),
+                    after: destination > index,
+                });
+            }
+        };
+        if let [(workspace, tab)] = sources.as_slice()
+            && *workspace == destination_workspace
+        {
+            return self.apply(LayoutAction::MoveTab {
+                workspace: *workspace,
+                tab: *tab,
+                anchor,
+                after,
+            });
+        }
+        let destination = self.workspace(destination_workspace)?;
+        let destination_was_empty = destination.tabs.is_empty();
+        let original_order: Vec<_> = destination.tabs().map(|tab| tab.id).collect();
+        let selections: Vec<_> = self
+            .tree
+            .workspaces
+            .iter()
+            .filter_map(|workspace| workspace.active_tab.map(|tab| (workspace.id, tab)))
+            .collect();
+        let (selected, _) = self.selection();
+        for &(workspace, id) in &sources {
+            if workspace != destination_workspace {
+                let tab = self
+                    .workspace(workspace)?
+                    .tabs()
+                    .find(|tab| tab.id == id)
+                    .context("unknown tab")?;
+                ensure!(
+                    tab.surfaces().all(|surface| self
+                        .surfaces
+                        .get(&surface)
+                        .is_some_and(|info| info.extension.is_none())),
+                    "move native tools out of the tab before transferring it to another workspace"
+                );
+            }
+        }
+
+        let mut moved = Vec::with_capacity(sources.len());
+        for (workspace, id) in sources {
+            let source = self.workspace_mut(workspace)?;
+            let index = source
+                .tabs
+                .iter()
+                .position(|tab| tab.id == id)
+                .context("unknown tab")?;
+            moved.push(take_tab(source, index));
+            if workspace != destination_workspace {
+                for entry in &mut self.tree.auxiliary_terminals {
+                    if entry.key == (AuxiliaryKey::TabScratch { workspace, tab: id }) {
+                        entry.key = AuxiliaryKey::TabScratch {
+                            workspace: destination_workspace,
+                            tab: id,
+                        };
+                    }
+                }
+            }
+        }
+        let item = self.workspace_mut(destination_workspace)?;
+        let insertion = match anchor {
+            Some(anchor) => {
+                item.tabs
+                    .iter()
+                    .position(|tab| tab.id == anchor)
+                    .context("unknown anchor")?
+                    + usize::from(after)
+            }
+            None => item.tabs.len(),
+        };
+        item.tabs.splice(insertion..insertion, moved);
+        let reordered = item.tabs.iter().map(|tab| tab.id).ne(original_order);
+        for (workspace, tab) in selections {
+            let item = self.workspace_mut(workspace)?;
+            if item.tabs.iter().any(|entry| entry.id == tab) {
+                item.active_tab = Some(tab);
+            }
+        }
+        if destination_was_empty {
+            let item = self.workspace_mut(destination_workspace)?;
+            item.active_tab = item.tabs.first().map(|tab| tab.id);
+        }
+        if let Some(selected) = selected.filter(|tab| seen.contains(tab)) {
+            self.activate_tab(destination_workspace, selected)?;
+        }
+        Ok(reordered)
+    }
+
+    fn terminal_tab(&self, session: Option<SessionId>) -> Result<(WorkspaceId, &Tab)> {
+        if let Some(session) = session {
+            let surface = self
+                .surfaces
+                .iter()
+                .find_map(|(&id, surface)| (surface.session == Some(session)).then_some(id))
+                .context("session has no workspace tab")?;
+            let (workspace, tab) = self.locate(surface)?;
+            let tab = tab.context("session has no workspace tab")?;
+            let item = self.workspace(workspace)?;
+            return Ok((
+                workspace,
+                item.tabs()
+                    .find(|item| item.id == tab)
+                    .context("unknown tab")?,
+            ));
+        }
+        let workspace = self
+            .tree
+            .active_workspace()
+            .context("no active workspace")?;
+        Ok((
+            workspace.id,
+            workspace.visible_tab().context("no active tab")?,
+        ))
+    }
+
+    fn tab_target(&self, workspace: WorkspaceId, tab: &Tab) -> EventTarget {
+        EventTarget {
+            workspace: Some(workspace),
+            surface: Some(tab.focus),
+            session: self
+                .surfaces
+                .get(&tab.focus)
+                .and_then(|surface| surface.session),
+        }
+    }
+
+    fn control_tab(&mut self, session: Option<SessionId>, operation: TabControl) -> Result<bool> {
+        let (workspace, tab) = self.terminal_tab(session)?;
+        let id = tab.id;
+        let action = match operation {
+            TabControl::Select => LayoutAction::ActivateTab { workspace, tab: id },
+            TabControl::Rename { name } => LayoutAction::RenameTab { tab: id, name },
+            TabControl::Context { text } => {
+                let context = text
+                    .map(|text| {
+                        ensure!(
+                            !text
+                                .chars()
+                                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+                            "context must be a single printable line"
+                        );
+                        let text = text.trim();
+                        ensure!(
+                            !text.is_empty() && text.len() <= 256,
+                            "context must contain 1 to 256 UTF-8 bytes"
+                        );
+                        Ok(text.to_owned())
+                    })
+                    .transpose()?;
+                let tab = self.tab_mut(id)?;
+                if tab.context == context {
+                    return Ok(false);
+                }
+                tab.context = context;
+                return Ok(true);
+            }
+            TabControl::Resize { ratio } => LayoutAction::Resize { tab: id, ratio },
+            TabControl::Grow { delta } => LayoutAction::Resize {
+                tab: id,
+                ratio: tab.ratio.saturating_add_signed(delta).clamp(100, 900),
+            },
+            TabControl::Focus { pane } => {
+                let right = tab.right.context("tab has no split")?;
+                let surface = match pane {
+                    Pane::Left => tab.left,
+                    Pane::Right => right,
+                    Pane::Other if tab.focus == right => tab.left,
+                    Pane::Other => right,
+                };
+                LayoutAction::Focus { surface }
+            }
+            TabControl::Swap => {
+                let right = tab.right.context("tab has no split")?;
+                swap_split(self.tab_mut(id)?, right);
+                return Ok(true);
+            }
+        };
+        self.apply(action)
+    }
+
     fn activate_tab(&mut self, workspace: WorkspaceId, id: TabId) -> Result<bool> {
         let item = self.workspace_mut(workspace)?;
         ensure!(
@@ -709,6 +1256,37 @@ impl Model {
         let changed = item.active_tab.replace(id) != Some(id);
         Ok((self.tree.active.replace(workspace) != Some(workspace)) || changed)
     }
+}
+
+fn reordered_index(order: Order, current: usize, count: usize) -> usize {
+    match order {
+        Order::Up => current.saturating_sub(1),
+        Order::Down => (current + 1).min(count - 1),
+        Order::Top => 0,
+        Order::Bottom => count - 1,
+    }
+}
+
+fn navigated_index(direction: Navigate, current: Option<usize>, count: usize) -> Result<usize> {
+    ensure!(count > 0, "no items to navigate");
+    match direction {
+        Navigate::Next => Ok(current.map_or(0, |index| (index + 1) % count)),
+        Navigate::Previous => Ok(current.map_or(count - 1, |index| (index + count - 1) % count)),
+        Navigate::First => Ok(0),
+        Navigate::Last => Ok(count - 1),
+        Navigate::Index { index } => {
+            ensure!(
+                (1..=count).contains(&index),
+                "no item at position {index}: {count} navigable"
+            );
+            Ok(index - 1)
+        }
+    }
+}
+
+fn swap_split(tab: &mut Tab, right: SurfaceId) {
+    tab.right = Some(tab.left);
+    tab.left = right;
 }
 
 fn valid_name(value: String) -> Result<String> {
@@ -734,8 +1312,11 @@ fn place(
                 id,
                 name,
                 automatic_title,
+                context: None,
                 left: surface,
                 right: None,
+                split_axis: SplitAxis::default(),
+                split_hidden: false,
                 focus: surface,
                 ratio: 500,
             });
@@ -755,6 +1336,7 @@ fn place(
                 target.right = Some(surface);
             }
             target.focus = surface;
+            target.split_axis = SplitAxis::default();
             target.ratio = 500;
             Ok(tab)
         }
@@ -792,6 +1374,8 @@ fn remove(workspace: &mut Workspace, surface: SurfaceId) -> Result<()> {
             tab.left = right;
         }
         tab.focus = tab.left;
+        tab.split_axis = SplitAxis::default();
+        tab.split_hidden = false;
     } else {
         take_tab(workspace, index);
     }
@@ -801,6 +1385,107 @@ fn remove(workspace: &mut Workspace, surface: SurfaceId) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_a_tab_transfers_its_scratch_binding_without_selecting_an_inactive_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let mut model = Model::default();
+        model
+            .create(root.path().to_path_buf(), Some("Source".into()))
+            .unwrap();
+        let source = model.tree.active.unwrap();
+        let (surface, cwd) = model.ensure_main_tab(source).unwrap().unwrap();
+        let session = SessionId::new();
+        model.bind(surface, session, cwd.clone()).unwrap();
+        let tab = model.workspace(source).unwrap().active_tab.unwrap();
+        let old_key = AuxiliaryKey::TabScratch {
+            workspace: source,
+            tab,
+        };
+        let scratch = model.add_auxiliary(old_key, cwd.clone()).unwrap();
+        let scratch_id = SessionId::new();
+        model.bind(scratch, scratch_id, cwd).unwrap();
+
+        model
+            .create(root.path().to_path_buf(), Some("Destination".into()))
+            .unwrap();
+        let destination = model.tree.active.unwrap();
+        model.ensure_main_tab(destination).unwrap().unwrap();
+        let original_selection = model.selection();
+        assert!(
+            model
+                .apply(LayoutAction::MoveSessionTabs {
+                    sessions: vec![session],
+                    destination: TabMove::Workspace { id: destination },
+                })
+                .unwrap()
+        );
+        assert_eq!(model.selection(), original_selection);
+        assert!(model.workspace(source).unwrap().tabs.is_empty());
+        assert_eq!(model.tree.auxiliary(old_key), None);
+        let new_key = AuxiliaryKey::TabScratch {
+            workspace: destination,
+            tab,
+        };
+        assert_eq!(model.tree.auxiliary(new_key), Some(scratch));
+        assert_eq!(model.restore(scratch).unwrap().1, Some(scratch_id));
+        assert_eq!(model.restore(surface).unwrap().1, Some(session));
+    }
+
+    #[test]
+    fn closing_a_split_rechecks_its_role_after_a_swap() {
+        let root = tempfile::tempdir().unwrap();
+        let mut model = Model::default();
+        model.create(root.path().to_path_buf(), None).unwrap();
+        let workspace = model.tree.active.unwrap();
+        let (left, cwd) = model.ensure_main_tab(workspace).unwrap().unwrap();
+        let left_id = SessionId::new();
+        model.bind(left, left_id, cwd).unwrap();
+
+        let SplitChange::Launch {
+            surface: right,
+            cwd,
+        } = model
+            .configure_split(Some(left_id), SplitMode::On, Some(SplitAxis::Horizontal))
+            .unwrap()
+        else {
+            panic!("expected a second pane");
+        };
+        let right_id = SessionId::new();
+        model.bind(right, right_id, cwd).unwrap();
+        model
+            .configure_split(Some(left_id), SplitMode::Off, None)
+            .unwrap();
+
+        let layout = model.projection(None).unwrap();
+        let tab = layout
+            .tree
+            .active_workspace()
+            .unwrap()
+            .visible_tab()
+            .unwrap();
+        assert_eq!(tab.visible_surfaces().collect::<Vec<_>>(), [right]);
+        let close = layout.close_target(workspace, tab.id, Some(right)).unwrap();
+        assert!(model.check_split_close(&close).is_ok());
+
+        model
+            .apply(LayoutAction::ControlTab {
+                session: Some(left_id),
+                operation: TabControl::Swap,
+            })
+            .unwrap();
+        assert!(model.check_split_close(&close).is_err());
+        let layout = model.projection(None).unwrap();
+        let tab = layout
+            .tree
+            .active_workspace()
+            .unwrap()
+            .visible_tab()
+            .unwrap();
+        assert_eq!(tab.visible_surfaces().collect::<Vec<_>>(), [right]);
+        assert_eq!(tab.split_axis, SplitAxis::Horizontal);
+        assert!(tab.split_hidden);
+    }
 
     #[test]
     fn renaming_an_inactive_workspace_preserves_the_root_and_selection() {
@@ -847,7 +1532,7 @@ mod tests {
             program: None,
             args: vec![],
         };
-        model.add(&launch, path.clone()).unwrap();
+        model.add(&launch, path.clone(), false).unwrap();
         let tab = &model.tree.workspaces[0].tabs[0];
         assert!(tab.automatic_title);
         let rename = LayoutAction::RenameTab {
@@ -857,7 +1542,7 @@ mod tests {
         assert!(model.apply(rename.clone()).unwrap());
         assert!(!model.apply(rename).unwrap());
         launch.name = Some("Terminal".into());
-        model.add(&launch, path).unwrap();
+        model.add(&launch, path, false).unwrap();
         assert!(
             model.tree.workspaces[0]
                 .tabs

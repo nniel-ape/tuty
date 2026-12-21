@@ -1,26 +1,25 @@
 //! A bounded journal of control events. Terminal contents stay on the text API.
 mod config;
 mod hooks;
+pub(super) mod mailbox;
 use super::Shared;
 use config::Config;
-use hooks::Invocation;
+use hooks::{HookQueue, Invocation};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
-    sync::Arc,
 };
-use tokio::sync::broadcast;
 
 use tuty_protocol::{
-    Activity, ActivityUpdate, Event, EventBatch, EventKind, EventTarget, SessionId,
+    Activity, ActivityUpdate, Event, EventBatch, EventKind, EventTarget, HookList, SessionId,
 };
 
 const HISTORY: usize = 512;
 
 pub(super) struct Automation {
     sequence: u64,
-    broadcast: broadcast::Sender<Invocation>,
-    config: Arc<Config>,
+    hooks: HookQueue,
+    config: Config,
     pub config_path: Option<PathBuf>,
     config_error: Option<String>,
     config_revision: u64,
@@ -39,8 +38,8 @@ impl Automation {
         };
         Self {
             sequence: 0,
-            broadcast: broadcast::channel(128).0,
-            config: Arc::new(config),
+            hooks: HookQueue::new(&config.hooks),
+            config,
             config_path,
             config_error,
             config_revision: 0,
@@ -58,10 +57,26 @@ impl Automation {
     }
 
     pub fn reload(&mut self, loaded: anyhow::Result<Config>) -> anyhow::Result<()> {
-        self.config = Arc::new(loaded?);
+        let loaded = loaded?;
+        self.hooks.reload(&loaded.hooks);
+        self.config = loaded;
         self.config_revision += 1;
         self.config_error = None;
         Ok(())
+    }
+
+    pub fn hooks(&self) -> HookList {
+        HookList {
+            path: self.config_path.clone(),
+            revision: self.config_revision,
+            error: self.config_error.clone(),
+            dropped_events: self.hooks.dropped_events,
+            hooks: self.hooks.list(&self.config.hooks),
+        }
+    }
+
+    fn next_hook(&mut self) -> Option<Invocation> {
+        self.hooks.next()
     }
 
     pub fn load(path: &std::path::Path) -> anyhow::Result<Config> {
@@ -76,33 +91,30 @@ impl Automation {
         self.config.launch(workspace, id)
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<Invocation> {
-        self.broadcast.subscribe()
+    pub fn publish(&mut self, target: EventTarget, kind: EventKind) {
+        self.record(target, kind);
+        let event = self.history.back().expect("event just recorded");
+        if self.hooks.enqueue(&self.config.hooks, event) {
+            self.record(
+                EventTarget::default(),
+                EventKind::HookFailed {
+                    hook: "queue".into(),
+                    message: "one event exceeded the hook queue".into(),
+                },
+            );
+        }
     }
 
-    pub fn publish(&mut self, target: EventTarget, kind: EventKind) {
+    fn record(&mut self, target: EventTarget, kind: EventKind) {
         self.sequence += 1;
         if self.history.len() == HISTORY {
             self.history.pop_front();
         }
-        let event = Event {
+        self.history.push_back(Event {
             sequence: self.sequence,
             target,
             kind,
-        };
-        if self
-            .config
-            .hooks
-            .iter()
-            .any(|hook| hook.on.matches(&event.kind))
-        {
-            let invocation = Invocation {
-                event: event.clone(),
-                config: self.config.clone(),
-            };
-            let _ = self.broadcast.send(invocation);
-        }
-        self.history.push_back(event);
+        });
     }
 
     pub fn events(&self, after: Option<u64>) -> EventBatch {
@@ -150,6 +162,14 @@ impl Automation {
                 );
             }
         }
+        if matches!(update, ActivityUpdate::Notification { text: None })
+            && self
+                .activity
+                .get(&id)
+                .is_none_or(|activity| activity.notification.is_none())
+        {
+            return Ok(());
+        }
         let activity = self.activity.entry(id).or_default();
         match &update {
             ActivityUpdate::Status { text } => activity.status.clone_from(text),
@@ -168,11 +188,45 @@ pub(super) fn spawn_hooks(
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<()>,
 ) {
-    let events = registry
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .automation
-        .subscribe();
+    let ready = {
+        let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = registry.automation.hooks.ready.clone();
+        registry
+            .automation
+            .publish(EventTarget::default(), EventKind::AppLaunched);
+        ready
+    };
     let (stop, signal) = tokio::sync::oneshot::channel();
-    (stop, tokio::spawn(hooks::run(registry, events, signal)))
+    (stop, tokio::spawn(hooks::run(registry, ready, signal)))
+}
+
+pub(super) fn paste_text(text: String) -> Result<String, super::Failure> {
+    if text.is_empty() || text.len() > tuty_protocol::MAX_INPUT || text.contains('\0') {
+        return Err(super::invalid(
+            "paste requires nonempty UTF-8 text without NUL within the terminal input limit",
+        ));
+    }
+    Ok(text
+        .chars()
+        .map(|character| match character {
+            '\t' | '\r' | '\n' => character,
+            character if character.is_ascii_control() => ' ',
+            character => character,
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::paste_text;
+
+    #[test]
+    fn automation_paste_rejects_empty_or_nul_and_preserves_line_breaks_and_tabs() {
+        assert!(paste_text(String::new()).is_err());
+        assert!(paste_text("abc\0def".into()).is_err());
+        assert_eq!(
+            paste_text("é\x03\x08\x1b\x1c\x1a\x7f\tB\nC\r\n".into()).unwrap(),
+            "é      \tB\nC\r\n"
+        );
+    }
 }

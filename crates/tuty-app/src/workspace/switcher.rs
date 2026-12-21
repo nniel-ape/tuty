@@ -464,6 +464,7 @@ mod tests {
             tabs: vec![],
             fullscreen_tools: vec![],
             active_tab: None,
+            collapsed: None,
         });
         let active = workspaces[0].id;
         let mut workspace_view = None;
@@ -493,6 +494,8 @@ mod tests {
                                     surfaces: vec![],
                                     activity: Default::default(),
                                     activity_revision: 0,
+                                    sidebar_reveal: None,
+                                    undoable_close: None,
                                 }),
                                 ..Update::default()
                             },

@@ -183,7 +183,7 @@ impl WorkspaceView {
                         return menu;
                     };
                     let id = workspace.id;
-                    let expanded = view.expanded.contains(&id);
+                    let expanded = view.workspace_expanded(workspace);
                     let owner = owner.clone();
                     let fold = Item::new(if expanded {
                         "Collapse Workspace"
@@ -212,6 +212,7 @@ impl WorkspaceView {
                     let Some(tab) = tab else { return menu };
                     let menu = menu
                         .item(item(Builtin::RenameTab, "Rename Tab…"))
+                        .item(item(Builtin::DuplicateSession, "Duplicate Session"))
                         .when(!tab.automatic_title, |menu| {
                             menu.item(item(Builtin::UseTerminalTitle, "Use Terminal Title"))
                         })

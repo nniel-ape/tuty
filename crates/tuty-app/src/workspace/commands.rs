@@ -101,6 +101,8 @@ macro_rules! commands {
 
 commands! {
     ToggleSidebar => PanelLeft, "Toggle sidebar", "cmd-ctrl-s", "⌃⌘S";
+    ExpandWorkspaces => ChevronDown, "Expand Workspaces";
+    CollapseWorkspaces => ChevronUp, "Collapse Workspaces";
     EditExtensionBar => Settings, "Edit Extension Bar…";
     Settings => Settings, "Settings", "cmd-,", "⌘,";
     OpenProject => FolderPlus, "Open project folder", "cmd-o", "⌘O";
@@ -115,8 +117,12 @@ commands! {
     TerminateScratch => CircleStop, "Terminate Scratch Terminal";
     ToggleScratch => SquareTerminal, "Scratch Terminal", "cmd-shift-j", "⇧⌘J";
     NewTab => SquareTerminal, "New terminal tab", "cmd-t", "⌘T";
+    DuplicateSession => Copy, "Duplicate Session";
     SplitRight => Columns2, "Split right", "cmd-d", "⌘D";
     BalanceSplit => Columns2, "Balance panes";
+    SendMessage => Send, "Send Message";
+    OpenInbox => Inbox, "Open Inbox";
+    ToggleSplit => Columns2, "Toggle split visibility";
     NextWorkspace => ArrowDown, "Next workspace", "cmd-alt-down", "⌥⌘↓";
     PreviousWorkspace => ArrowUp, "Previous workspace";
     NextTab => ArrowRight, "Next tab", "cmd-alt-right", "⌥⌘→";
@@ -134,6 +140,7 @@ commands! {
     UseTerminalTitle => Terminal, "Use terminal title";
     ClosePane => X, "Close pane";
     CloseTab => X, "Close tab";
+    ReopenClosedTab => ArrowLeft, "Reopen Closed Tab";
     RestartShell => RefreshCw, "Restart shell";
     Terminate => CircleStop, "Terminate session";
     Reconnect => RefreshCw, "Reconnect";
@@ -175,6 +182,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::separator(),
                 Item::action("Close Pane", ClosePane),
                 Item::action("Close Tab", CloseTab),
+                Item::action("Reopen Closed Tab", ReopenClosedTab),
                 Item::action("Close Empty Workspace", CloseProject),
                 Item::action("Close File or Window", CloseWindow),
                 Item::action("Close Workspace Window", crate::CloseWorkspaceWindow),
@@ -195,9 +203,12 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
             Menu::new("View").items([
                 Item::action("Command Palette", OpenPalette),
                 Item::action("Toggle Sidebar", ToggleSidebar),
+                Item::action("Expand Workspaces", ExpandWorkspaces),
+                Item::action("Collapse Workspaces", CollapseWorkspaces),
                 Item::separator(),
                 Item::action("Split Right", SplitRight),
                 Item::action("Balance Panes", BalanceSplit),
+                Item::action("Toggle Split Visibility", ToggleSplit),
                 Item::separator(),
                 Item::submenu(Menu::new("Move Pane").items([
                     Item::action("New Tab", MoveToTab),
@@ -289,6 +300,13 @@ impl WorkspaceView {
         item.tabs.iter().find(|t| Some(t.id) == target.tab)
     }
 
+    fn duplicate_target(&self, target: Origin) -> Option<SessionId> {
+        let layout = self.layout.as_ref()?;
+        self.tab_at(target)?
+            .surfaces()
+            .find_map(|id| layout.surface(id)?.session)
+    }
+
     pub(super) fn is_live(&self, target: Origin) -> bool {
         if target.workspace.is_some() && self.workspace_at(target).is_none() {
             return false;
@@ -326,6 +344,15 @@ impl WorkspaceView {
         if command == EditExtensionBar {
             return true;
         }
+        if matches!(command, SendMessage | OpenInbox) {
+            return self.mail_session().is_some();
+        }
+        if command == ReopenClosedTab {
+            return self
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.undoable_close.is_some());
+        }
         if command == Dashboard {
             return self.layout.is_some();
         }
@@ -352,6 +379,7 @@ impl WorkspaceView {
             && matches!(
                 command,
                 SplitRight
+                    | DuplicateSession
                     | NextPane
                     | BalanceSplit
                     | RenameTab
@@ -388,6 +416,8 @@ impl WorkspaceView {
             }
             CloseProject => workspace.tabs.is_empty() && workspace.fullscreen_tools.is_empty(),
             SplitRight => tab.is_some_and(|tab| tab.right.is_none()),
+            DuplicateSession => self.duplicate_target(target).is_some(),
+            ToggleSplit => tab.is_some_and(|tab| tab.right.is_some()),
             PreviousWorkspace | NextWorkspace => self
                 .layout
                 .as_ref()
@@ -465,6 +495,33 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
+            ExpandWorkspaces | CollapseWorkspaces => {
+                self.pending_fold = None;
+                self.action(
+                    LayoutAction::SetSidebarCollapsed {
+                        collapsed: command == CollapseWorkspaces,
+                    },
+                    cx,
+                );
+                self.restore_focus(window, cx);
+                return;
+            }
+            ReopenClosedTab => {
+                if let Some(id) = self
+                    .layout
+                    .as_ref()
+                    .and_then(|layout| layout.undoable_close)
+                {
+                    self.navigate(Request::UndoClose { id }, window, cx);
+                }
+                return;
+            }
+            SendMessage | OpenInbox => {
+                if let Some(owner) = self.mail_session() {
+                    self.open_mail(command, owner, window, cx);
+                }
+                return;
+            }
             QuickTerminal => return crate::quick::toggle(cx),
             Dashboard => return self.toggle_dashboard(window, cx),
             ToggleScratch => return self.toggle_scratch(window, cx),
@@ -519,6 +576,18 @@ impl WorkspaceView {
                 return self.open_extension::<tuty_editor::Editor>(id, intent, window, cx);
             }
             NewTab => return self.launch_in(id, Placement::Tab, window, cx),
+            DuplicateSession => {
+                if let Some(session) = self.duplicate_target(target) {
+                    self.navigate(
+                        Request::DuplicateTab {
+                            session: Some(session),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
             SplitRight => {
                 if let Some(tab) = tab {
                     self.launch_in(id, Placement::Right { tab: tab.id }, window, cx);
@@ -561,6 +630,10 @@ impl WorkspaceView {
                         tab.left
                     },
                 }
+            }
+            ToggleSplit => {
+                let Some(tab) = tab else { return };
+                LayoutAction::ToggleSplit { tab: tab.id }
             }
             BalanceSplit => {
                 if let Some(tab) = tab {

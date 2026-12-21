@@ -32,13 +32,16 @@ struct Launch {
     create: Create,
     control: PathBuf,
     target: EventTarget,
+    login_shell: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Operation {
     Info,
+    Directory,
     CloseState,
     Text(usize),
+    CursorColumn,
     Screen(Option<u64>, usize),
     Copy(u64, usize, usize, usize),
     Palette(Option<TerminalPalette>),
@@ -50,8 +53,10 @@ enum Operation {
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Info(SessionInfo),
+    Directory(PathBuf),
     CloseState(CloseState),
     Text(String),
+    CursorColumn(usize),
     Screen(Option<Screen>),
     Done,
     Error(ErrorCode),
@@ -149,7 +154,8 @@ fn session_endpoint(control: &Path, id: SessionId) -> Result<PathBuf> {
 use std::os::unix::fs::DirBuilderExt;
 
 impl Session {
-    pub fn discover(control: &Path) -> Result<Vec<Self>> {
+    /// Rediscover owners and retain records needed to confirm committed closes.
+    pub fn discover(control: &Path, pending_close: &[SessionId]) -> Result<Vec<Self>> {
         let directory = session_directory(control)?;
         let mut sessions = Vec::new();
         for entry in fs::read_dir(&directory)? {
@@ -180,12 +186,21 @@ impl Session {
 
             // Opening the old metadata inode does not pin the daemon's
             // state. Re-read after the lifetime lock has been released.
-            let record = session.read_record()?;
-            if !matches!(record.info.status, Status::Running) && !session.discard_requested() {
+            let mut record = session.read_record()?;
+            let owner_lost = matches!(record.info.status, Status::Running);
+            if pending_close.contains(&session.id) || (!owner_lost && !session.discard_requested())
+            {
+                if owner_lost {
+                    // Closing still needs the child PID. An absent owner
+                    // cannot confirm that its child stopped.
+                    record.info.status = Status::Failed {
+                        message: "terminal owner exited without a result".into(),
+                    };
+                }
                 *session.cached.lock().unwrap_or_else(|e| e.into_inner()) = SessionCache {
                     info: record.info,
                     revision: record.revision,
-                    cwd_confirmed: true,
+                    cwd_confirmed: !owner_lost,
                 };
                 sessions.push(session);
             } else {
@@ -214,6 +229,7 @@ impl Session {
         control: &Path,
         mut target: EventTarget,
         executable: Option<&Path>,
+        login_shell: bool,
     ) -> Result<Self> {
         target.session = Some(id);
         let endpoint = session_endpoint(control, id)?;
@@ -270,6 +286,7 @@ impl Session {
                 create,
                 control: control.into(),
                 target,
+                login_shell,
             },
         );
         if let Err(error) = started {
@@ -396,13 +413,53 @@ impl Session {
         Ok(())
     }
 
-    pub fn discard(&self) -> Result<(), ErrorCode> {
-        save(&self.record.with_extension("discard"), &()).map_err(|_| ErrorCode::Internal)?;
+    /// True once the output is discarded and the PTY child has exited.
+    pub fn discard_complete(&self) -> bool {
+        if !matches!(self.record.with_extension("exit").try_exists(), Ok(false))
+            || (!self.discard_requested() && !matches!(self.record.try_exists(), Ok(false)))
+        {
+            return false;
+        }
+        let info = self
+            .read_record()
+            .map(|record| record.info)
+            .unwrap_or_else(|_| self.info());
+        matches!(info.status, Status::Exited { .. })
+            || (info.pid > 1
+                && matches!(
+                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(info.pid as i32), None),
+                    Err(nix::errno::Errno::ESRCH)
+                ))
+    }
+
+    /// Request termination and report whether it has already been confirmed.
+    pub fn discard(&self) -> Result<bool, ErrorCode> {
+        if self.discard_complete() {
+            return Ok(true);
+        }
+        if !self.discard_requested() {
+            save(&self.record.with_extension("discard"), &()).map_err(|_| ErrorCode::Internal)?;
+        }
         remove_if_present(&self.record.with_extension("exit")).map_err(|_| ErrorCode::Internal)?;
-        if self.is_owned().map_err(|_| ErrorCode::Internal)? {
+        if !self.discard_complete() && self.is_owned().map_err(|_| ErrorCode::Internal)? {
             self.terminate()?;
         }
-        Ok(())
+        Ok(self.discard_complete())
+    }
+
+    /// Sample the running child's directory through its owner. An ended
+    /// session can still provide the directory recorded at exit.
+    pub fn directory(&self) -> Result<PathBuf, ErrorCode> {
+        match self.call(Operation::Directory) {
+            Ok(Reply::Directory(directory)) => Ok(directory),
+            Ok(Reply::Error(error)) if error != ErrorCode::Exited => Err(error),
+            _ => self
+                .read_record()
+                .ok()
+                .filter(|record| record.info.status != Status::Running)
+                .map(|record| record.info.cwd)
+                .ok_or(ErrorCode::SessionUnavailable),
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -427,6 +484,17 @@ impl Session {
                         .trim_end_matches('\n')
                         .to_owned()
                 })
+                .map_err(|_| ErrorCode::SessionUnavailable),
+        }
+    }
+
+    /// Read the PTY's cursor without attaching or transferring its viewport.
+    pub fn cursor_column(&self) -> Result<usize, ErrorCode> {
+        match self.call(Operation::CursorColumn) {
+            Ok(Reply::CursorColumn(column)) => Ok(column),
+            _ => self
+                .finished()
+                .map(|screen| screen.cursor.column)
                 .map_err(|_| ErrorCode::SessionUnavailable),
         }
     }
