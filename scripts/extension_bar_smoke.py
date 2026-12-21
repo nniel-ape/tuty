@@ -156,7 +156,7 @@ def main():
             if settings.exists():
                 return tomllib.loads(settings.read_text()).get("extension_bar", {}).get("order")
 
-        until(lambda: editor_order() == ["editor", "git"])
+        until(lambda: editor_order() == ["editor", "git", "usage-limits"])
         for side in ("Top", "Left", "Right"):
             command(f"click id:extension-bar-position-{side}")
             until(lambda: (bounds := first("extension-bar")["bounds"]) and
