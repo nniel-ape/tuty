@@ -400,6 +400,13 @@ impl Session {
         self.record.with_extension("discard").exists()
     }
 
+    /// A pane can use this session if its owner still holds the PTY or left a retained viewport.
+    pub fn can_restore_surface(&self) -> bool {
+        !self.discard_requested()
+            && (!matches!(self.is_owned(), Ok(false))
+                || matches!(self.record.with_extension("exit").try_exists(), Ok(true)))
+    }
+
     fn remove_records(&self) -> Result<()> {
         for path in [
             self.endpoint.clone(),

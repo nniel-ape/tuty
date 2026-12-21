@@ -24,6 +24,7 @@ pub(super) struct DeferredClose {
 struct SavedTab {
     workspace: WorkspaceId,
     index: usize,
+    predecessor: Option<TabId>,
     successor: Option<TabId>,
     tab: Tab,
     terminals: Vec<(SurfaceId, Surface)>,
@@ -127,6 +128,11 @@ impl Model {
                     .iter()
                     .find(|other| !targets.contains(&other.id))
                     .map(|other| other.id);
+                let predecessor = workspace.tabs[..index]
+                    .iter()
+                    .rev()
+                    .find(|other| !targets.contains(&other.id))
+                    .map(|other| other.id);
                 let terminals = tab
                     .surfaces()
                     .map(|id| {
@@ -159,6 +165,7 @@ impl Model {
                 tabs.push(SavedTab {
                     workspace: workspace.id,
                     index,
+                    predecessor,
                     successor,
                     tab: tab.clone(),
                     terminals,
@@ -185,7 +192,7 @@ impl Model {
     pub fn undo_close(
         &mut self,
         id: UndoId,
-        exists: impl Fn(SessionId) -> bool,
+        can_restore: impl Fn(SessionId) -> bool,
     ) -> Result<Vec<EventTarget>> {
         let close = self
             .undoable_closes
@@ -194,14 +201,24 @@ impl Model {
             .context("the close is no longer undoable")?;
         let mut restored = Vec::with_capacity(close.tabs.len());
         let mut selected = None;
+        let mut last_inserted = None;
         for saved in close.tabs {
             let tab_id = saved.tab.id;
             let workspace = self.workspace_mut(saved.workspace)?;
-            let index = saved
+            let position = |id| workspace.tabs.iter().position(|tab| tab.id == id);
+            let mut index = saved
                 .successor
-                .and_then(|id| workspace.tabs.iter().position(|tab| tab.id == id))
+                .and_then(position)
+                .or_else(|| saved.predecessor.and_then(position).map(|index| index + 1))
                 .unwrap_or_else(|| saved.index.min(workspace.tabs.len()));
+            // Keep the group's order even if surviving anchors have moved.
+            if let Some((id, previous)) = last_inserted
+                && id == saved.workspace
+            {
+                index = index.max(previous + 1);
+            }
             workspace.tabs.insert(index, saved.tab);
+            last_inserted = Some((saved.workspace, index));
             workspace.active_tab.get_or_insert(tab_id);
             if selected.is_none() || close.preferred_tab == Some(tab_id) {
                 selected = Some((saved.workspace, tab_id));
@@ -214,7 +231,7 @@ impl Model {
             for (id, mut surface) in surfaces {
                 if let Some(session) = surface.session {
                     self.detached_targets.remove(&session);
-                    if !exists(session) {
+                    if !can_restore(session) {
                         surface.session = None;
                     }
                 }

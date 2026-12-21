@@ -794,11 +794,17 @@ impl Connection {
             let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
             let mut next = store.model.clone();
             let previous = next.selection();
-            let targets = {
-                let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
-                next.undo_close(id, |session| registry.sessions.contains_key(&session))
-                    .map_err(invalid)?
-            };
+            let targets = next
+                .undo_close(id, |id| {
+                    let session = registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .sessions
+                        .get(&id)
+                        .cloned();
+                    session.is_some_and(|session| session.can_restore_surface())
+                })
+                .map_err(invalid)?;
             store.commit(next).map_err(internal)?;
             let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
             for target in targets {
