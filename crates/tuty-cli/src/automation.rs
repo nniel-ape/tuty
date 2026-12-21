@@ -191,7 +191,7 @@ pub(super) fn messages(client: &mut Client, action: MessageOperation, json: bool
             }
             if json {
                 output_json(&batch)?;
-            } else {
+            } else if !ack {
                 for message in batch.messages {
                     let from = message
                         .from

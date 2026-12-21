@@ -87,7 +87,7 @@ tuty session wait --id <session-id> --exit --json
 
 Messages queue even when the recipient has yet to connect a reader. Reading leaves the oldest 32 messages pending. Acknowledge only after the recipient accepts the message. An adapter can wait in `msg read` or use the `message` event to wake up. The event carries the message ID and sender and recipient IDs. The message body is available through the mailbox.
 
-`tuty msg read --ack --json` reads and removes the returned batch atomically. Its `acked` field lists the removed message IDs. This mode delivers at most once. A lost response can lose the batch. Use separate read and ack calls when an adapter needs to acknowledge after processing.
+`tuty msg read --ack` reads and removes a batch atomically and is silent on success. With `--json`, the response includes the batch and `acked` lists the removed message IDs. This mode delivers at most once. A lost response can lose the batch. Use separate read and ack calls when an adapter needs to acknowledge after processing.
 
 Messages can contain up to 64 KiB of UTF-8. Each mailbox holds up to 256 messages and 1 MiB of bodies. A send reports queued and rejected recipients separately, even when it exits with an error after a partial delivery. Queued means the workspace service recorded the message for a session it still observes as running. A process can exit before the service observes the exit or before it reads the message. Moving a session preserves its mail. Exiting a session or quitting the workspace service discards its pending mail. Terminal processes can continue running across a workspace service restart.
 

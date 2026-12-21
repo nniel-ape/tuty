@@ -530,6 +530,11 @@ def check_agent_mail(root, socket, cli, sender):
     assert sorted(len(batch["messages"]) for batch in batches) == [0, 2], batches
     assert next(batch["acked"] for batch in batches if batch["messages"]) == [delivery["id"], local["id"]]
     assert cli("msg", "read", "--as", second, "--ack", json_result=True)["acked"] == [delivery["id"]]
+    quiet = cli("msg", "send", "--to", second, "--as", sender, "Quiet acknowledgement", json_result=True)
+    replied = subprocess.run([BIN / "tuty", "--socket", socket, "msg", "read", "--as", second, "--ack"],
+                             capture_output=True, timeout=5)
+    assert replied.returncode == 0 and not replied.stdout and not replied.stderr, replied
+    assert cli("msg", "ack", "--as", second, quiet["id"], json_result=True) == []
     after = cli("tree", json_result=True)
     assert after["activity_revision"] > response["activity_revision"]
     assert "pending_messages" not in next(item for item in after["surfaces"] if item["id"] == surface)
