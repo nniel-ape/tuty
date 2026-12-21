@@ -84,6 +84,12 @@ Git's Extension Bar popover also offers Fetch, Pull, Push and switching between 
 
 Tuty runs one write at a time per repository across app processes and linked worktrees. It coordinates writes through an advisory file lock in the common Git directory. An accepted write runs to completion after its view closes. Normal app exit waits for accepted writes. Active views refresh after it completes. On a rejected commit, the submitted message can be recovered by reopening **Commit…** in the same app process. Check the refreshed status and Git diagnostics before retrying a failed or interrupted operation.
 
+## Usage Limits
+
+Click **Usage Limits** in the Extension Bar to check the remaining percentage and reset time for the Codex subscription windows available to your account. Tuty reads the current ChatGPT account from the installed Codex CLI. If prompted, run `codex login` in a terminal and click **Refresh**. Each opening or refresh makes one read.
+
+Use **Settings → Extensions** to enable or disable Usage Limits for the application. Use **Settings → Extension Bar** or the project bar layout to place it. Choose **Icon & Status** or **Text** to see each window of the main Codex quota. **Icon & Badge** and **Indicator** show the lowest remaining percentage across those windows. The inline display refreshes about once a minute while enabled in a window and shares its latest result across windows. **Icon** reads only when the popover opens or you click **Refresh**. **On Attention** is available in the inline modes and shows the item when the displayed quota has no remaining allowance. New providers can be registered inside the extension. Each provider supplies its own account and usage integration and returns the same model for rendering.
+
 ## Future extension runtimes
 
 Preserve the option to install extensions independently of rebuilding Tuty. A future integration could host GPUI Shell, WebAssembly, WebKit or an external process communicating over IPC. These are candidates with different rendering and execution needs. None is a v1 dependency.
