@@ -338,6 +338,64 @@ def check_undoable_close(workspace, destination, cli):
     assert process_exists(c["session"]["pid"])
     until(lambda: not process_exists(c["session"]["pid"]), timeout=15)
     assert "no longer undoable" in cli("session", "undo", "--target", expiring["undoID"], expect_error=True)
+    item = next(item for item in cli("recent", "list", json_result=True) if item["sessions"] == [other])
+    reopened = cli("recent", "open", item["id"][:12], json_result=True)
+    assert reopened["complete"] and reopened["item"] == item, reopened
+    reopened_surface = next(surface for surface in reopened["layout"]["surfaces"] if surface["id"] == c["surface"])
+    assert reopened_surface["session"] and reopened_surface["session"] != other, reopened_surface
+
+
+def check_recent(root, cli):
+    cli("recent", "clear")
+    project = root / "Recent layouts"
+    project.mkdir()
+    workspace = cli("workspace", "new", str(project), json_result=True)
+    shell = cli("session", "new", "--workspace", workspace, "--name", "Remember split", json_result=True)
+    left = shell["session"]["id"]
+    split = cli("session", "split", "visibility", "on", "--target", left, "--axis", "horizontal",
+                json_result=True)
+    right = split["session"]["id"]
+    cli("session", "resize", "--split-ratio", "0.61", "--target", right)
+    cli("session", "close", "--target", right, "--force")
+    cli("workspace", "close", workspace)
+    items = cli("recent", "list", json_result=True)
+    assert [item["kind"] for item in items] == ["workspace", "tab"], items
+    assert items[1]["sessions"] == [left, right]
+    reply = cli("recent", "open", items[1]["id"], json_result=True)
+    assert reply["complete"] and reply["item"] == items[1], reply
+    layout = reply["layout"]
+    project = next(project for project in layout["tree"]["workspaces"] if project["id"] == workspace)
+    [tab] = project["tabs"]
+    assert (tab["left"], tab["right"], tab["split_axis"], tab["ratio"]) == (
+        shell["surface"], split["surface"], "horizontal", 610), tab
+    mapping = {surface["id"]: surface["session"] for surface in layout["surfaces"]}
+    new_left, new_right = mapping[tab["left"]], mapping[tab["right"]]
+    assert new_left and new_right and not {left, right}.intersection([new_left, new_right])
+    assert cli("recent", "list", json_result=True) == []
+
+    undo = cli("session", "close", "--undoable", "--target", new_right, "--force", json_result=True)
+    [recent] = cli("recent", "list", json_result=True)
+    assert recent["sessions"] == [new_left, new_right]
+    restored = cli("recent", "open", json_result=True)["layout"]
+    mapping = {surface["id"]: surface["session"] for surface in restored["surfaces"]}
+    assert mapping[tab["left"]] == new_left and mapping[tab["right"]] == new_right
+    assert "no longer undoable" in cli("session", "undo", "--target", undo["undoID"], expect_error=True)
+    undo = cli("session", "close", "--undoable", "--target", new_right, "--force", json_result=True)
+    cli("recent", "clear")
+    cli("session", "undo", "--target", undo["undoID"])
+    assert "no recently closed items" in cli("recent", "open", expect_error=True)
+
+    for index in range(21):
+        project = root / f"Recent cap {index:02}"
+        project.mkdir()
+        recent_id = cli("workspace", "new", str(project), json_result=True)
+        cli("workspace", "close", recent_id)
+    items = cli("recent", "list", json_result=True)
+    assert [item["title"] for item in items] == [f"Recent cap {index:02}" for index in range(20, 0, -1)]
+    reply = cli("recent", "open", json_result=True)
+    assert reply["item"] == items[0] and reply["layout"]["tree"]["active"] == items[0]["workspace"]
+    cli("recent", "clear")
+    assert cli("recent", "list", json_result=True) == []
 
 
 def check_undo_order(root, cli):
@@ -661,6 +719,7 @@ args = [{json.dumps(str(removed_hook_marker))}]
         destination = check_tab_navigation(root, workspace, cli)
         check_batch_close(workspace, destination, cli)
         check_undoable_close(workspace, destination, cli)
+        check_recent(root, cli)
         check_undo_order(root, cli)
         check_close_pending(root, socket, workspace, cli)
         orphan, heartbeat = close_after_losing_helper(root, socket, workspace, finish_orphan, cli)
@@ -686,11 +745,17 @@ args = [{json.dumps(str(removed_hook_marker))}]
         os.kill(session_helper_pid(lost_session), signal.SIGKILL)
         shutdown_child.touch()
         until(lambda: not process_exists(lost_session["pid"]))
+        remembered_root = root / "Recent restart"
+        remembered_root.mkdir()
+        remembered_project = cli("workspace", "new", str(remembered_root), json_result=True)
+        cli("workspace", "close", remembered_project)
+        remembered = cli("recent", "list", json_result=True)[0]
 
         # Crash only the workspace owner. The detached PTY is still running.
         server.kill()
         server.wait(timeout=8)
         server = AppProcess(socket, config=config, env=environment)
+        assert remembered in cli("recent", "list", json_result=True)
         restored = cli("session", "undo", "--target", undo["undoID"], json_result=True)
         assert any(surface["session"] == reopen["id"] for surface in restored["surfaces"])
         restored_info = next(item for item in cli("session", "list", json_result=True) if item["id"] == reopen["id"])

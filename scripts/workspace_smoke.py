@@ -635,6 +635,16 @@ def main():
         until(lambda: any(element["focused"] for element in pane(duplicate["left"])))
         assert session_for(duplicate["left"]) == duplicate_session
         checked.append("palette reopens an undoable close with the same terminal surface and session")
+
+        cli("session", "close", "--target", duplicate_session, "--force")
+        until(lambda: not shown(f"tab-{duplicate['id']}"))
+        window.command("key cmd-shift-p")
+        until(palette)
+        window.command("type Reopen Recent Item")
+        window.command("key enter")
+        until(lambda: any(element["focused"] for element in pane(duplicate["left"])))
+        assert session_for(duplicate["left"]) not in (None, duplicate_session)
+        checked.append("palette reopens the latest closed layout with a fresh terminal session")
         print(json.dumps({"passed": True, "artifacts": str(root), "split_ratio": resized,
                           "session": session, "same_pid": pid, "checks": checked}, indent=2))
     except Exception:
