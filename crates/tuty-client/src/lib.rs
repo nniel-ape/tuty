@@ -2,6 +2,7 @@
 use anyhow::{Context, Result};
 use std::{
     io::{Read, Write},
+    net::Shutdown,
     os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -43,6 +44,12 @@ impl Client {
         }
         Ok(client)
     }
+    /// Return a handle that disconnects this client and interrupts pending I/O.
+    pub fn shutdown_handle(&self) -> Result<impl FnOnce() -> std::io::Result<()> + Send + use<>> {
+        let socket = self.socket.try_clone()?;
+        Ok(move || socket.shutdown(Shutdown::Both))
+    }
+
     /// A failed operation is never replayed: the server might have accepted input.
     pub fn request(&mut self, request: Request) -> Result<Response> {
         let bytes = serde_json::to_vec(&request)?;

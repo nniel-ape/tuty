@@ -47,6 +47,60 @@ def check_stalled_request(root, target, args, expected_operation):
         path.unlink(missing_ok=True)
 
 
+def check_listener_ipc_stop(root, target):
+    path = root / "listen-stop.sock"
+    message = {"id": "00000000-0000-0000-0000-000000000002", "from": None,
+               "to": target, "body": "Adapter handoff before an uncertain acknowledgement"}
+    exchanges = [
+        ("claim_mailbox", {"result": "ok"}),
+        ("read_messages", {"result": "messages", "value": {"messages": [message], "remaining": 0}}),
+        ("acknowledge_messages", None),
+    ]
+    for stop_at, _ in exchanges:
+        try:
+            with unix_socket.socket(unix_socket.AF_UNIX) as server:
+                server.bind(str(path))
+                server.listen()
+                server.settimeout(4)
+                with subprocess.Popen([BIN / "tuty", "--socket", path, "msg", "listen", "--as", target,
+                                       "--", "/bin/cat"], stderr=subprocess.PIPE) as process:
+                    connection, _ = server.accept()
+                    with connection, connection.makefile("rb") as stream:
+                        connection.settimeout(3)
+
+                        def request():
+                            size = struct.unpack("!I", stream.read(4))[0]
+                            return json.loads(stream.read(size))
+
+                        def reply(frame):
+                            data = json.dumps(frame).encode()
+                            connection.sendall(struct.pack("!I", len(data)) + data)
+
+                        try:
+                            hello = request()
+                            assert hello["operation"] == "hello", hello
+                            reply({"result": "hello", "value": {"version": hello["arguments"]["version"],
+                                                                 "server": message["id"]}})
+                            for operation, response in exchanges:
+                                incoming = request()
+                                assert incoming["operation"] == operation, incoming
+                                if operation == stop_at:
+                                    break
+                                reply(response)
+                            if stop_at == "acknowledge_messages":
+                                assert incoming["arguments"] == {"id": target, "messages": [message["id"]]}
+                            process.terminate()
+                            _, error = process.communicate(timeout=1.5)
+                            assert process.returncode == 0, (stop_at, error)
+                            assert not stream.read(1), stop_at
+                        finally:
+                            if process.poll() is None:
+                                process.kill()
+                                process.communicate(timeout=5)
+        finally:
+            path.unlink(missing_ok=True)
+
+
 def check_live_directory(root, socket, workspace, cli):
     old, new = root / "old-cwd", root / "new-cwd"
     old.mkdir()
@@ -876,6 +930,7 @@ args = [{json.dumps(str(removed_hook_marker))}]
         assert "has exited" in cli("session", "wait", "--id", id, "--until", "idle", expect_error=True)
         check_stalled_request(root, peer, ["msg", "read", "--wait"], "read_messages")
         check_stalled_request(root, peer, ["session", "wait", "--exit"], "observe_session")
+        check_listener_ipc_stop(root, peer)
         assert not batch["missed"]
         assert any(event["kind"] == "exited" and event["session"] == id and
                    event["status"] == {"state": "exited", "code": 7} for event in batch["events"])

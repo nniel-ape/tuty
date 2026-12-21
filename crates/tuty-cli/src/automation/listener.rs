@@ -1,19 +1,51 @@
 //! Hand off mailbox messages to a local adapter before acknowledging them.
-use super::read_messages;
 use anyhow::{Context, Result, bail, ensure};
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
-use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
+use std::{
+    ffi::OsString,
+    path::Path,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::AsyncWriteExt,
     process::{Child, Command},
     signal::unix::{SignalKind, signal},
+    sync::watch,
     time::{sleep, timeout},
 };
 use tuty_client::Client;
 use tuty_protocol::{Message, Request, Response, SessionId};
+
+struct StopState {
+    requested: watch::Receiver<bool>,
+    in_request: Mutex<bool>,
+}
+
+impl StopState {
+    fn request(&self, client: &mut Client, request: Request) -> Result<Response> {
+        {
+            let mut in_request = self.in_request.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(!*self.requested.borrow(), "mailbox listener is stopping");
+            *in_request = true;
+        }
+        let response = client.request(request);
+        *self.in_request.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        response
+    }
+
+    async fn wait(&self) {
+        let _ = self
+            .requested
+            .clone()
+            .wait_for(|requested| *requested)
+            .await;
+    }
+}
 
 pub(super) fn run(
     client: &mut Client,
@@ -23,10 +55,49 @@ pub(super) fn run(
     once: bool,
     timeout: Duration,
 ) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()?;
-    runtime.block_on(listen(client, socket, id, handler, once, timeout))
+    runtime.block_on(async {
+        let disconnect = client.shutdown_handle()?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        let (stop, requested) = watch::channel(false);
+        let stopping = Arc::new(StopState {
+            requested,
+            in_request: Mutex::new(false),
+        });
+        let stopping_for_signals = stopping.clone();
+        // The worker can disconnect the socket while the calling thread waits on a blocking RPC.
+        let signals = tokio::spawn(async move {
+            tokio::select! {
+                _ = interrupt.recv() => (),
+                _ = terminate.recv() => (),
+                _ = hangup.recv() => (),
+            }
+            let in_request = {
+                let in_request = stopping_for_signals
+                    .in_request
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                stop.send_replace(true);
+                *in_request
+            };
+            // Keep the mailbox claimed during adapter cancellation and cleanup.
+            if in_request {
+                let _ = disconnect();
+            }
+        });
+        let result = listen(client, socket, id, handler, once, timeout, &stopping).await;
+        signals.abort();
+        if *stopping.requested.borrow() {
+            Ok(())
+        } else {
+            result
+        }
+    })
 }
 
 async fn listen(
@@ -36,20 +107,13 @@ async fn listen(
     handler: &[OsString],
     once: bool,
     handler_timeout: Duration,
+    stopping: &StopState,
 ) -> Result<()> {
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut hangup = signal(SignalKind::hangup())?;
-    let shutdown = async {
-        tokio::select! {
-            _ = interrupt.recv() => (),
-            _ = terminate.recv() => (),
-            _ = hangup.recv() => (),
-        }
-    };
-    tokio::pin!(shutdown);
     ensure!(
-        matches!(client.request(Request::ClaimMailbox { id })?, Response::Ok),
+        matches!(
+            stopping.request(client, Request::ClaimMailbox { id })?,
+            Response::Ok
+        ),
         "expected a mailbox claim"
     );
     let (program, args) = handler
@@ -72,24 +136,39 @@ async fn listen(
     command.env("TUTY_SESSION_ID", session);
 
     loop {
-        let batch = read_messages(client, id, false, false)?;
+        let Response::Messages(batch) = stopping.request(
+            client,
+            Request::ReadMessages {
+                id,
+                acknowledge: false,
+            },
+        )?
+        else {
+            bail!("expected mailbox contents");
+        };
         let Some(message) = batch.messages.first() else {
             tokio::select! {
-                _ = &mut shutdown => return Ok(()),
+                _ = stopping.wait() => return Ok(()),
                 _ = sleep(Duration::from_millis(100)) => continue,
             }
         };
-        let accepted = handoff(&mut command, message, handler_timeout, shutdown.as_mut())
+        if *stopping.requested.borrow() {
+            return Ok(());
+        }
+        let accepted = handoff(&mut command, message, handler_timeout, stopping.wait())
             .await
             .with_context(|| format!("adapter did not accept message {}", message.id))?;
         if !accepted {
             return Ok(());
         }
-        let Response::AcknowledgedMessages(acked) = client
-            .request(Request::AcknowledgeMessages {
-                id,
-                messages: vec![message.id],
-            })
+        let Response::AcknowledgedMessages(acked) = stopping
+            .request(
+                client,
+                Request::AcknowledgeMessages {
+                    id,
+                    messages: vec![message.id],
+                },
+            )
             .with_context(|| {
                 format!(
                     "adapter accepted message {} but acknowledgement failed",
