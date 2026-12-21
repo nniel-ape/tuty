@@ -1,14 +1,32 @@
 #!/usr/bin/env python3
-"""Exercise the Extension Bar and Git popover in an isolated macOS profile."""
+"""Build the UI driver and exercise the Extension Bar in an isolated macOS profile."""
+import json
 from pathlib import Path
 import subprocess
 import tempfile
 import tomllib
 
-from smoke import AppProcess, Window, Wire, until
+import smoke
+from smoke import until
+
+
+def build_driver():
+    # A normal debug build omits the driver. Cargo may also use a target
+    # directory outside this checkout, so follow the artifact from this build.
+    output = subprocess.check_output([
+        "cargo", "build", "--workspace", "--locked", "--features", "tuty-app/ui-driver",
+        "--message-format=json-render-diagnostics",
+    ], cwd=Path(__file__).resolve().parents[1], text=True)
+    for line in output.splitlines():
+        event = json.loads(line)
+        if (event["reason"] == "compiler-artifact" and event["target"]["name"] == "tuty-app"
+                and event["executable"]):
+            return Path(event["executable"]).parent
+    raise RuntimeError("Cargo did not report a tuty-app executable")
 
 
 def main():
+    smoke.BIN = build_driver()
     root = Path(tempfile.mkdtemp(prefix="tuty-extension-bar-", dir="/tmp"))
     print(f"Extension Bar artifacts: {root}", flush=True)
     project = root / "Project"
@@ -17,10 +35,10 @@ def main():
                    check=True, timeout=5)
     (project / "notes.txt").write_text("Notes\n")
     socket = root / "control.sock"
-    server = AppProcess(socket)
+    server = smoke.AppProcess(socket)
     window = wire = None
     try:
-        wire = Wire(socket)
+        wire = smoke.Wire(socket)
         workspace = wire.request("layout", {
             "action": "create_workspace", "root": str(project),
         })["value"]["tree"]["active"]
@@ -28,7 +46,7 @@ def main():
             "workspace": workspace, "placement": {"placement": "tab"},
             "name": "Shell", "program": "/bin/sh", "args": [],
         })["value"]
-        window = Window(root, None)
+        window = smoke.Window(root, None)
         command = window.command
 
         settings = root / "settings.toml"
@@ -514,8 +532,8 @@ def main():
         wire = None
         server.kill()
         server.wait(timeout=5)
-        server = AppProcess(socket)
-        window = Window(root, None)
+        server = smoke.AppProcess(socket)
+        window = smoke.Window(root, None)
         command = window.command
         command("resize 1200 700")
         first("extension-bar-git")
