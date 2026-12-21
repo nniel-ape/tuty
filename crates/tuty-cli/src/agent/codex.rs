@@ -3,19 +3,23 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use nix::{
     sys::signal::{Signal, kill, killpg},
-    unistd::Pid,
+    unistd::{Pid, dup, setsid},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io::{IsTerminal, Read},
-    os::unix::fs::PermissionsExt,
-    path::Path,
+    io::{IsTerminal, Read, Write},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{fs::PermissionsExt, net::UnixStream as LocalSocket},
+    },
+    path::{Path, PathBuf},
     pin::Pin,
     process::{ExitStatus, Stdio},
     time::Duration,
 };
 use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     net::UnixStream,
     process::{Child, Command},
     signal::unix::{SignalKind, signal},
@@ -29,7 +33,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) async fn launch(codex: &Path, tuty_socket: &Path) -> Result<()> {
-    let inbox = super::super::session_id(None)?;
+    super::super::session_id(None)?;
     ensure!(
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         "Codex needs an interactive terminal"
@@ -46,6 +50,72 @@ pub(super) async fn launch(codex: &Path, tuty_socket: &Path) -> Result<()> {
         }
     };
     tokio::pin!(stopping);
+    // The supervisor owns the server even when the PTY kills this launcher before it can clean up.
+    let (lifetime, supervisor_stdin) = LocalSocket::pair()?;
+    let supervisor_stdin = OwnedFd::from(supervisor_stdin);
+    let mut supervisor = Command::new(std::env::current_exe()?)
+        .arg("--socket")
+        .arg(&tuty_socket)
+        .args(["agent", "codex-server", "--codex"])
+        .arg(codex)
+        .stdin(Stdio::from(supervisor_stdin))
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("start the Codex supervisor")?;
+    let result = run_terminal(codex, &mut supervisor, stopping.as_mut()).await;
+    drop(lifetime);
+    supervisor.wait().await.context("wait for Codex cleanup")?;
+    result
+}
+
+async fn run_terminal(
+    codex: &Path,
+    supervisor: &mut Child,
+    mut stopping: Pin<&mut impl Future<Output = ()>>,
+) -> Result<()> {
+    let stdout = supervisor
+        .stdout
+        .take()
+        .context("missing Codex supervisor output")?;
+    let mut stdout = BufReader::new(stdout);
+    let mut line = String::new();
+    tokio::select! {
+        _ = stopping.as_mut() => return Ok(()),
+        ready = timeout(STARTUP_TIMEOUT, stdout.read_line(&mut line)) => {
+            ensure!(ready.context("waiting for Codex supervisor")?? > 0, "Codex supervisor stopped before startup");
+        }
+    }
+    let endpoint: PathBuf = serde_json::from_str(&line).context("read the Codex server address")?;
+    let address = format!("unix://{}", endpoint.display());
+    // The TUI creates the empty conversation itself: an external empty thread may have no rollout to resume.
+    let mut terminal = Command::new(codex)
+        .args(["--remote", &address])
+        .kill_on_drop(true)
+        .spawn()
+        .context("start the Codex terminal UI")?;
+    let result = tokio::select! {
+        _ = stopping.as_mut() => Ok(()),
+        status = terminal.wait() => status.map_err(Into::into).and_then(terminal_result),
+        status = supervisor.wait() => Err(anyhow::anyhow!("Codex supervisor stopped: {}", status?)),
+    };
+    stop(&mut terminal, false).await;
+    result
+}
+
+pub(super) async fn serve(codex: &Path, tuty_socket: &Path) -> Result<()> {
+    // Detach before allocating resources. Only the anonymous lifetime socket keeps this child alive.
+    setsid().context("detach the Codex supervisor from the PTY")?;
+    let inbox = super::super::session_id(None)?;
+    let lifetime = LocalSocket::from(dup(std::io::stdin().as_fd())?);
+    lifetime
+        .peer_addr()
+        .context("missing Codex supervisor lifetime socket")?;
+    lifetime.set_nonblocking(true)?;
+    let mut lifetime = UnixStream::from_std(lifetime)?;
+    let stopping = async {
+        let _ = lifetime.read(&mut [0_u8; 1]).await;
+    };
+    tokio::pin!(stopping);
     // macOS Unix sockets have a short path limit. tempfile gives each agent a private directory.
     let runtime = tempfile::Builder::new()
         .prefix("tuty-codex-")
@@ -55,7 +125,7 @@ pub(super) async fn launch(codex: &Path, tuty_socket: &Path) -> Result<()> {
     let address = format!("unix://{}", endpoint.display());
     let mut server = Command::new(codex)
         .args(["app-server", "--listen", &address])
-        .env("TUTY_SOCKET", &tuty_socket)
+        .env("TUTY_SOCKET", tuty_socket)
         .env("TUTY_SESSION_ID", inbox.to_string())
         .process_group(0)
         .kill_on_drop(true)
@@ -63,11 +133,9 @@ pub(super) async fn launch(codex: &Path, tuty_socket: &Path) -> Result<()> {
         .stdout(Stdio::null())
         .spawn()
         .context("start the local Codex app server")?;
-    let result = supervise(
-        codex,
-        &address,
+    let result = serve_inbox(
         &endpoint,
-        &tuty_socket,
+        tuty_socket,
         inbox,
         &mut server,
         stopping.as_mut(),
@@ -77,9 +145,7 @@ pub(super) async fn launch(codex: &Path, tuty_socket: &Path) -> Result<()> {
     result
 }
 
-async fn supervise(
-    codex: &Path,
-    address: &str,
+async fn serve_inbox(
     endpoint: &Path,
     tuty_socket: &Path,
     inbox: SessionId,
@@ -91,37 +157,14 @@ async fn supervise(
         status = server.wait() => bail!("Codex app server stopped before startup: {}", status?),
         rpc = timeout(STARTUP_TIMEOUT, Rpc::connect_when_ready(endpoint)) => rpc.context("waiting for Codex app server")??,
     };
-    // Starting the TUI without a prompt creates an empty conversation. Resuming a thread created
-    // externally can fail before that thread has any saved history.
-    let mut terminal = Command::new(codex)
-        .args(["--remote", address])
-        .kill_on_drop(true)
-        .spawn()
-        .context("start the Codex terminal UI")?;
-    let result = follow_inbox(
-        &mut terminal,
-        &mut rpc,
-        endpoint,
-        tuty_socket,
-        inbox,
-        stopping,
-    )
-    .await;
-    stop(&mut terminal, false).await;
-    result
-}
-
-async fn follow_inbox(
-    terminal: &mut Child,
-    rpc: &mut Rpc,
-    endpoint: &Path,
-    tuty_socket: &Path,
-    inbox: SessionId,
-    mut stopping: Pin<&mut impl Future<Output = ()>>,
-) -> Result<()> {
+    let mut ready = std::io::stdout().lock();
+    serde_json::to_writer(&mut ready, endpoint)?;
+    writeln!(ready)?;
+    ready.flush()?;
+    drop(ready);
     let thread = tokio::select! {
         _ = stopping.as_mut() => return Ok(()),
-        status = terminal.wait() => return terminal_result(status?),
+        status = server.wait() => bail!("Codex app server stopped before registering mail: {}", status?),
         thread = rpc.first_thread() => thread?,
     };
     let tuty = std::env::current_exe()?;
@@ -141,7 +184,7 @@ async fn follow_inbox(
         .context("start the Codex mailbox listener")?;
     let result = tokio::select! {
         _ = stopping.as_mut() => Ok(()),
-        status = terminal.wait() => status.map_err(Into::into).and_then(terminal_result),
+        status = server.wait() => status.map_err(Into::into).and_then(|status| bail!("Codex app server stopped: {status}")),
         status = listener.wait() => {
             // The Tuty service can restart without owning the Codex agent's lifetime.
             match status {
@@ -150,7 +193,7 @@ async fn follow_inbox(
             }
             tokio::select! {
                 _ = stopping.as_mut() => Ok(()),
-                status = terminal.wait() => status.map_err(Into::into).and_then(terminal_result),
+                status = server.wait() => bail!("Codex app server stopped: {}", status?),
             }
         }
     };

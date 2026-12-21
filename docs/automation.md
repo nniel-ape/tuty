@@ -109,7 +109,7 @@ program = "/absolute/path/to/tuty"
 args = ["agent", "codex", "--codex", "/absolute/path/to/codex"]
 ```
 
-Open the command in each project where you need a Codex session, then send to a session ID or use `--peer` when the two sessions share a split. The mailbox stays attached to the initial Codex thread. To give another thread its own mailbox, open it in a separate Tuty terminal. Closing the Tuty window leaves the terminal, Codex and its local server running. If the Tuty service quits, the existing listener stops and Codex stays open. Restart the launcher to register a fresh mailbox listener.
+Open the command in each project where you need a Codex session, then send to a session ID or use `--peer` when the two sessions share a split. The mailbox stays attached to the initial Codex thread. To give another thread its own mailbox, open it in a separate Tuty terminal. Closing the Tuty window leaves the terminal, Codex and its local server running. Closing the session ends the launcher and its supervisor removes the private server and socket. If the Tuty service quits, the existing listener stops and Codex stays open. Restart the launcher to register a fresh mailbox listener.
 
 `tuty msg read --ack` reads and removes a batch atomically and is silent on success. With `--json`, the response includes the batch and `acked` lists the removed message IDs. This mode delivers at most once. A lost response can lose the batch. Use separate read and ack calls when an adapter needs to acknowledge after processing.
 

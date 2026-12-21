@@ -14,6 +14,11 @@ pub(super) enum Operation {
         codex: PathBuf,
     },
     #[command(hide = true)]
+    CodexServer {
+        #[arg(long)]
+        codex: PathBuf,
+    },
+    #[command(hide = true)]
     CodexInbox {
         #[arg(long)]
         endpoint: PathBuf,
@@ -28,6 +33,7 @@ pub(super) fn run(operation: Operation, socket: &Path) -> Result<()> {
         .build()?;
     match operation {
         Operation::Codex { codex } => runtime.block_on(codex::launch(&codex, socket)),
+        Operation::CodexServer { codex } => runtime.block_on(codex::serve(&codex, socket)),
         Operation::CodexInbox { endpoint, thread } => {
             runtime.block_on(codex::deliver(&endpoint, thread))
         }
