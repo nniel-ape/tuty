@@ -158,6 +158,7 @@ preferences!(Interface {
     session_icons: bool = true,
     activity: bool = true,
     tool_animations: bool = true,
+    show_git_popup_on_click: bool = false,
     dashboard_button: bool = true,
     scratch_button: bool = true,
     tool_buttons: bool = true,
@@ -1425,7 +1426,10 @@ impl Render for Panel {
                         }));
                     })),
                 )
-            }))),
+            }))).child(group("Git").child(toggle(
+                setting("Show Git popup on click", "Show quick actions instead of opening Git directly from the Extension Bar or title bar."),
+                |a| &mut a.interface.show_git_popup_on_click,
+            ))),
             6 => body.child(group("Dashboard").child(toggle(
                 setting("Current Workspace", "Start Dashboard with the current workspace selected."),
                 |a| &mut a.dashboard.current_workspace,

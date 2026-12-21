@@ -330,6 +330,37 @@ mod tests {
     }
 
     #[test]
+    fn git_click_defaults_to_direct_for_new_and_existing_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.toml");
+        assert!(!load(&path).unwrap().interface.show_git_popup_on_click);
+        std::fs::write(&path, "[interface]\ntool_animations = false").unwrap();
+        assert!(!load(&path).unwrap().interface.show_git_popup_on_click);
+    }
+
+    #[test]
+    fn git_click_round_trips_both_values_and_preserves_concurrent_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.toml");
+        let mut previous = Appearance::default();
+        std::fs::write(
+            &path,
+            "[interface]\ntool_animations = false\n[terminal]\npadding = 17",
+        )
+        .unwrap();
+        for enabled in [true, false] {
+            let mut next = previous.clone();
+            next.interface.show_git_popup_on_click = enabled;
+            save(&path, &Edit::between(&previous, &next, false)).unwrap();
+            let saved = load(&path).unwrap();
+            assert_eq!(saved.interface.show_git_popup_on_click, enabled);
+            assert!(!saved.interface.tool_animations);
+            assert_eq!(saved.terminal.padding, 17);
+            previous = next;
+        }
+    }
+
+    #[test]
     fn extension_item_edits_merge_independently() {
         use super::super::extension_bar::{ExtensionItem, ItemDisplay, ItemLocation};
         let root = tempfile::tempdir().unwrap();
