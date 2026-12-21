@@ -243,6 +243,66 @@ pub(super) enum SessionOperation {
     },
 }
 
+#[derive(Subcommand)]
+pub(super) enum RecentOperation {
+    /// List recently closed tabs and workspaces, newest first.
+    List,
+    /// Reopen the most recent item or select one by ID or unique prefix.
+    Open { target: Option<String> },
+    /// Clear the recently closed list.
+    Clear,
+}
+
+pub(super) fn recent(client: &mut Client, action: RecentOperation, json: bool) -> Result<()> {
+    match action {
+        RecentOperation::List => {
+            let Response::Recent(items) = client.request(Request::ListRecent)? else {
+                bail!("expected recently closed items");
+            };
+            if json {
+                output_json(&items)?;
+            } else {
+                for item in items {
+                    println!("{}  {}  {}", item.id, item.title, item.subtitle);
+                }
+            }
+        }
+        RecentOperation::Open { target } => {
+            let Response::RecentOpened {
+                item,
+                layout,
+                failures,
+            } = client.request(Request::OpenRecent { target })?
+            else {
+                bail!("expected a reopened item");
+            };
+            if json {
+                output_json(&serde_json::json!({
+                    "item": item, "layout": layout, "complete": failures.is_empty(), "failures": failures
+                }))?;
+            }
+            if let Some((id, message)) = failures.first() {
+                bail!(
+                    "Reopened {}. Terminal {id} could not start: {message}",
+                    item.title
+                );
+            }
+            if !json {
+                println!("{}", item.workspace);
+            }
+        }
+        RecentOperation::Clear => {
+            client.request(Request::ClearRecent)?;
+            if json {
+                output_json(&true)?;
+            } else {
+                println!("ok");
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run(client: &mut Client, action: SessionOperation, json: bool) -> Result<()> {
     match action {
         SessionOperation::Context { text, target, .. } => {

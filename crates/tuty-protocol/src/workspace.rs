@@ -7,6 +7,25 @@ identifier!(WorkspaceId);
 identifier!(TabId);
 identifier!(SurfaceId);
 identifier!(UndoId);
+identifier!(RecentId);
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecentKind {
+    Tab,
+    Workspace,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RecentItem {
+    pub id: RecentId,
+    pub kind: RecentKind,
+    pub title: String,
+    pub subtitle: String,
+    pub closed_at: u64,
+    pub workspace: WorkspaceId,
+    pub sessions: Vec<SessionId>,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -165,6 +184,8 @@ pub struct Layout {
     pub sidebar_reveal: Option<SidebarReveal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undoable_close: Option<UndoId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_close: Option<RecentId>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -337,6 +358,7 @@ pub enum LayoutAction {
     CloseWorkspace {
         workspace: WorkspaceId,
     },
+    ClearRecent,
     RenameWorkspace {
         workspace: WorkspaceId,
         name: String,

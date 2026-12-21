@@ -1157,6 +1157,7 @@ mod tests {
             activity_revision: 0,
             sidebar_reveal: None,
             undoable_close: None,
+            recent_close: None,
         };
         let mut host = None;
         let window = cx.add_window(|w, cx| {

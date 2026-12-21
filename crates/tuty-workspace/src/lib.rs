@@ -548,6 +548,10 @@ enum CloseScope {
         undoable: bool,
     },
 }
+enum ReopenTarget {
+    Undo(UndoId),
+    Recent(Option<String>),
+}
 enum EditResult {
     Done(Response),
     Recheck(CloseScope),
@@ -619,6 +623,7 @@ impl Connection {
             let _mutation = mutation;
             let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
             let mut stop = Vec::new();
+            let checked_close = matches!(edit, LayoutEdit::Close { .. });
             let (actions, closed_tabs, undoable) = match edit {
                 LayoutEdit::Apply(action) => {
                     store.model.check_detach(&action).map_err(invalid)?;
@@ -704,11 +709,9 @@ impl Connection {
             };
             let mut next = store.model.clone();
             let previous_selection = next.selection();
-            let undo_id = if undoable {
-                Some(next.save_undoable_close(&actions).map_err(invalid)?)
-            } else {
-                None
-            };
+            let undo_id = next
+                .record_closes(&actions, checked_close, undoable)
+                .map_err(invalid)?;
             let mut changed = Vec::new();
             let mut reveal = None;
             for action in actions {
@@ -785,26 +788,38 @@ impl Connection {
         .map_err(internal)?
     }
 
-    async fn undo_close(&self, id: UndoId) -> Result<Response, Failure> {
+    async fn reopen(&self, reopen: ReopenTarget) -> Result<Response, Failure> {
         let workspaces = self.workspaces.clone();
         let registry = self.registry.clone();
         let mutation = workspaces.mutation.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || {
+        let (initial, recent) = tokio::task::spawn_blocking(move || {
             let _mutation = mutation;
             let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(reopen, ReopenTarget::Recent(_)) {
+                store.expire_undoable_closes().map_err(internal)?;
+            }
             let mut next = store.model.clone();
             let previous = next.selection();
-            let targets = next
-                .undo_close(id, |id| {
-                    let session = registry
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .sessions
-                        .get(&id)
-                        .cloned();
-                    session.is_some_and(|session| session.can_restore_surface())
-                })
-                .map_err(invalid)?;
+            let can_restore = |id| {
+                let session = registry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sessions
+                    .get(&id)
+                    .cloned();
+                session.is_some_and(|session| session.can_restore_surface())
+            };
+            let (targets, recent) = match reopen {
+                ReopenTarget::Undo(id) => {
+                    (next.undo_close(id, can_restore).map_err(invalid)?, None)
+                }
+                ReopenTarget::Recent(target) => {
+                    let reopened = next
+                        .open_recent(target.as_deref(), can_restore)
+                        .map_err(invalid)?;
+                    (reopened.targets, Some((reopened.item, reopened.shells)))
+                }
+            };
             store.commit(next).map_err(internal)?;
             let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
             for target in targets {
@@ -816,15 +831,47 @@ impl Connection {
                 );
             }
             registry.publish_selection(previous, store.model.selection());
-            Ok(registry.project(
+            let layout = store
+                .model
+                .projection(None)
+                .expect("unconditional projection");
+            Ok::<_, Failure>((registry.project(layout), recent))
+        })
+        .await
+        .map_err(internal)??;
+        let Some((item, shells)) = recent else {
+            return Ok(initial);
+        };
+        let mut failures = Vec::new();
+        let response = if shells.is_empty() {
+            initial
+        } else {
+            for surface in shells {
+                if let Err((_, message)) = self.launch(LaunchRequest::Restore(surface)).await {
+                    failures.push((surface, message));
+                }
+            }
+            let store = self
+                .workspaces
+                .store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            registry.project(
                 store
                     .model
                     .projection(None)
                     .expect("unconditional projection"),
-            ))
+            )
+        };
+        let Response::Layout(layout) = response else {
+            unreachable!("workspace projection")
+        };
+        Ok(Response::RecentOpened {
+            item,
+            layout: Box::new(layout),
+            failures,
         })
-        .await
-        .map_err(internal)?
     }
 
     async fn launch(&self, request: LaunchRequest) -> Result<Response, Failure> {
@@ -1273,7 +1320,12 @@ impl Connection {
                         scope: CloseScope::Tabs { targets, undoable }, confirmed,
                     }).await?
                 }
-                Request::UndoClose { id } => self.undo_close(id).await?,
+                Request::UndoClose { id } => self.reopen(ReopenTarget::Undo(id)).await?,
+                Request::OpenRecent { target } => self.reopen(ReopenTarget::Recent(target)).await?,
+                Request::ListRecent => Response::Recent(
+                    self.workspaces.store.lock().unwrap_or_else(|e| e.into_inner()).model.recent()
+                ),
+                Request::ClearRecent => self.change_layout(LayoutEdit::Apply(LayoutAction::ClearRecent)).await?,
                 Request::SetSplit { session, mode, axis } => {
                     self.launch(LaunchRequest::Split { session, mode, axis }).await?
                 }

@@ -24,6 +24,8 @@ pub(super) struct Model {
     pending_close: Vec<SessionId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     undoable_closes: BTreeMap<UndoId, closed_tabs::DeferredClose>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent_closes: Vec<closed_tabs::RecentClose>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     detached_targets: BTreeMap<SessionId, EventTarget>,
 }
@@ -386,6 +388,7 @@ impl Model {
             activity_revision: 0,
             sidebar_reveal: None,
             undoable_close: self.latest_undoable_close(),
+            recent_close: self.latest_recent_close(),
             surfaces: self
                 .surfaces
                 .iter()
@@ -415,6 +418,7 @@ impl Model {
                 self.create(root, None)?;
             }
             LayoutAction::CreateWorkspace { root, name } => self.create(root, name)?,
+            LayoutAction::ClearRecent => return Ok(self.clear_recent()),
             LayoutAction::RenameWorkspace { workspace, name } => {
                 let name = valid_name(name)?;
                 let item = self.workspace_mut(workspace)?;

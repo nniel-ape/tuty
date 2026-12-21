@@ -496,6 +496,7 @@ mod tests {
                                     activity_revision: 0,
                                     sidebar_reveal: None,
                                     undoable_close: None,
+                                    recent_close: None,
                                 }),
                                 ..Update::default()
                             },

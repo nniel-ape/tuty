@@ -1,17 +1,18 @@
-//! Saved tab placement during the grace period for an undoable close.
+//! Recently closed layouts and the grace period for reopening live sessions.
 use super::{Model, Store, Surface};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tuty_protocol::{
-    AuxiliaryKey, AuxiliaryTerminal, EventTarget, LayoutAction, SessionId, SurfaceId, Tab, TabId,
-    UndoId, WorkspaceId,
+    AuxiliaryKey, AuxiliaryTerminal, EventTarget, LayoutAction, RecentId, RecentItem, RecentKind,
+    SessionId, SurfaceId, Tab, TabId, UndoId, Workspace, WorkspaceId,
 };
 
 const CLOSE_GRACE: Duration = Duration::from_secs(10);
+const RECENT_LIMIT: usize = 20;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct DeferredClose {
@@ -29,6 +30,20 @@ struct SavedTab {
     tab: Tab,
     terminals: Vec<(SurfaceId, Surface)>,
     scratch: Option<(AuxiliaryTerminal, Surface)>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct RecentClose {
+    item: RecentItem,
+    project: Workspace,
+    tab: Option<SavedTab>,
+    undo: Option<UndoId>,
+}
+
+pub(crate) struct Reopened {
+    pub item: RecentItem,
+    pub targets: Vec<EventTarget>,
+    pub shells: Vec<SurfaceId>,
 }
 
 impl Store {
@@ -97,6 +112,10 @@ impl Model {
     }
 
     pub(super) fn check_surface_capacity(&self) -> Result<()> {
+        self.reserve_surfaces(1)
+    }
+
+    fn reserve_surfaces(&self, count: usize) -> Result<()> {
         let reserved: usize = self
             .undoable_closes
             .values()
@@ -104,20 +123,23 @@ impl Model {
             .map(|tab| tab.terminals.len() + usize::from(tab.scratch.is_some()))
             .sum();
         ensure!(
-            self.surfaces.len() + reserved < 512,
+            self.surfaces.len() + reserved + count <= 512,
             "surface limit reached"
         );
         Ok(())
     }
 
-    pub fn save_undoable_close(&mut self, actions: &[LayoutAction]) -> Result<UndoId> {
+    fn capture_closed_tabs(&self, actions: &[LayoutAction]) -> Result<Vec<SavedTab>> {
         let targets = actions
             .iter()
-            .map(|action| match action {
-                LayoutAction::CloseTab { tab, .. } => Ok(*tab),
-                _ => anyhow::bail!("only whole tabs can be reopened"),
+            .filter_map(|action| match action {
+                LayoutAction::CloseTab { tab, .. } => Some(*tab),
+                _ => None,
             })
-            .collect::<Result<BTreeSet<_>>>()?;
+            .collect::<BTreeSet<_>>();
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut tabs = Vec::new();
         for workspace in &self.tree.workspaces {
             for (index, tab) in workspace.tabs.iter().enumerate() {
@@ -144,7 +166,13 @@ impl Model {
                                 .clone(),
                         ))
                     })
-                    .collect::<Result<_>>()?;
+                    .collect::<Result<Vec<_>>>()?;
+                if terminals
+                    .iter()
+                    .any(|(_, surface)| surface.extension.is_some())
+                {
+                    continue;
+                }
                 let key = AuxiliaryKey::TabScratch {
                     workspace: workspace.id,
                     tab: tab.id,
@@ -173,20 +201,95 @@ impl Model {
                 });
             }
         }
-        ensure!(
-            tabs.len() == targets.len() && !tabs.is_empty(),
-            "a tab changed before close"
-        );
-        let id = UndoId::new();
-        self.undoable_closes.insert(
-            id,
-            DeferredClose {
-                expires: SystemTime::now() + CLOSE_GRACE,
-                tabs,
-                preferred_tab: self.selection().0.filter(|tab| targets.contains(tab)),
-            },
-        );
-        Ok(id)
+        Ok(tabs)
+    }
+
+    pub fn record_closes(
+        &mut self,
+        actions: &[LayoutAction],
+        checked_close: bool,
+        undoable: bool,
+    ) -> Result<Option<UndoId>> {
+        let tabs = if checked_close {
+            self.capture_closed_tabs(actions)?
+        } else {
+            Vec::new()
+        };
+        let now = SystemTime::now();
+        let undo = if undoable {
+            ensure!(
+                !tabs.is_empty() && tabs.len() == actions.len(),
+                "a tab changed before close"
+            );
+            let id = UndoId::new();
+            let selected = self.selection().0;
+            self.undoable_closes.insert(
+                id,
+                DeferredClose {
+                    expires: now + CLOSE_GRACE,
+                    preferred_tab: selected.filter(|id| tabs.iter().any(|tab| tab.tab.id == *id)),
+                    tabs: tabs.clone(),
+                },
+            );
+            Some(id)
+        } else {
+            None
+        };
+        let closed_at = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        for mut tab in tabs {
+            let project = empty_project(self.workspace(tab.workspace)?);
+            let item = RecentItem {
+                id: RecentId::new(),
+                kind: RecentKind::Tab,
+                title: tab.tab.name.clone(),
+                subtitle: project.name.clone(),
+                closed_at,
+                workspace: project.id,
+                sessions: tab
+                    .terminals
+                    .iter()
+                    .filter_map(|(_, surface)| surface.session)
+                    .collect(),
+            };
+            for (_, surface) in &mut tab.terminals {
+                surface.session = None;
+            }
+            tab.scratch = None;
+            self.recent_closes.insert(
+                0,
+                RecentClose {
+                    item,
+                    project,
+                    tab: Some(tab),
+                    undo,
+                },
+            );
+        }
+        for action in actions {
+            if let LayoutAction::CloseWorkspace { workspace } = action {
+                let project = empty_project(self.workspace(*workspace)?);
+                let item = RecentItem {
+                    id: RecentId::new(),
+                    kind: RecentKind::Workspace,
+                    title: project.name.clone(),
+                    subtitle: project.root.display().to_string(),
+                    closed_at,
+                    workspace: project.id,
+                    sessions: Vec::new(),
+                };
+                self.recent_closes.insert(
+                    0,
+                    RecentClose {
+                        item,
+                        project,
+                        tab: None,
+                        undo: None,
+                    },
+                );
+            }
+        }
+        self.recent_closes.truncate(RECENT_LIMIT);
+        Ok(undo)
     }
 
     pub fn undo_close(
@@ -199,10 +302,101 @@ impl Model {
             .remove(&id)
             .filter(|close| close.expires > SystemTime::now())
             .context("the close is no longer undoable")?;
-        let mut restored = Vec::with_capacity(close.tabs.len());
+        self.recent_closes.retain(|entry| entry.undo != Some(id));
+        self.restore_tabs(close.tabs, close.preferred_tab, can_restore)
+    }
+
+    pub fn recent(&self) -> Vec<RecentItem> {
+        self.recent_closes
+            .iter()
+            .map(|entry| entry.item.clone())
+            .collect()
+    }
+
+    pub(super) fn latest_recent_close(&self) -> Option<RecentId> {
+        self.recent_closes.first().map(|entry| entry.item.id)
+    }
+
+    pub fn clear_recent(&mut self) -> bool {
+        let changed = !self.recent_closes.is_empty();
+        self.recent_closes.clear();
+        changed
+    }
+
+    pub fn open_recent(
+        &mut self,
+        target: Option<&str>,
+        can_restore: impl Fn(SessionId) -> bool,
+    ) -> Result<Reopened> {
+        let index = if let Some(prefix) = target {
+            let prefix = prefix.to_ascii_lowercase();
+            let mut matches = self.recent_closes.iter().enumerate().filter(|(_, entry)| {
+                !prefix.is_empty() && entry.item.id.to_string().starts_with(&prefix)
+            });
+            let (index, _) = matches.next().context("no such recently closed item")?;
+            ensure!(
+                matches.next().is_none(),
+                "ambiguous recently closed item ID"
+            );
+            index
+        } else {
+            ensure!(!self.recent_closes.is_empty(), "no recently closed items");
+            0
+        };
+        let entry = self.recent_closes.remove(index);
+        let workspace = entry.project.id;
+        if let Some(id) = entry
+            .undo
+            .filter(|id| self.undoable_closes.contains_key(id))
+        {
+            let targets = self.undo_close(id, can_restore)?;
+            return Ok(Reopened {
+                item: entry.item,
+                targets,
+                shells: Vec::new(),
+            });
+        }
+        let mut targets = Vec::new();
+        if self.tree.workspace(workspace).is_none() {
+            ensure!(self.tree.workspaces.len() < 128, "workspace limit reached");
+            ensure!(
+                entry.project.root.is_dir(),
+                "workspace directory no longer exists"
+            );
+            self.tree.workspaces.push(entry.project);
+            self.recent_closes
+                .retain(|other| other.tab.is_some() || other.item.workspace != workspace);
+        }
+        let shells = if let Some(tab) = entry.tab {
+            self.reserve_surfaces(tab.terminals.len())?;
+            let shells = tab.tab.visible_surfaces().collect();
+            targets = self.restore_tabs(vec![tab], None, |_| false)?;
+            shells
+        } else {
+            self.apply(LayoutAction::ActivateWorkspace { workspace })?;
+            targets.push(EventTarget {
+                workspace: Some(workspace),
+                ..Default::default()
+            });
+            Vec::new()
+        };
+        Ok(Reopened {
+            item: entry.item,
+            targets,
+            shells,
+        })
+    }
+
+    fn restore_tabs(
+        &mut self,
+        tabs: Vec<SavedTab>,
+        preferred: Option<TabId>,
+        can_restore: impl Fn(SessionId) -> bool,
+    ) -> Result<Vec<EventTarget>> {
+        let mut restored = Vec::with_capacity(tabs.len());
         let mut selected = None;
         let mut last_inserted = None;
-        for saved in close.tabs {
+        for saved in tabs {
             let tab_id = saved.tab.id;
             let workspace = self.workspace_mut(saved.workspace)?;
             let position = |id| workspace.tabs.iter().position(|tab| tab.id == id);
@@ -220,7 +414,7 @@ impl Model {
             workspace.tabs.insert(index, saved.tab);
             last_inserted = Some((saved.workspace, index));
             workspace.active_tab.get_or_insert(tab_id);
-            if selected.is_none() || close.preferred_tab == Some(tab_id) {
+            if selected.is_none() || preferred == Some(tab_id) {
                 selected = Some((saved.workspace, tab_id));
             }
             let mut surfaces = saved.terminals;
@@ -245,5 +439,17 @@ impl Model {
         let (workspace, tab) = selected.context("no tabs to reopen")?;
         self.activate_tab(workspace, tab)?;
         Ok(restored)
+    }
+}
+
+fn empty_project(project: &Workspace) -> Workspace {
+    Workspace {
+        id: project.id,
+        name: project.name.clone(),
+        root: project.root.clone(),
+        collapsed: project.collapsed,
+        tabs: Vec::new(),
+        fullscreen_tools: Vec::new(),
+        active_tab: None,
     }
 }

@@ -141,6 +141,7 @@ commands! {
     ClosePane => X, "Close pane";
     CloseTab => X, "Close tab";
     ReopenClosedTab => ArrowLeft, "Reopen Closed Tab";
+    ReopenRecent => ArrowLeft, "Reopen Recent Item";
     RestartShell => RefreshCw, "Restart shell";
     Terminate => CircleStop, "Terminate session";
     Reconnect => RefreshCw, "Reconnect";
@@ -183,6 +184,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::action("Close Pane", ClosePane),
                 Item::action("Close Tab", CloseTab),
                 Item::action("Reopen Closed Tab", ReopenClosedTab),
+                Item::action("Reopen Recent Item", ReopenRecent),
                 Item::action("Close Empty Workspace", CloseProject),
                 Item::action("Close File or Window", CloseWindow),
                 Item::action("Close Workspace Window", crate::CloseWorkspaceWindow),
@@ -353,6 +355,12 @@ impl WorkspaceView {
                 .as_ref()
                 .is_some_and(|layout| layout.undoable_close.is_some());
         }
+        if command == ReopenRecent {
+            return self
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.recent_close.is_some());
+        }
         if command == Dashboard {
             return self.layout.is_some();
         }
@@ -513,6 +521,18 @@ impl WorkspaceView {
                     .and_then(|layout| layout.undoable_close)
                 {
                     self.navigate(Request::UndoClose { id }, window, cx);
+                }
+                return;
+            }
+            ReopenRecent => {
+                if let Some(id) = self.layout.as_ref().and_then(|layout| layout.recent_close) {
+                    self.navigate(
+                        Request::OpenRecent {
+                            target: Some(id.to_string()),
+                        },
+                        window,
+                        cx,
+                    );
                 }
                 return;
             }

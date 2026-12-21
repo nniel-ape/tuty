@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use automation::{EventOptions, HookOperation, MessageOperation};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
-use session::SessionOperation;
+use session::{RecentOperation, SessionOperation};
 use std::{path::PathBuf, time::Duration};
 use tuty_client::Client;
 use tuty_protocol::{
@@ -60,6 +60,10 @@ enum Operation {
     Session {
         #[command(subcommand)]
         command: SessionOperation,
+    },
+    Recent {
+        #[command(subcommand)]
+        command: RecentOperation,
     },
     Msg {
         #[command(subcommand)]
@@ -426,6 +430,7 @@ fn main() -> Result<()> {
             }
         }
         Operation::Session { command } => session::run(&mut client, command, json)?,
+        Operation::Recent { command } => session::recent(&mut client, command, json)?,
         Operation::Msg { command } => automation::messages(&mut client, command, json)?,
         Operation::Commands | Operation::ReloadConfig => {
             let request = if matches!(command, Operation::ReloadConfig) {

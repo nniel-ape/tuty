@@ -221,6 +221,14 @@ impl Worker {
         }
         match response {
             Response::Layout(layout) => self.prepare_layout(layout, closed)?,
+            Response::RecentOpened {
+                layout, failures, ..
+            } => {
+                self.prepare_layout(*layout, closed)?;
+                if let Some((_, message)) = failures.first() {
+                    anyhow::bail!("Reopened item. Could not start its terminal: {message}");
+                }
+            }
             Response::ConfirmClose { target, busy } => {
                 self.update
                     .lock()

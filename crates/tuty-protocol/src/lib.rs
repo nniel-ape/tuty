@@ -49,9 +49,9 @@ pub use automation::{
 };
 pub use workspace::{
     AuxiliaryKey, AuxiliaryTerminal, CloseTarget, Extension, Launch, LaunchInfo, Layout,
-    LayoutAction, Navigate, NewTab, NewTabPlacement, Order, Pane, Placement, SidebarReveal,
-    SplitAxis, SplitMode, SurfaceId, SurfaceInfo, SurfaceTarget, Tab, TabControl, TabId, TabMove,
-    Tree, UndoId, Workspace, WorkspaceId,
+    LayoutAction, Navigate, NewTab, NewTabPlacement, Order, Pane, Placement, RecentId, RecentItem,
+    RecentKind, SidebarReveal, SplitAxis, SplitMode, SurfaceId, SurfaceInfo, SurfaceTarget, Tab,
+    TabControl, TabId, TabMove, Tree, UndoId, Workspace, WorkspaceId,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -414,6 +414,11 @@ pub enum Request {
     UndoClose {
         id: UndoId,
     },
+    ListRecent,
+    OpenRecent {
+        target: Option<String>,
+    },
+    ClearRecent,
     SetSplit {
         session: Option<SessionId>,
         mode: SplitMode,
@@ -517,6 +522,12 @@ pub enum Response {
         id: UndoId,
         tabs: Vec<TabId>,
         sessions: Vec<SessionId>,
+    },
+    Recent(Vec<RecentItem>),
+    RecentOpened {
+        item: RecentItem,
+        layout: Box<Layout>,
+        failures: Vec<(SurfaceId, String)>,
     },
     Workspace(WorkspaceId),
     Launched(LaunchInfo),
