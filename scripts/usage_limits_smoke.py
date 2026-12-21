@@ -87,6 +87,17 @@ for line in sys.stdin:
             button = "extension-bar-usage-limits"
             assert count() == 0
             until(lambda: shown(button))
+            command(f"click id:{button} right")
+            command('click role:menuitem label:"Edit Extension Bar…"')
+            until(lambda: shown("finish-extension-bar-edit"))
+            command(f"click id:{button}")
+            command(f"down id:{button}")
+            command("move id:drop-bar-trailing")
+            command("key escape")
+            command("up id:drop-bar-trailing")
+            command("click id:finish-extension-bar-edit")
+            assert not shown("usage-limits-panel")
+            assert count() == 0
             command(f"click id:{button}")
             result(1)
             command("click id:usage-limits-refresh")

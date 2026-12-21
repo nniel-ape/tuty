@@ -13,7 +13,7 @@ def main():
     print(f"Extension Bar artifacts: {root}", flush=True)
     project = root / "Project"
     project.mkdir()
-    subprocess.run(["git", "-C", project, "init", "-q", "--initial-branch=bar-fixture"],
+    subprocess.run(["git", "-C", project, "init", "-q", "--initial-branch=x"],
                    check=True, timeout=5)
     (project / "notes.txt").write_text("Notes\n")
     socket = root / "control.sock"
@@ -36,6 +36,16 @@ def main():
 
         def first(id):
             return until(lambda: shown(id))[0]
+
+        def begin_edit(target="id:extension-bar-editor"):
+            command(f"click {target} right")
+            until(lambda: command('find role:menuitem label:"Edit Extension Bar…"')["elements"])
+            command('click role:menuitem label:"Edit Extension Bar…"')
+            first("finish-extension-bar-edit")
+
+        def done_edit():
+            command("click id:finish-extension-bar-edit")
+            until(lambda: not shown("finish-extension-bar-edit"))
 
         def check_bottom_row(height):
             actions = first("sidebar-actions")["bounds"]
@@ -81,8 +91,13 @@ def main():
         command("resize 1000 700")
         check_bottom_row(27)
         before = size("before-popover")
-        until(lambda: any("bar-fixture" in item["label"] for item in shown("extension-bar-git")))
+        until(lambda: any("Git · x ·" in item["label"] for item in shown("extension-bar-git")))
         assert first("extension-bar")["bounds"]["y"] > 600
+        wide_git = first("extension-bar-git")["bounds"]["width"]
+        assert 32 < wide_git < 140, wide_git
+        command("resize 490 700")
+        until(lambda: first("extension-bar-git")["bounds"]["width"] == wide_git)
+        command("resize 1000 700")
         command("screenshot " + str(root / "bottom-row.png"))
         command("click id:extension-bar-git")
         assert first("git-bar-status")["bounds"]["y"] < first("extension-bar")["bounds"]["y"]
@@ -229,8 +244,16 @@ def main():
             overrides = data.get("projects", {}).get("overrides", {})
             return overrides.get(str(project.resolve()), {}).get("panel", {}).get("preferences", {}).get("editor", {}).get("location")
 
+        command("drag id:extension-bar-editor id:extension-bar-git duration=320")
+        assert editor_placement() is None
+        bar_bounds = first("extension-bar")["bounds"]
+        begin_edit(f'{round(bar_bounds["x"] + bar_bounds["width"] / 2)} '
+                   f'{round(bar_bounds["y"] + bar_bounds["height"] / 2)}')
+        command("drag id:extension-bar-editor id:extension-bar-editor duration=320")
+        assert editor_placement() is None
         command("drag id:extension-bar-editor id:drop-title-bar duration=320")
         until(lambda: editor_placement() == "title_bar")
+        done_edit()
         assert first("extension-bar-editor")["bounds"]["y"] < 50
         command("key cmd-,")
         command('click id:"Extension Bar"')
@@ -238,6 +261,7 @@ def main():
         command("key escape")
         check_bottom_row(27)
         assert editor_placement() == "title_bar"
+        begin_edit()
         command("drag id:extension-bar-editor id:drop-bar-trailing duration=320")
         until(lambda: editor_placement() == "trailing")
         assert first("extension-bar-editor")["bounds"]["x"] > 900
@@ -248,6 +272,9 @@ def main():
         command("key escape")
         command("up id:drop-bar-leading")
         assert shown("workspace-dashboard") and editor_placement() == "trailing"
+        command("key escape")
+        until(lambda: not shown("finish-extension-bar-edit"))
+        assert shown("workspace-dashboard")
         command("key escape")
         assert first("toggle-dashboard")["bounds"]["x"] < first("toggle-scratch")["bounds"]["x"]
         command("key cmd-,")
@@ -261,11 +288,13 @@ def main():
         first("workspace-dashboard")
         command("key escape")
 
+        begin_edit()
         command("drag id:extension-bar-editor id:drop-title-bar duration=320")
         until(lambda: editor_placement() == "title_bar")
         command("click id:pinned-extension-overflow")
         command("drag id:overflow-editor id:drop-bar-trailing duration=320")
         until(lambda: editor_placement() == "trailing")
+        done_edit()
         until(lambda: not shown("overflow-toggle-dashboard"))
         command("click id:pinned-extension-overflow")
         first("overflow-toggle-dashboard")
@@ -277,11 +306,13 @@ def main():
         assert not shown("overflow-toggle-dashboard")
         command("resize 1000 700")
 
+        begin_edit()
         command("drag id:extension-bar-editor id:drop-title-bar duration=320")
         until(lambda: editor_placement() == "title_bar")
         command("click id:extension-bar-git right")
         command('click role:menuitem label:"Move to Title Bar"')
         until(lambda: first("extension-bar-git")["bounds"]["y"] < 50)
+        done_edit()
         command("key cmd-alt-e")
         first("project-editor")
         command("resize 340 190")
@@ -301,12 +332,12 @@ def main():
             ], text=True, timeout=8).strip()
 
         remote = root / "remote.git"
-        git(root, "init", "--bare", "--initial-branch=bar-fixture", str(remote))
+        git(root, "init", "--bare", "--initial-branch=x", str(remote))
         git(project, "add", "--all")
         git(project, "commit", "-m", "Popover fixture")
         git(project, "branch", "topic")
         git(project, "remote", "add", "origin", str(remote))
-        git(project, "push", "-u", "origin", "bar-fixture")
+        git(project, "push", "-u", "origin", "x")
         peer = root / "Peer"
         git(root, "clone", str(remote), str(peer))
         (peer / "notes.txt").write_text("Peer update\n")
@@ -330,7 +361,7 @@ def main():
         git(project, "commit", "-am", "Popover push")
         command("click id:extension-bar-git")
         operation("push")
-        assert git(remote, "show", "bar-fixture:notes.txt") == "Pushed from Popover"
+        assert git(remote, "show", "x:notes.txt") == "Pushed from Popover"
 
         def switch_topic():
             until(lambda: any(not element["disabled"] for element in shown("git-quick-branches")))
@@ -350,7 +381,7 @@ def main():
         switch_topic()
         until(lambda: any("Save the open Editor drafts" in element["label"]
                           for element in shown("git-quick-error")))
-        assert git(project, "branch", "--show-current") == "bar-fixture"
+        assert git(project, "branch", "--show-current") == "x"
         assert (project / "notes.txt").read_text() == "Pushed from Popover\n"
         command("key escape")
         command("key cmd-z")
@@ -364,13 +395,64 @@ def main():
         assert not shown("return-to-workspace")
 
         linked = root / "Linked"
-        git(project, "worktree", "add", "-b", "other", str(linked), "bar-fixture")
-        wire.request("layout", {"action": "create_workspace", "root": str(linked)})
+        git(project, "worktree", "add", "-b", "other", str(linked), "x")
+        linked_workspace = wire.request("layout", {
+            "action": "create_workspace", "root": str(linked),
+        })["value"]["tree"]["active"]
         until(lambda: any("other" in element["label"] for element in shown("extension-bar-git")))
         command("click id:extension-bar-git")
         until(lambda: any(not element["disabled"] for element in shown("git-quick-branches")))
         assert git(linked, "branch", "--show-current") == "other"
         assert not shown("git-quick-result")
+        command("key escape")
+        # Hide every item locally, then recover only Git from the editor.
+        global_before = tomllib.loads(settings.read_text())["extension_bar"]
+        begin_edit()
+        for item in ("editor", "git", "usage-limits"):
+            command(f"click id:extension-bar-{item} right")
+            command('click role:menuitem label:"Move to Hidden"')
+            until(lambda: not shown(f"extension-bar-{item}"))
+        done_edit()
+        assert not any(shown(f"extension-bar-{item}") for item in ("editor", "git", "usage-limits"))
+
+        def edit_from_palette():
+            command("key cmd-shift-p")
+            until(lambda: command("find role:textinput within=command-palette")["elements"])
+            command("type Edit Extension Bar")
+            command("key enter")
+            first("finish-extension-bar-edit")
+
+        def menu_choice(section, label):
+            command("click id:edit-extension-items")
+            command(f'move role:menuitem label:"{section}"')
+            until(lambda: command(f'find role:menuitem label:"{label}"')["elements"])
+            command(f'click role:menuitem label:"{label}"')
+
+        edit_from_palette()
+        menu_choice("Bar Position", "Hidden")
+        until(lambda: not shown("extension-bar"))
+        done_edit()
+        edit_from_palette()
+        menu_choice("Git", "Move to Leading")
+        menu_choice("Bar Position", "Bottom")
+        first("extension-bar-git")
+        done_edit()
+        assert not shown("extension-bar-editor") and not shown("extension-bar-usage-limits")
+        assert tomllib.loads(settings.read_text())["extension_bar"] == global_before
+        wire.request("layout", {"action": "activate_workspace", "workspace": workspace})
+        until(lambda: first("extension-bar-git")["bounds"]["y"] < 50)
+        assert shown("extension-bar-editor") and shown("extension-bar-usage-limits")
+        begin_edit()
+        command("down id:extension-bar-editor")
+        command("move id:drop-bar-leading")
+        # A queued mouse-up must never apply a drag to the workspace selected mid-gesture.
+        wire.request("layout", {"action": "activate_workspace", "workspace": linked_workspace})
+        until(lambda: not shown("finish-extension-bar-edit"))
+        command("up id:extension-bar-git")
+        assert not shown("extension-bar-editor")
+        wire.request("layout", {"action": "activate_workspace", "workspace": workspace})
+        until(lambda: first("extension-bar-editor")["bounds"]["y"] < 50)
+        assert editor_placement() == "title_bar"
         live = wire.request("list")["value"]
         assert any(info["id"] == terminal["session"]["id"]
                    and info["pid"] == terminal["session"]["pid"] for info in live)

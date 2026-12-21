@@ -37,7 +37,10 @@ directory = "scratch"
 """)
     socket = root / "control.sock"
     settings = root / "settings.toml"
-    settings.write_text("[terminal]\npadding = 17\n")
+    settings.write_text(
+        '[terminal]\npadding = 17\n'
+        '[extension_bar]\norder = ["editor", "git", "usage-limits"]\n'
+    )
     trusted = root / "trusted.toml"
     trusted.write_text('''
 palette_shortcut = "cmd-alt-9"
@@ -76,6 +79,12 @@ shortcut = "cmd-alt-8"
         until(lambda: any(element["label"] == "Shared project name" for element in shown("workspace-" + workspace)))
         assert shown("extension-bar")[0]["bounds"]["width"] < 60
         assert not shown("extension-bar-git")
+        command("click id:extension-bar-editor right")
+        command('click role:menuitem label:"Edit Extension Bar…"')
+        until(lambda: shown("finish-extension-bar-edit") and shown("extension-bar-usage-limits"))
+        command("drag id:extension-bar-editor id:extension-bar-usage-limits duration=320")
+        command("click id:finish-extension-bar-edit")
+        assert "panel" not in personal()
         command("key cmd-alt-g")
         command("frame 3")
         assert not shown("git")
@@ -115,10 +124,27 @@ shortcut = "cmd-alt-8"
         assert 'enabled = ["editor"]' in shared.read_text()
 
         command("click id:extension-bar-editor right")
-        command('click role:menuitem label:"Move to Title Bar"')
-        until(lambda: personal().get("panel"))
+        command('click role:menuitem label:"Edit Extension Bar…"')
+        until(lambda: shown("finish-extension-bar-edit"))
+        command("click id:edit-extension-items")
+        command('move role:menuitem label:"Bar Position"')
+        until(lambda: command('find role:menuitem label:"Top"')["elements"])
+        command('click role:menuitem label:"Top"')
+        until(lambda: personal().get("position") == "top")
+        assert "panel" not in personal()
+        command("click id:extension-bar-editor right")
+        command('click role:menuitem label:"Move to Trailing"')
+        until(lambda: personal().get("panel", {}).get("preferences", {})
+              .get("editor", {}).get("location") == "trailing")
+        command("click id:finish-extension-bar-edit")
         command("key cmd-,")
         command("click id:Workspaces")
+        command("click id:project-bar-Inherit")
+        until(lambda: "position" not in personal())
+        bar = until(lambda: shown("extension-bar") and shown("extension-bar")[0]["bounds"]["width"] < 60
+                    and shown("extension-bar")[0]["bounds"])
+        assert bar["x"] < 10
+        assert personal()["panel"]["preferences"]["editor"]["location"] == "trailing"
         command("click id:reset-personal-panel")
         until(lambda: "panel" not in personal())
         command("click id:project-bar-Left")
