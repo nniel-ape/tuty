@@ -95,6 +95,22 @@ A trusted user command can start a launcher from the Command Palette. The launch
 
 The listener passes one JSON message on stdin, ending with a newline. The fields are `id`, `from`, `to` and `body`. The adapter inherits an absolute `TUTY_SOCKET` path and the recipient's `TUTY_SESSION_ID`. It can reply with `tuty msg send --to ID TEXT` using the message's `from` value when present. To accept a letter, have the adapter deliver it through the agent's own input API and exit zero. The listener then acknowledges that ID. A failed or timed-out adapter stops the listener and leaves the letter queued for retry. On timeout, interruption, or termination the listener stops the current adapter's process group. A stop signal also interrupts an outstanding IPC call. The service may already have applied an acknowledgement it received. Use `id` to deduplicate if a handoff succeeds and the acknowledgement is lost. `--once` accepts one letter and exits. `--handler-timeout` controls the per-letter deadline in seconds and defaults to 30. Only one listener can attach to a session at a time.
 
+#### Codex
+
+Run `tuty agent codex` in a Tuty terminal. This starts the normal Codex TUI with an empty conversation on a private local App Server socket. It binds that initial thread to the terminal's mailbox and queues letters through Codex's own input API. The first letter begins with the sender's text, followed by its Tuty message ID and reply address. The mailbox acknowledges a letter when Codex confirms queueing it. Use `--codex /absolute/path/to/codex` when Codex is outside the terminal's `PATH`. The integration was tested with Codex CLI 0.179.0.
+
+To launch it from Command Palette, add a trusted user command to the app configuration and run `tuty reload-config`.
+
+```toml
+[[commands]]
+id = "codex-mail"
+title = "Open Codex with Mail"
+program = "/absolute/path/to/tuty"
+args = ["agent", "codex", "--codex", "/absolute/path/to/codex"]
+```
+
+Open the command in each project where you need a Codex session, then send to a session ID or use `--peer` when the two sessions share a split. The mailbox stays attached to the initial Codex thread. To give another thread its own mailbox, open it in a separate Tuty terminal. Closing the Tuty window leaves the terminal, Codex and its local server running. If the Tuty service quits, the existing listener stops and Codex stays open. Restart the launcher to register a fresh mailbox listener.
+
 `tuty msg read --ack` reads and removes a batch atomically and is silent on success. With `--json`, the response includes the batch and `acked` lists the removed message IDs. This mode delivers at most once. A lost response can lose the batch. Use separate read and ack calls when an adapter needs to acknowledge after processing.
 
 Messages can contain up to 64 KiB of UTF-8. Each mailbox holds up to 256 messages and 1 MiB of bodies. A send reports queued and rejected recipients separately, even when it exits with an error after a partial delivery. Queued means the workspace service recorded the message for a session it still observes as running. A process can exit before the service observes the exit or before it reads the message. Moving a session preserves its mail. Exiting a session or quitting the workspace service discards its pending mail. Terminal processes can continue running across a workspace service restart.
