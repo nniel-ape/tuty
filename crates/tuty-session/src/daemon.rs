@@ -64,9 +64,16 @@ pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
             }
             Err(error) => return Err(error.into()),
         };
-        socket.set_nonblocking(false)?;
-        socket.set_read_timeout(Some(Duration::from_millis(250)))?;
-        socket.set_write_timeout(Some(Duration::from_millis(250)))?;
+        let timeout = Some(Duration::from_millis(250));
+        if socket
+            .set_nonblocking(false)
+            .and_then(|()| socket.set_read_timeout(timeout))
+            .and_then(|()| socket.set_write_timeout(timeout))
+            .is_err()
+        {
+            // A client may have timed out and disconnected before accept.
+            continue;
+        }
         let Ok(operation) = read_message(&mut socket) else {
             continue;
         };
