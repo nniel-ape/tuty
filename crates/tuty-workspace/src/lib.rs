@@ -43,6 +43,7 @@ struct Registry {
     automation: Automation,
     sidebar_reveal: Option<SidebarReveal>,
     mailboxes: automation::mailbox::Mailboxes,
+    mailbox_readers: HashMap<SessionId, Uuid>,
     socket: PathBuf,
     session_executable: Option<PathBuf>,
     windows: Option<tokio::sync::mpsc::Sender<OpenWindow>>,
@@ -69,6 +70,7 @@ impl Registry {
                 if self.mailboxes.remove(*id) {
                     self.automation.activity_revision += 1;
                 }
+                self.mailbox_readers.remove(id);
                 self.automation.clear_activity(*id);
                 self.automation
                     .publish(event_target(layout, session), EventKind::Exited { status });
@@ -425,6 +427,7 @@ impl Server {
                 attachments: HashMap::new(),
                 running,
                 mailboxes: Default::default(),
+                mailbox_readers: HashMap::new(),
                 sidebar_reveal: None,
                 automation: Automation::new(
                     config
@@ -532,6 +535,7 @@ struct Connection {
     workspaces: Workspaces,
     owner: Uuid,
     attached: Option<SessionId>,
+    mailbox: Option<SessionId>,
     last_view: Option<(u64, usize)>,
 }
 enum LaunchRequest {
@@ -1518,6 +1522,19 @@ impl Connection {
                     }
                     Response::Messages(batch)
                 }
+                Request::ClaimMailbox { id } => {
+                    if self.mailbox.is_some_and(|mailbox| mailbox != id) {
+                        return Err(invalid("connection already claims another mailbox"));
+                    }
+                    let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    registry.live_session(id).map_err(message_error)?;
+                    if registry.mailbox_readers.get(&id).is_some_and(|owner| *owner != self.owner) {
+                        return Err(failure(ErrorCode::Busy, "session already has a mailbox listener"));
+                    }
+                    registry.mailbox_readers.insert(id, self.owner);
+                    self.mailbox = Some(id);
+                    Response::Ok
+                }
                 Request::AcknowledgeMessages { id, messages } => {
                     if messages.len() > 256 {
                         return Err(invalid("at most 256 IDs may be acknowledged at once"));
@@ -1569,6 +1586,12 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.detach();
+        if let Some(id) = self.mailbox {
+            let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if registry.mailbox_readers.get(&id) == Some(&self.owner) {
+                registry.mailbox_readers.remove(&id);
+            }
+        }
     }
 }
 type Failure = (ErrorCode, String);
@@ -1698,6 +1721,7 @@ async fn connection_loop(
         workspaces,
         owner: Uuid::new_v4(),
         attached: None,
+        mailbox: None,
         last_view: None,
     };
     loop {

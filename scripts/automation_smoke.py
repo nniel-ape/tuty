@@ -539,6 +539,67 @@ def check_agent_mail(root, socket, cli, sender):
     after = cli("tree", json_result=True)
     assert after["activity_revision"] > response["activity_revision"]
     assert "pending_messages" not in next(item for item in after["surfaces"] if item["id"] == surface)
+    check_agent_listeners(root, socket, cli, first, second)
+
+
+def check_agent_listeners(root, socket, cli, first, second):
+    def listener(id, *handler, seconds=6):
+        return [BIN / "tuty", "--socket", socket, "msg", "listen", "--as", id,
+                "--once", "--handler-timeout", str(seconds), "--", *handler]
+
+    primary = root / "adapter-a.json"
+    secondary = root / "adapter-b.json"
+    retried = root / "adapter-retry.json"
+    accept = root / "adapter-a-accept"
+    payload = "Real first message\n$(literal text)"
+    message = cli("msg", "send", "--as", second, "--to", first, payload, json_result=True)
+    script = (
+        "import json,os,subprocess,sys,time; from pathlib import Path; "
+        "mail=json.load(sys.stdin); assert os.environ['TUTY_SESSION_ID']==mail['to']; "
+        "Path(sys.argv[1]).write_text(json.dumps(mail)); "
+        "exec('while not Path(sys.argv[2]).exists(): time.sleep(0.01)'); "
+        "subprocess.run([sys.argv[3],'msg','send','--to',mail['from'],'Adapter reply'],check=True)"
+    )
+    shell_adapter = ["/bin/sh", "-c", 'cat > "$1"', "adapter"]
+    with subprocess.Popen(listener(second, *shell_adapter, secondary),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as reply_receiver, \
+            subprocess.Popen(listener(first, sys.executable, "-c", script, primary, accept, BIN / "tuty"),
+                             env=dict(os.environ, TUTY_SESSION_ID=second, TUTY_SOCKET="wrong.sock"),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE) as receiver:
+        try:
+            until(lambda: primary.exists() and primary.stat().st_size)
+            expected = {"id": message["id"], "from": second, "to": first, "body": payload}
+            assert json.loads(primary.read_text()) == expected
+            assert cli("msg", "read", "--as", first, json_result=True)["messages"] == [expected]
+            duplicate = subprocess.run(listener(first, "/usr/bin/true"), capture_output=True, timeout=3)
+            assert duplicate.returncode and b"already has a mailbox listener" in duplicate.stderr, duplicate
+            assert payload not in cli("session", "text", first)
+            assert reply_receiver.poll() is None and not secondary.exists()
+            accept.touch()
+            _, error = receiver.communicate(timeout=8)
+            assert receiver.returncode == 0, error
+            _, error = reply_receiver.communicate(timeout=8)
+            assert reply_receiver.returncode == 0, error
+        finally:
+            accept.touch()
+            for process in (receiver, reply_receiver):
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate(timeout=5)
+    assert cli("msg", "read", "--as", first, json_result=True)["messages"] == []
+    reply = json.loads(secondary.read_text())
+    assert reply["from"] == first and reply["to"] == second and reply["body"] == "Adapter reply"
+    assert cli("msg", "read", "--as", second, json_result=True)["messages"] == []
+
+    delivery = cli("msg", "send", "--as", first, "--to", second, "Retry this message", json_result=True)
+    expected = {"id": delivery["id"], "from": first, "to": second, "body": "Retry this message"}
+    slow = subprocess.run(listener(second, "/bin/sleep", "60", seconds=1), capture_output=True, timeout=5)
+    assert slow.returncode and b"adapter timed out" in slow.stderr, slow
+    assert cli("msg", "read", "--as", second, json_result=True)["messages"] == [expected]
+    accepted = subprocess.run(listener(second, *shell_adapter, retried), capture_output=True, timeout=8)
+    assert accepted.returncode == 0, accepted.stderr
+    assert json.loads(retried.read_text()) == expected
+    assert cli("msg", "read", "--as", second, json_result=True)["messages"] == []
 
 
 def check_large_terminal_buffer(root, socket, cli):

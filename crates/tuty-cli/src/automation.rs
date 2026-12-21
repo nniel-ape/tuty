@@ -1,14 +1,18 @@
+mod listener;
+
 use super::{environment_id, output_json, session_id};
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use std::{
+    ffi::OsString,
     io::{self, Read, Write},
+    path::Path,
     time::Duration,
 };
 use tuty_client::Client;
 use tuty_protocol::{
-    ActivityUpdate, EventKind, MessageId, MessageTarget, Request, Response, SessionId, Status,
-    WorkspaceId,
+    ActivityUpdate, EventKind, MessageBatch, MessageId, MessageTarget, Request, Response,
+    SessionId, Status, WorkspaceId,
 };
 
 #[derive(clap::Args)]
@@ -68,6 +72,20 @@ pub(super) enum MessageOperation {
         #[arg(long, requires = "wait")]
         timeout: Option<u32>,
     },
+    /// Deliver mailbox messages to a local agent adapter until it exits with an error.
+    Listen {
+        #[arg(long = "as")]
+        id: Option<SessionId>,
+        /// Exit after handing off one message successfully.
+        #[arg(long)]
+        once: bool,
+        /// Maximum seconds for one adapter invocation.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
+        handler_timeout: u32,
+        /// Adapter executable and arguments. Reads one JSON message on stdin.
+        #[arg(required = true, last = true, num_args = 1..)]
+        handler: Vec<OsString>,
+    },
     Ack {
         #[arg(long = "as")]
         id: Option<SessionId>,
@@ -119,7 +137,12 @@ pub(super) fn hooks(client: &mut Client, command: HookOperation, json: bool) -> 
     Ok(())
 }
 
-pub(super) fn messages(client: &mut Client, action: MessageOperation, json: bool) -> Result<()> {
+pub(super) fn messages(
+    client: &mut Client,
+    socket: &Path,
+    action: MessageOperation,
+    json: bool,
+) -> Result<()> {
     match action {
         MessageOperation::Send {
             to,
@@ -166,19 +189,7 @@ pub(super) fn messages(client: &mut Client, action: MessageOperation, json: bool
         }
         MessageOperation::Read { id, ack, wait, .. } => {
             let id = session_id(id)?;
-            let batch = loop {
-                let Response::Messages(batch) = client.request(Request::ReadMessages {
-                    id,
-                    acknowledge: ack,
-                })?
-                else {
-                    bail!("expected mailbox contents");
-                };
-                if !wait || !batch.messages.is_empty() {
-                    break batch;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            };
+            let batch = read_messages(client, id, ack, wait)?;
             if ack {
                 let ids = batch.messages.iter().map(|message| message.id);
                 anyhow::ensure!(
@@ -203,6 +214,22 @@ pub(super) fn messages(client: &mut Client, action: MessageOperation, json: bool
                 }
             }
         }
+        MessageOperation::Listen {
+            id,
+            once,
+            handler_timeout,
+            handler,
+        } => {
+            let id = session_id(id)?;
+            listener::run(
+                client,
+                socket,
+                id,
+                &handler,
+                once,
+                Duration::from_secs(u64::from(handler_timeout)),
+            )?;
+        }
         MessageOperation::Ack { id, messages } => {
             let id = session_id(id)?;
             let Response::AcknowledgedMessages(removed) =
@@ -220,6 +247,25 @@ pub(super) fn messages(client: &mut Client, action: MessageOperation, json: bool
         }
     }
     Ok(())
+}
+
+fn read_messages(
+    client: &mut Client,
+    id: SessionId,
+    acknowledge: bool,
+    wait: bool,
+) -> Result<MessageBatch> {
+    loop {
+        let Response::Messages(batch) =
+            client.request(Request::ReadMessages { id, acknowledge })?
+        else {
+            bail!("expected mailbox contents");
+        };
+        if !wait || !batch.messages.is_empty() {
+            return Ok(batch);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 pub(super) fn wait_session(

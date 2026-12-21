@@ -479,6 +479,9 @@ pub enum Request {
         #[serde(default)]
         acknowledge: bool,
     },
+    ClaimMailbox {
+        id: SessionId,
+    },
     AcknowledgeMessages {
         id: SessionId,
         messages: Vec<MessageId>,

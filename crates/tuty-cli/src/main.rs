@@ -255,8 +255,8 @@ fn main() -> Result<()> {
         if seconds == 0 {
             std::process::exit(124);
         }
-        // Both timed commands are read-only. Exiting the CLI also bounds a stalled
-        // socket connect or handshake, without changing ordinary client I/O.
+        // Bound connection and handshake time as well as polling. The server
+        // may already have applied an acknowledgement when this timer fires.
         std::thread::Builder::new()
             .name("tuty-command-deadline".into())
             .spawn(move || {
@@ -436,7 +436,7 @@ fn main() -> Result<()> {
         }
         Operation::Session { command } => session::run(&mut client, command, json)?,
         Operation::Recent { command } => session::recent(&mut client, command, json)?,
-        Operation::Msg { command } => automation::messages(&mut client, command, json)?,
+        Operation::Msg { command } => automation::messages(&mut client, &socket, command, json)?,
         Operation::Commands | Operation::ReloadConfig => {
             let request = if matches!(command, Operation::ReloadConfig) {
                 Request::ReloadConfig

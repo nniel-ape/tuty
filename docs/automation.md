@@ -87,6 +87,14 @@ tuty session wait --id <session-id> --exit --json
 
 Messages queue even when the recipient has yet to connect a reader. Reading leaves the oldest 32 messages pending. Acknowledge only after the recipient accepts the message. An adapter can wait in `msg read` or use the `message` event to wake up. The event carries the message ID and sender and recipient IDs. The message body is available through the mailbox.
 
+### Agent adapters
+
+Run the listener when the agent's input channel is ready. From the agent's session, use `tuty msg listen -- /absolute/path/to/adapter`. From a separate process, pass the recipient's session ID with `--as`. The first queued letter is the first invocation.
+
+A trusted user command can start a launcher from the Command Palette. The launcher can start the agent and run the listener after its adapter is ready. The terminal session hosting the agent supplies `TUTY_SESSION_ID` to its children.
+
+The listener passes one JSON message on stdin, ending with a newline. The fields are `id`, `from`, `to` and `body`. The adapter inherits `TUTY_SOCKET` and the recipient's `TUTY_SESSION_ID`. It can reply with `tuty msg send --to ID TEXT` using the message's `from` value when present. To accept a letter, have the adapter deliver it through the agent's own input API and exit zero. The listener then acknowledges that ID. A failed or timed-out adapter stops the listener and leaves the letter queued for retry. Use `id` to deduplicate if a handoff succeeds and the acknowledgement is lost. `--once` accepts one letter and exits. `--handler-timeout` controls the per-letter deadline in seconds and defaults to 30. Only one listener can attach to a session at a time.
+
 `tuty msg read --ack` reads and removes a batch atomically and is silent on success. With `--json`, the response includes the batch and `acked` lists the removed message IDs. This mode delivers at most once. A lost response can lose the batch. Use separate read and ack calls when an adapter needs to acknowledge after processing.
 
 Messages can contain up to 64 KiB of UTF-8. Each mailbox holds up to 256 messages and 1 MiB of bodies. A send reports queued and rejected recipients separately, even when it exits with an error after a partial delivery. Queued means the workspace service recorded the message for a session it still observes as running. A process can exit before the service observes the exit or before it reads the message. Moving a session preserves its mail. Exiting a session or quitting the workspace service discards its pending mail. Terminal processes can continue running across a workspace service restart.
