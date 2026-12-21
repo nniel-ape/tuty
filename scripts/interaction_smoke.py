@@ -519,6 +519,50 @@ def main():
         ui.check_sidebar_header(padding=24)
         assert not ui.by_id(f"tab-{build}")
         checks.append("palette close stops both sessions, restarting the GUI restores only the remaining tabs")
+
+        ui.command("resize 700 335")
+        for index in range(16):
+            bottom = project(f"Scroll project {index:02}")
+        wire.request("launch", {
+            "workspace": bottom, "placement": {"placement": "tab"},
+            "program": "/usr/bin/true", "args": [],
+        })
+        bottom_tab = workspace(bottom)["active_tab"]
+        selected = workspace(alpha)["tabs"][-1]["id"]
+        layout("activate_tab", workspace=alpha, tab=selected)
+        until(lambda: any(e["visible"] and e["selected"] for e in ui.by_id(f"tab-{selected}")))
+
+        def row_visible(id):
+            return any(e["visible"] for e in ui.by_id(f"workspace-{id}"))
+
+        def bottom_visible():
+            ui.command("scroll 96 250 0 -500 line")
+            until(lambda: row_visible(bottom) and not row_visible(alpha))
+
+        bottom_visible()
+        layout("set_sidebar_collapsed", collapsed=True)
+        until(lambda: row_visible(alpha))
+        layout("set_workspace_collapsed", workspace=bottom, collapsed=False)
+        until(lambda: ui.by_id(f"tab-{bottom_tab}"))
+        bottom_visible()
+        ui.click(f"expand-{bottom}")
+        until(lambda: not ui.by_id(f"tab-{bottom_tab}"))
+        ui.frame()
+        assert row_visible(bottom) and not row_visible(alpha), "single-project collapse scrolled the sidebar"
+
+        revision = tree()["tree"]["revision"]
+        layout("set_sidebar_collapsed", collapsed=True)
+        until(lambda: row_visible(alpha))
+        assert tree()["tree"]["revision"] == revision, "repeated collapse wrote a new layout"
+
+        layout("set_workspace_collapsed", workspace=bottom, collapsed=False)
+        until(lambda: ui.by_id(f"tab-{bottom_tab}"))
+        bottom_visible()
+        layout("set_sidebar_collapsed", collapsed=True)
+        until(lambda: row_visible(alpha) and not ui.by_id(f"tab-{bottom_tab}"))
+        assert workspace(alpha)["active_tab"] == selected
+        checks.append("sidebar collapse scrolls the active project row, including on an idempotent request")
+
         ui.close(force=True)
         dedicated = launch("Session diagnostics")["session"]["id"]
         ui = UI(root, dedicated)

@@ -84,6 +84,63 @@ def main():
 
         until(lambda: pane(surface))
         mark("main-start", "Alpha", session)
+
+        def set_context(id, text):
+            return layout("control_tab", session=id, operation={"operation": "context", "text": text})
+
+        set_context(second["session"]["id"], "Review beta")
+        set_context(session, "Review alpha")
+        until(lambda: any(element["label"] == "Review alpha" for element in shown("tab-context")))
+        layout("activate_workspace", workspace=b)
+        until(lambda: any(element["label"] == "Review beta" for element in shown("tab-context")))
+        set_context(second["session"]["id"], None)
+        until(lambda: not shown("tab-context"))
+        set_context(session, None)
+        layout("activate_workspace", workspace=a)
+        until(lambda: any(element.get("selected") for element in shown(f"tab-{tab_a}")))
+        checked.append("title bar follows each tab's automation context")
+
+        def mail_command(name):
+            window.command("key cmd-shift-p")
+            until(palette)
+            window.command("type " + name)
+            window.command("key enter")
+            until(lambda: shown("mailbox-dialog"))
+
+        destination_id = second["session"]["id"]
+        mail_command("Send Message")
+        until(lambda: shown(f"mail-to-{destination_id}"))
+        window.command(f"click id:mail-to-{destination_id}")
+        window.command("click role:multilinetextinput within=mailbox-dialog")
+        window.command("type First line from Alpha")
+        window.command("key enter")
+        window.command("type Second line from Alpha")
+        layout("activate_workspace", workspace=b)
+        window.command("click id:mail-send")
+        until(lambda: any(element["label"] == "Message queued." for element in shown("mail-notice")))
+        window.command("key escape")
+        until(lambda: not shown("mailbox-dialog"))
+        until(lambda: any(element.get("selected") for element in shown(f"tab-{tab_b}")))
+
+        batch = wire.request("read_messages", {"id": destination_id})["value"]
+        assert len(batch["messages"]) == 1, batch
+        message = batch["messages"][0]
+        assert message["from"] == session and message["to"] == destination_id
+        assert message["body"] == "First line from Alpha\nSecond line from Alpha", message
+        mail_command("Open Inbox")
+        until(lambda: shown(f"mail-message-{message['id']}"))
+        assert shown(f"mail-copy-{message['id']}")
+        window.command(f"click id:mail-ack-{message['id']}")
+        until(lambda: not shown(f"mail-message-{message['id']}"))
+        assert not wire.request("read_messages", {"id": destination_id})["value"]["messages"]
+        window.command("key escape")
+        layout("activate_workspace", workspace=a)
+        until(lambda: not shown("mailbox-dialog") and any(element.get("selected") for element in shown(f"tab-{tab_a}")))
+        if shown(f"tab-{tab_b}"):
+            window.command(f"click id:expand-{b}")
+            until(lambda: not shown(f"tab-{tab_b}"))
+        checked.append("palette sends and acknowledges a multiline message by stable session ID")
+
         assert shown(f"tab-{tab_a}") and not shown(f"tab-{tab_b}")
         window.command(f"click id:expand-{a}")
         until(lambda: not shown(f"tab-{tab_a}"))
@@ -102,6 +159,28 @@ def main():
         mark("tree-alpha", "Alpha", session)
         assert not shown("main-tabs")
         checked.append("collapsible workspace tree switches duplicate tabs by ID")
+
+        def cli(*args):
+            return subprocess.check_output(
+                [BIN / "tuty", "--socket", root / "control.sock", "--json", *args], timeout=5)
+
+        assert json.loads(cli("workspace", "collapse", "--target", b)) == b
+        until(lambda: not shown(f"tab-{tab_b}"))
+        revision = tree()["tree"]["revision"]
+        cli("workspace", "collapse", "--target", b)
+        assert tree()["tree"]["revision"] == revision
+        assert tree()["tree"]["active"] == a and workspace(a)["active_tab"] == tab_a
+        assert json.loads(cli("workspace", "expand", "--target", b)) == b
+        until(lambda: shown(f"tab-{tab_b}"))
+        cli("sidebar", "collapse")
+        until(lambda: shown(f"tab-{tab_a}") and not shown(f"tab-{tab_b}"))
+        window.command("key cmd-shift-p")
+        until(palette)
+        window.command("type Expand Workspaces")
+        window.command("key enter")
+        until(lambda: shown(f"tab-{tab_b}") and not palette())
+        assert not workspace(a)["collapsed"] and not workspace(b)["collapsed"]
+        checked.append("CLI and palette share persisted workspace disclosure without moving focus")
 
         launch(a)
         recent = workspace(a)["active_tab"]
@@ -170,6 +249,55 @@ def main():
         ))
         window.command("screenshot " + str(root / "split-dark.png"))
         checked.append("mouse split resize")
+
+        def set_split(mode, axis=None):
+            wire.request("set_split", dict(session=session, mode=mode, axis=axis))
+
+        layout("focus", surface=surface)
+        set_split("off")
+        until(lambda: pane(surface) and not pane(split["right"]) and not shown("split-divider"))
+        window.command("key cmd-shift-p")
+        until(palette)
+        window.command("type Toggle split visibility")
+        window.command("key enter")
+        until(lambda: pane(split["right"]) and shown("split-divider"))
+
+        set_split("on", "horizontal")
+        divider = until(lambda: next((row["bounds"] for row in shown("split-divider")
+                                      if row["bounds"]["width"] > row["bounds"]["height"]), None))
+        until(lambda: pane(surface) and pane(split["right"]) and
+              pane(split["right"])[0]["bounds"]["y"] > pane(surface)[0]["bounds"]["y"])
+        x = round(divider["x"] + divider["width"] / 2)
+        y = round(divider["y"] + divider["height"] / 2)
+        window.command(f"drag {x} {y} to {x} {y - 60} duration=320")
+        until(lambda: next(tab for tab in workspace(a)["tabs"] if tab["id"] == tab_a)["ratio"] < resized)
+        set_split("on", "vertical")
+        layout("resize", tab=tab_a, ratio=resized)
+        until(lambda: next((row for row in shown("split-divider")
+                            if row["bounds"]["height"] > row["bounds"]["width"]), None))
+        checked.append("hide, palette show, and drag a stacked split without replacing its panes")
+
+        def move_split(workspace_id):
+            subprocess.run([BIN / "tuty", "--socket", root / "control.sock", "session", "move",
+                            workspace_id, "--target", session], check=True, capture_output=True, timeout=5)
+            until(lambda: tree()["tree"]["active"] == workspace_id)
+            def moved_row_is_visible():
+                moved = shown(f"tab-{tab_a}")
+                beta = shown(f"workspace-{b}")
+                return bool(moved and beta and
+                            (moved[0]["bounds"]["y"] > beta[0]["bounds"]["y"]) == (workspace_id == b))
+
+            until(moved_row_is_visible)
+            moved = next(tab for tab in workspace(workspace_id)["tabs"] if tab["id"] == tab_a)
+            assert (moved["left"], moved["right"], moved["ratio"]) == (split["left"], split["right"], resized)
+            until(lambda: pane(split["left"]) and pane(split["right"]))
+
+        move_split(b)
+        mark("split-across-projects", "Alpha", session)
+        move_split(a)
+        checked.append("CLI moves a whole split between projects while both panes stay live")
+
+
 
         def start_tab_drag(tab):
             until(lambda: not shown("switching-terminal"))
@@ -427,6 +555,8 @@ def main():
         changed_dir = root / "changed-dir"
         window.type(f"cd {shlex.quote(str(saved))} && pwd > {shlex.quote(str(changed_dir))}")
         until(changed_dir.exists)
+        cli("workspace", "collapse", "--target", b)
+        until(lambda: not shown(f"tab-{tab_b}"))
 
         window.command("key cmd-,")
         until(lambda: shown("appearance-settings"))
@@ -470,7 +600,37 @@ def main():
         assert Path(restored_dir.read_text().strip()).resolve() == saved.resolve()
         layout("activate_tab", workspace=b, tab=tab_b)
         assert session_for(second["surface"]) == second["session"]["id"]
+        assert workspace(b)["collapsed"] is True
+        until(lambda: pane(second["surface"]) and not shown(f"tab-{tab_b}"))
         checked.append("app restart reconnects visible shells and preserves their saved folders")
+
+        layout("activate_tab", workspace=a, tab=tab_a)
+        until(lambda: any(element["focused"] for element in pane(surface)))
+        window.command("key cmd-shift-p")
+        until(palette)
+        window.command("type Duplicate Session")
+        window.command("key enter")
+        duplicate = until(lambda: next((tab for tab in workspace(a)["tabs"]
+                                      if tab["id"] == workspace(a)["active_tab"] and tab["id"] != tab_a), None))
+        order = [tab["id"] for tab in workspace(a)["tabs"]]
+        assert order[order.index(tab_a) + 1] == duplicate["id"]
+        duplicate_session = session_for(duplicate["left"])
+        assert duplicate["right"] is None and duplicate_session != session
+        until(lambda: any(element["focused"] for element in pane(duplicate["left"])))
+        duplicate_info = next(item for item in wire.request("list")["value"] if item["id"] == duplicate_session)
+        assert Path(duplicate_info["cwd"]).samefile(saved)
+        checked.append("palette duplicates a tab as a new shell in its focused pane's directory")
+
+        deferred = json.loads(cli("session", "close", "--target", duplicate_session, "--undoable", "--force"))
+        assert deferred["undoable"]
+        until(lambda: not shown(f"tab-{duplicate['id']}"))
+        window.command("key cmd-shift-p")
+        until(palette)
+        window.command("type Reopen Closed Tab")
+        window.command("key enter")
+        until(lambda: any(element["focused"] for element in pane(duplicate["left"])))
+        assert session_for(duplicate["left"]) == duplicate_session
+        checked.append("palette reopens an undoable close with the same terminal surface and session")
         print(json.dumps({"passed": True, "artifacts": str(root), "split_ratio": resized,
                           "session": session, "same_pid": pid, "checks": checked}, indent=2))
     except Exception:

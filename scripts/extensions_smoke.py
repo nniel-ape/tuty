@@ -152,6 +152,38 @@ def main():
 
         move({"placement": "right", "tab": main_tab})
         until(lambda: shown("split-divider"))
+        terminal_id = terminal["session"]["id"]
+
+        def split_control(mode):
+            wire.request("set_split", {"session": terminal_id, "mode": mode, "axis": None})
+
+        def toggle_split_from_palette():
+            command("key cmd-shift-p")
+            until(lambda: command("find role:textinput within=command-palette")["elements"])
+            command("type delay=2 Toggle split visibility")
+            until(lambda: any("Toggle split visibility" in row["label"] for row in
+                              command("find role:listboxoption within=command-palette")["elements"]))
+            command("key enter")
+
+        split_control("off")
+        until(lambda: shown("project-editor") and not shown("split-divider"))
+        for flags in ([], ["--force"]):
+            result = subprocess.run([BIN / "tuty", "--socket", root / "control.sock", "session", "split", "close",
+                                     "--target", terminal_id, *flags], capture_output=True, text=True, timeout=4)
+            assert result.returncode and "expected a terminal" in result.stderr, result
+            result = subprocess.run([BIN / "tuty", "--socket", root / "control.sock", "session", "close",
+                                     "--target", terminal_id, *flags], capture_output=True, text=True, timeout=4)
+            assert result.returncode and "expected a terminal" in result.stderr, result
+        assert any(e["focused"] and "draft" in (e["value"] or "") for e in inputs())
+        toggle_split_from_palette()
+        until(lambda: shown("split-divider"))
+        layout("focus", surface=terminal["surface"])
+        split_control("off")
+        until(lambda: not shown("split-divider") and not shown("project-editor"))
+        toggle_split_from_palette()
+        until(lambda: shown("split-divider") and shown("project-editor"))
+        layout("focus", surface=editor)
+        until(lambda: any(e["focused"] and "draft" in (e["value"] or "") for e in inputs()))
         screenshot("split")
         move({"placement": "left", "tab": main_tab})
         until(lambda: shown("project-editor")[0]["bounds"]["x"] < 300)

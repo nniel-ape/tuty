@@ -21,7 +21,7 @@ impl Drop for Runtime {
         if !self.path().join("sessions").is_dir() {
             return;
         }
-        let sessions = tuty_session::Session::discover(&socket).unwrap_or_default();
+        let sessions = tuty_session::Session::discover(&socket, &[]).unwrap_or_default();
         for session in &sessions {
             let _ = session.terminate();
         }

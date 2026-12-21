@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Verify Scratch and Quick Terminal through hidden macOS windows."""
 from pathlib import Path
+import json
+import subprocess
 import tempfile
 
-from smoke import AppProcess, Window, Wire, until
+from smoke import AppProcess, BIN, Window, Wire, until
 
 
 def main():
@@ -122,7 +124,11 @@ def main():
         quick = auxiliary("quick")
         assert quick["session"] not in (main["session"]["id"], scratch_session, replacement["session"])
         write_into("quick-session", quick["session"])
+        cursor = [BIN / "tuty", "--socket", sock, "--json", "surface", "cursor", "--target", "quick"]
+        assert json.loads(subprocess.check_output(cursor, timeout=4))["id"] == quick["id"]
         command("click id:hide-quick-terminal")
+        until(lambda: not any(w["title"] == "Quick Terminal" for w in command("windows")["windows"]))
+        assert json.loads(subprocess.check_output(cursor, timeout=4))["id"] == quick["id"]
         command('target "Tuty"')
         until(lambda: len(command("windows")["windows"]) == 1)
         command("key cmd-shift-p")
@@ -133,7 +139,30 @@ def main():
         until(lambda: any(element["focused"] and element["label"] == "Terminal ready"
                           for element in shown("terminal")))
         write_into("quick-reopened", quick["session"])
-        print("Scratch focus, resize, promotion and checked termination passed. Quick reopened with its independent shell.")
+        command("click id:hide-quick-terminal")
+        command('target "Tuty"')
+        remote_project = root / "Scratch destination"
+        remote_project.mkdir()
+        for directory, name in [(project, "Tab scratch source"), (remote_project, "Tab scratch destination")]:
+            config = directory / ".tuty"
+            config.mkdir()
+            (config / "config.toml").write_text(f'[workspace]\nname = "{name}"\n[scratch]\nscope = "tab"\n')
+        destination = wire.request("layout", {
+            "action": "create_workspace", "root": str(remote_project)
+        })["value"]["tree"]["active"]
+        wire.request("layout", {"action": "focus", "surface": main["surface"]})
+        until(lambda: any(element["label"] == "Tab scratch source" for element in shown("workspace-" + workspace)))
+        command("key cmd-shift-j")
+        tab_scratch = until(lambda: auxiliary("tab_scratch"))
+        until(lambda: shown("scratch-terminal"))
+        cli = [BIN / "tuty", "--socket", sock, "session", "move", destination, "--target", main["session"]["id"]]
+        subprocess.run(cli, check=True, timeout=5)
+        until(lambda: any(entry["key"].get("workspace") == destination and entry["surface"] == tab_scratch["id"]
+                          for entry in layout()["tree"]["auxiliary_terminals"]))
+        until(lambda: any(element["label"] == "Tab scratch destination" for element in shown("workspace-" + destination)))
+        assert shown("scratch-terminal")
+        write_into("scratch-after-tab-move", tab_scratch["session"])
+        print("Scratch focus, resize, promotion and checked termination and tab transfer passed. Quick reopened with its independent shell.")
     finally:
         if window:
             window.disconnect()
