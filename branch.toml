@@ -3,9 +3,11 @@ name = "cm/themes-02"
 author = "CM"
 created = "2026-12-21T14:48:57Z"
 base = "c3f17d05fdda6b210069e949facf05767e7cce76"
-status = "open"
-head = "c3f17d05fdda6b210069e949facf05767e7cce76"
+status = "merged"
+head = "0455e1394725206b476461e43f64927903547147"
 ready_head = "0455e1394725206b476461e43f64927903547147"
+merged_as = "352e952e6824ec77408aa6f0e27efafbabf303cd"
+merged_by = "CM <cm@localhost>"
 external_id = "themes#02"
 
 [[revisions]]
