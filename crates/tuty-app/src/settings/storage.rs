@@ -262,13 +262,14 @@ mod tests {
         let defaults = Appearance::default();
         let mut a = defaults.clone();
         a.appearance.theme = ColorMode::System;
+        a.appearance.dock_icon = super::super::DockIcon::Orange;
         a.appearance.dark = "Tuty Aubergine".into();
         a.appearance.light = "Paper · Zed/paper".into();
         a.terminal.theme = "Tuty Dark".into();
         save(&path, &Edit::between(&defaults, &a, false)).unwrap();
         let mut saved = load(&path).unwrap();
         assert!(saved == a);
-        for (system, bg) in [(ThemeMode::Light, 0xfedcba), (ThemeMode::Dark, 0x410b35)] {
+        for (system, bg) in [(ThemeMode::Light, 0xfedcba), (ThemeMode::Dark, 0x1c181e)] {
             let (mode, _, colors) = resolve_theme(&saved, system, &catalog);
             assert_eq!(mode, system);
             assert_eq!(colors.background, 0);

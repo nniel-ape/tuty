@@ -7,6 +7,7 @@ pub(crate) struct TerminalColors {
     pub(crate) foreground: u32,
     pub(crate) background: u32,
     pub(crate) ansi: [u32; 16],
+    pub(crate) link_underline: Hsla,
     pub(crate) selection: Hsla,
     pub(crate) composition: Hsla,
 }
@@ -22,6 +23,7 @@ impl TerminalColors {
                     0x000000, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
                     0x5c6370, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xffffff,
                 ],
+                link_underline: rgb(crate::settings::SOFT_ORANGE).into(),
                 selection: rgb(0x35172d).into(),
                 composition: rgb(0x343b48).into(),
             }
@@ -34,6 +36,7 @@ impl TerminalColors {
                     0x282c34, 0xa62a36, 0x3e7027, 0x815b12, 0x145da0, 0x8c3999, 0x136b75, 0x536074,
                     0x626976, 0xc23a48, 0x4e7b35, 0x926000, 0x1466b5, 0x9b40a5, 0x16808c, 0x344055,
                 ],
+                link_underline: rgb(crate::settings::SOFT_ORANGE).into(),
                 selection: rgb(0xe1cdd4).into(),
                 composition: rgb(0xe4eafa).into(),
             }

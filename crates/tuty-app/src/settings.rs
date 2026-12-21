@@ -1,7 +1,9 @@
 //! User-wide presentation settings and their dialog.
 use crate::terminal::colors::TerminalColors;
+mod dock_icon;
 pub(crate) mod extension_bar;
 pub(crate) mod projects;
+use dock_icon::DockIcon;
 mod storage;
 mod themes;
 use gpui_kit::{assets::IconName, component::switch::Switch};
@@ -79,6 +81,7 @@ preferences!(General {
 });
 preferences!(Style {
     theme: ColorMode = ColorMode::Dark,
+    dock_icon: DockIcon = DockIcon::FollowTheme,
     light: String = themes::LIGHT.into(),
     dark: String = themes::DARK.into(),
     interface_font: String = SYSTEM_FONT.into(),
@@ -511,6 +514,7 @@ fn apply(appearance: &Appearance, window: &mut Window, cx: &mut App) {
         ThemeMode::from(window.appearance()),
         cx.global::<Catalog>(),
     );
+    appearance.appearance.dock_icon.apply(mode, cx);
     Theme::change(mode, None, cx);
     cx.set_global(palette);
     Theme::update(cx, |theme| {
@@ -999,7 +1003,7 @@ impl Panel {
                         style
                             .text_color(cx.theme().link)
                             .underline()
-                            .text_decoration_color(rgb(SOFT_ORANGE))
+                            .text_decoration_color(cx.theme().button_primary_hover)
                     })
                     .on_click(move |_, w, cx| click(!checked, w, cx)),
             )
@@ -1118,6 +1122,25 @@ impl Render for Panel {
                     }))
             }),
         );
+        let dock_control = div().flex().flex_wrap().gap_1().children(
+            [
+                (DockIcon::FollowTheme, "Follow Theme", "dock-auto"),
+                (DockIcon::Plum, "Plum", "dock-plum"),
+                (DockIcon::Orange, "Orange", "dock-orange"),
+            ]
+            .map(|(choice, label, id)| {
+                let selected = appearance.appearance.dock_icon == choice;
+                Button::new(id)
+                    .label(label)
+                    .selected(selected)
+                    .aria_selected(selected)
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.store.update(cx, |store, cx| {
+                            store.change(window, cx, |a| a.appearance.dock_icon = choice);
+                        });
+                    }))
+            }),
+        );
         let cursor_control = div().flex().flex_wrap().children(
             [
                 (Cursor::Default, "Auto"),
@@ -1180,6 +1203,7 @@ impl Render for Panel {
                     .child(setting("Theme", "System follows the light or dark appearance of macOS.").row(mode_control))
                     .child(setting("Dark theme", "The interface palette used in dark mode.").row(pick(0, "dark-theme")))
                     .child(setting("Light theme", "The interface palette used in light mode.").row(pick(1, "light-theme")))
+                    .child(setting("Dock icon", "Follow Theme uses Plum in dark mode and Orange in light mode.").row(dock_control))
                     .child(
                         setting("Interface font", "The font for menus, controls and workspace labels.")
                             .row(Select::new(&self.interface).id("interface-font").accessibility_label("Interface font")),

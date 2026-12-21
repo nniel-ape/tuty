@@ -878,7 +878,7 @@ impl TerminalView {
                     window.paint_quad(fill(
                         Bounds::new(point(x, y + self.cell_height - px(2.)), size(width, px(1.))),
                         if link {
-                            rgb(settings::SOFT_ORANGE).into()
+                            colors.link_underline
                         } else {
                             color(foreground)
                         },
@@ -1300,11 +1300,11 @@ mod tests {
         });
         for (mode, dark, terminal, ui, bg) in [
             (Dark, "Tuty Dark", "Inherit", 0x0a0a0a, 0),
-            (Dark, "Tuty Aubergine", "Inherit", 0x410b35, 0x410b35),
+            (Dark, "Tuty Aubergine", "Inherit", 0x1c181e, 0x1c181e),
             (Light, "Tuty Aubergine", "Inherit", 0xfff8ee, 0xfff8ee),
             (Light, "Tuty Aubergine", "Tuty Dark", 0xfff8ee, 0),
-            (Dark, "Tuty Aubergine", "Tuty Dark", 0x410b35, 0),
-            (Dark, "Tuty Aubergine", "Inherit", 0x410b35, 0x410b35),
+            (Dark, "Tuty Aubergine", "Tuty Dark", 0x1c181e, 0),
+            (Dark, "Tuty Aubergine", "Inherit", 0x1c181e, 0x1c181e),
         ] {
             cx.update(|cx| {
                 handle

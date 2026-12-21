@@ -6,6 +6,8 @@
   <string>tuty-app</string>
   <key>CFBundleIdentifier</key>
   <string>app.tuty.desktop</string>
+  <key>CFBundleIconFile</key>
+  <string>Plum.icns</string>
   <key>CFBundleName</key>
   <string>Tuty</string>
   <key>CFBundlePackageType</key>

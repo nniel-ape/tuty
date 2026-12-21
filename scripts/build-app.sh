@@ -34,6 +34,9 @@ with tempfile.TemporaryDirectory(dir=bundle.parent, prefix=".tuty-bundle-") as d
     for name, paths in executables.items():
         shutil.copy2(paths.pop(), macos / name)
     shutil.copy2(plist, staging / "Contents" / "Info.plist")
+    resources = staging / "Contents" / "Resources"
+    resources.mkdir()
+    shutil.copy2("crates/tuty-app/assets/Plum.icns", resources)
     backup = Path(directory) / "previous.app"
     if bundle.exists():
         os.rename(bundle, backup)

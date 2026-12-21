@@ -27,6 +27,7 @@ pub(super) struct Ui {
     surface: Hsla,
     hover: Hsla,
     selected: Hsla,
+    selection: Hsla,
     accent: Hsla,
     link: Hsla,
     highlight: Hsla,
@@ -63,7 +64,7 @@ impl Ui {
         c.list_active_border = self.accent;
         c.table_head = self.surface;
         c.table_head_foreground = self.text;
-        c.selection = self.selected;
+        c.selection = self.selection;
         c.link = self.link;
         c.link_hover = self.link;
         c.link_active = self.link;
@@ -135,6 +136,7 @@ impl Entry {
         let highlight = hex(&s["text.accent"])
             .map_or(rgb(super::SOFT_ORANGE), rgba)
             .into();
+        let selected = color("element.selected", 0x35172d, 0xe1cdd4);
         let ui = Ui {
             background: color("background", 0x0a0a0a, 0xfff8ee),
             text: color(
@@ -159,7 +161,8 @@ impl Entry {
             ),
             surface: color("elevated_surface.background", 0x1a1a1a, 0xffffff),
             hover: color("element.hover", 0x342018, 0xffdfca),
-            selected: color("element.selected", 0x35172d, 0xe1cdd4),
+            selected,
+            selection: selected,
             accent,
             highlight,
             link: color("link_text.hover", super::SOFT_ORANGE, 0x61243c),
@@ -199,25 +202,40 @@ impl Entry {
 }
 impl Catalog {
     pub fn builtin() -> Self {
-        let dark = Entry::new(DARK.into(), true, &Value::Null);
+        let mut dark = Entry::new(DARK.into(), true, &Value::Null);
+        dark.ui = Ui {
+            muted: rgb(0xacacac).into(),
+            border: rgb(0x303030).into(),
+            hover: rgb(0x1e1e1e).into(),
+            selected: rgb(0x262626).into(),
+            selection: rgb(0x404040).into(),
+            accent: rgb(0xf47a42).into(),
+            link: rgb(0xf59869).into(),
+            highlight: rgb(0xf59869).into(),
+            ..dark.ui
+        };
+        dark.colors.selection = dark.ui.selection;
+        dark.colors.link_underline = dark.ui.link;
         let mut light = Entry::new(LIGHT.into(), false, &Value::Null);
         // Markdown derives its translucent underline from the link foreground.
         light.ui.link = rgb(0x873400).into();
         let mut plum = Entry::new("Tuty Aubergine".into(), true, &Value::Null);
         plum.ui = Ui {
-            background: rgb(0x410b35).into(),
-            panel: rgb(0x36092c).into(),
-            surface: rgb(0x50143f).into(),
-            border: rgb(0x76385e).into(),
-            text: rgb(0xfff1f8).into(),
-            muted: rgb(0xe4bcd5).into(),
-            hover: rgb(0x592136).into(),
-            selected: rgb(0x63234e).into(),
-            ..plum.ui
+            background: rgb(0x1c181e).into(),
+            panel: rgb(0x221d25).into(),
+            surface: rgb(0x2a242e).into(),
+            border: rgb(0x39323d).into(),
+            text: rgb(0xe5e1e6).into(),
+            muted: rgb(0xb6afb9).into(),
+            hover: rgb(0x2f2933).into(),
+            selected: rgb(0x352e39).into(),
+            selection: rgb(0x4a3f4f).into(),
+            ..dark.ui
         };
-        plum.colors.background = 0x410b35;
-        plum.colors.foreground = 0xfff1f8;
-        plum.colors.selection = plum.ui.selected;
+        plum.colors.background = 0x1c181e;
+        plum.colors.foreground = 0xe5e1e6;
+        plum.colors.selection = plum.ui.selection;
+        plum.colors.link_underline = plum.ui.link;
         Self(vec![dark, light, plum])
     }
     pub fn load() -> Self {
@@ -306,20 +324,26 @@ mod tests {
                 check(c.sidebar_foreground, bg);
                 check(c.sidebar_accent_foreground, bg);
             }
-            assert_eq!(c.secondary_active, c.selection);
-            assert_eq!(c.button_active, c.selection);
+            assert_eq!(c.secondary_active, c.list_active);
+            assert_eq!(c.button_active, c.list_active);
             check(c.secondary_foreground, c.secondary_active);
             check(c.accent_foreground, c.accent);
             for bg in [c.button, c.button_hover, c.button_active] {
                 check(c.button_foreground, bg);
             }
-            assert_eq!(c.ring, Hsla::from(rgb(0xff621f)));
+            assert_eq!(
+                c.ring,
+                Hsla::from(rgb(if entry.dark { 0xf47a42 } else { 0xff621f }))
+            );
             assert_eq!(c.primary, c.ring);
             assert_eq!(c.button_primary_foreground, gpui_kit::black());
             assert_eq!(c.link_hover, c.link);
             assert_eq!(c.link_active, c.link);
             assert_eq!(c.button_primary, c.primary);
-            assert_eq!(c.button_primary_hover, Hsla::from(rgb(0xff854d)));
+            assert_eq!(
+                c.button_primary_hover,
+                Hsla::from(rgb(if entry.dark { 0xf59869 } else { 0xff854d }))
+            );
             assert_eq!(
                 c.link,
                 if entry.dark {
@@ -329,14 +353,15 @@ mod tests {
                 }
             );
             assert_eq!(c.selection, entry.colors.selection);
-            assert_eq!(
-                c.selection,
-                Hsla::from(rgb(match entry.label.as_str() {
-                    "Tuty Dark" => 0x35172d,
-                    "Tuty Aubergine" => 0x63234e,
-                    _ => 0xe1cdd4,
-                }))
-            );
+            let (active, selection) = match entry.label.as_str() {
+                "Tuty Dark" => (0x262626, 0x404040),
+                "Tuty Aubergine" => (0x352e39, 0x4a3f4f),
+                _ => (0xe1cdd4, 0xe1cdd4),
+            };
+            assert_eq!(c.sidebar_accent, Hsla::from(rgb(active)));
+            assert_eq!(c.list_active, c.sidebar_accent);
+            assert_eq!(c.selection, Hsla::from(rgb(selection)));
+            assert_eq!(entry.colors.link_underline, c.button_primary_hover);
             for bg in [
                 c.background,
                 c.sidebar,
