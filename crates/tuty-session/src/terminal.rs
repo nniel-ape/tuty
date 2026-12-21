@@ -299,6 +299,14 @@ impl Session {
             .terminal
             .visible_text(offset)
     }
+
+    pub fn buffer_text(&self, lines: Option<std::num::NonZeroUsize>) -> Result<String, ErrorCode> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .terminal
+            .buffer_text(lines)
+    }
     pub fn cursor_column(&self) -> usize {
         self.state
             .lock()

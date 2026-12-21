@@ -1433,6 +1433,11 @@ impl Connection {
                         .text(scroll_offset)
                         .map_err(operation_error)?,
                 ),
+                Request::SessionBuffer { id, lines } => {
+                    let session = self.session(id, false)?;
+                    Response::Text(tokio::task::spawn_blocking(move || session.buffer_text(lines))
+                        .await.map_err(internal)?.map_err(operation_error)?)
+                }
                 Request::SurfaceCursor { target } => {
                     let (id, session) = self.workspaces.store.lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1573,6 +1578,7 @@ fn operation_error(code: ErrorCode) -> Failure {
         match code {
             ErrorCode::QueueFull => "input queue is full; input was not accepted",
             ErrorCode::Exited => "session has exited",
+            ErrorCode::OutputTooLarge => "terminal buffer is too large; request fewer lines",
             ErrorCode::SessionUnavailable => {
                 "terminal owner is unavailable; the session was not replaced"
             }

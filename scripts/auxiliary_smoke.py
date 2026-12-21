@@ -41,6 +41,10 @@ def main():
             return address and next(surface for surface in current["surfaces"]
                                     if surface["id"] == address["surface"])
 
+        def cli(*args, stdin=None):
+            return subprocess.run([BIN / "tuty", "--socket", sock, "--json", *args],
+                                  input=stdin, text=True, capture_output=True, timeout=5)
+
         def write_into(name, launch):
             window.type(f'printf "%s" "$TUTY_SESSION_ID" > {name}')
             path = project / name
@@ -114,6 +118,9 @@ def main():
         command("click id:hide-scratch")
         until(lambda: not shown("scratch-terminal"))
 
+        missing = cli("quick", "text")
+        assert missing.returncode and "quick terminal has not been opened" in missing.stderr
+        assert auxiliary("quick") is None
         command("key cmd-shift-p")
         command("type Quick Terminal")
         command("key enter")
@@ -129,6 +136,32 @@ def main():
         command("click id:hide-quick-terminal")
         until(lambda: not any(w["title"] == "Quick Terminal" for w in command("windows")["windows"]))
         assert json.loads(subprocess.check_output(cursor, timeout=4))["id"] == quick["id"]
+        def text(*args):
+            reply = cli(*args)
+            assert reply.returncode == 0, reply.stderr
+            return json.loads(reply.stdout)
+
+        before_text = layout()
+        generated = cli("quick", "type", "--stdin", stdin=(
+            "/usr/bin/awk 'BEGIN {for (i=1; i<=400; i++) printf \"quick-line-%03d\\n\", i}'\n"
+        ))
+        assert generated.returncode == 0, generated.stderr
+
+        def has_history():
+            full = text("quick", "text", "--all")
+            (root / "quick-buffer.txt").write_text(full)
+            return full if "quick-line-400" in full.splitlines() else None
+
+        full = until(has_history)
+        assert "quick-line-001" in full.splitlines()
+        assert "quick-line-001" not in text("quick", "text").splitlines()
+        assert text("quick", "text", "--lines", "2") == "\n".join(full.splitlines()[-2:])
+        assert full == text("session", "text", quick["session"], "--all")
+        assert cli("quick", "text", "--lines", "0").returncode
+        assert cli("quick", "text", "--all", "--lines", "2").returncode
+        assert cli("quick", "type", "--stdin", stdin="abc\0def").returncode
+        assert before_text == layout()
+        assert not any(w["title"] == "Quick Terminal" for w in command("windows")["windows"])
         command('target "Tuty"')
         until(lambda: len(command("windows")["windows"]) == 1)
         command("key cmd-shift-p")

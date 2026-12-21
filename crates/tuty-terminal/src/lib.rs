@@ -8,9 +8,12 @@ use alacritty_terminal::{
     term::{Config, Term, TermMode, cell::Flags},
     vte::ansi::{self, Color, NamedColor, Processor},
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+};
 use tuty_protocol::{
-    Cell, ColorSources, Cursor, CursorShape, Hyperlink, Input, Modes, OutputDirectory,
+    Cell, ColorSources, Cursor, CursorShape, ErrorCode, Hyperlink, Input, Modes, OutputDirectory,
     PaletteColor, Rgb, Screen, Size, Status, TerminalPalette,
 };
 
@@ -252,6 +255,43 @@ impl Terminal {
             .trim_end_matches('\n')
             .to_owned()
     }
+
+    pub fn buffer_text(&self, lines: Option<NonZeroUsize>) -> Result<String, ErrorCode> {
+        let history = if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            0
+        } else {
+            self.term.grid().history_size() as i32
+        };
+        let mut remaining = lines.map_or(usize::MAX, NonZeroUsize::get);
+        let mut rows = Vec::new();
+        let mut bytes = 0;
+        let last_column = usize::from(self.size.columns) - 1;
+        for row in (-history..i32::from(self.size.rows)).rev() {
+            let row = Line(row);
+            let boundary = !rows.is_empty() && !self.row_wraps(row, last_column);
+            if boundary {
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            let mut text = self.row_text(row, 0, last_column);
+            if rows.is_empty() && text.is_empty() {
+                continue;
+            }
+            if boundary {
+                text.push('\n');
+            }
+            bytes += text.len();
+            // JSON can expand a single byte into a six-byte escape.
+            if bytes > tuty_protocol::MAX_RESPONSE_FRAME / 6 - 1024 {
+                return Err(ErrorCode::OutputTooLarge);
+            }
+            rows.push(text);
+        }
+        Ok(rows.into_iter().rev().collect())
+    }
+
     pub fn copy(&self, offset: usize, start: usize, end: usize) -> String {
         let columns = usize::from(self.size.columns);
         let size = columns * usize::from(self.size.rows);
@@ -266,7 +306,6 @@ impl Terminal {
         };
         let mut text = String::new();
         for row in start / columns..=end / columns {
-            let mut line = String::new();
             let left = if row == start / columns {
                 start % columns
             } else {
@@ -277,27 +316,37 @@ impl Terminal {
             } else {
                 columns - 1
             };
-            for col in left..=right {
-                let c = &self.term.grid()[Line(row as i32 - offset as i32)][Column(col)];
-                if !c
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    line.push(c.c);
-                    if let Some(extra) = c.zerowidth() {
-                        line.extend(extra);
-                    }
-                }
-            }
-            text.push_str(line.trim_end());
-            let wrapped = self.term.grid()[Line(row as i32 - offset as i32)][Column(columns - 1)]
-                .flags
-                .contains(Flags::WRAPLINE);
-            if row < end / columns && !wrapped {
+            let row_index = Line(row as i32 - offset as i32);
+            text.push_str(&self.row_text(row_index, left, right));
+            if row < end / columns && !self.row_wraps(row_index, columns - 1) {
                 text.push('\n');
             }
         }
         text
+    }
+
+    fn row_text(&self, row: Line, left: usize, right: usize) -> String {
+        let mut line = String::new();
+        for col in left..=right {
+            let cell = &self.term.grid()[row][Column(col)];
+            if !cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                line.push(cell.c);
+                if let Some(extra) = cell.zerowidth() {
+                    line.extend(extra);
+                }
+            }
+        }
+        line.truncate(line.trim_end().len());
+        line
+    }
+
+    fn row_wraps(&self, row: Line, last_column: usize) -> bool {
+        self.term.grid()[row][Column(last_column)]
+            .flags
+            .contains(Flags::WRAPLINE)
     }
     pub fn input(&self, input: Input) -> Vec<u8> {
         input::encode(input, *self.term.mode(), &self.size)
@@ -404,6 +453,29 @@ fn dim_rgb(color: Rgb) -> Rgb {
 mod tests {
     use super::*;
     use tuty_protocol::Key;
+
+    #[test]
+    fn buffer_text_reads_wrapped_history_and_excludes_inactive_alternate_buffer() {
+        let mut terminal = Terminal::new(Size {
+            columns: 8,
+            rows: 3,
+            ..Size::default()
+        });
+        terminal.advance("first\r\n123456789界\r\nlast\r\n\r\n".as_bytes());
+        assert_eq!(
+            terminal.buffer_text(None).unwrap(),
+            "first\n123456789界\nlast"
+        );
+        assert_eq!(
+            terminal.buffer_text(NonZeroUsize::new(2)).unwrap(),
+            "123456789界\nlast"
+        );
+        terminal.advance(b"\x1b[?1049h\x1b[Halt");
+        assert_eq!(terminal.buffer_text(None).unwrap(), "alt");
+        terminal.advance(b"\x1b[?1049l");
+        assert_eq!(terminal.buffer_text(NonZeroUsize::new(1)).unwrap(), "last");
+    }
+
     #[test]
     fn replies_without_display_and_unicode() {
         let mut t = Terminal::new(Size::default());

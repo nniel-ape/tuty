@@ -36,8 +36,8 @@ Baseline: the 160 leaf commands in the installed AGTerm 0.47.2 CLI help. Existin
 | `pick cancel` | `tuty pick cancel` | Pending |
 | `pick open` | `tuty pick open` | Pending |
 | `pick result` | `tuty pick result` | Pending |
-| `quick text` | `tuty quick text` | Pending |
-| `quick type` | `tuty quick type` | Pending |
+| `quick text` | `tuty quick text` | Available for the visible or hidden Quick Terminal |
+| `quick type` | `tuty quick type` | Available with text or stdin, including while hidden |
 | `quick visibility` | `tuty quick visibility` | Pending |
 | `recent clear` | `tuty recent clear` | Available for the local history |
 | `recent list` | `tuty recent list` | Available for recently closed tabs and projects |
@@ -107,9 +107,9 @@ Baseline: the 160 leaf commands in the installed AGTerm 0.47.2 CLI help. Existin
 | `session split visibility` | `tuty session split visibility` | Available with both divider orientations |
 | `session status` | `tuty session status` | Existing partial equivalent |
 | `session swap` | `tuty session swap` | Available for side-by-side panes |
-| `session text` | `tuty session text` | Existing partial equivalent |
+| `session text` | `tuty session text` | Partial equivalent with session ID, viewport, full buffer and last N lines |
 | `session tint` | `tuty session tint` | Pending |
-| `session type` | `tuty session type` | Existing partial equivalent |
+| `session type` | `tuty session type` | Partial equivalent with session ID and text or stdin |
 | `session undo` | `tuty session undo` | Available within the local close grace period |
 | `session wait` | `tuty session wait` | Available (see Automation for syntax) |
 | `sidebar collapse` | `tuty sidebar collapse` | Available for the shared workspace sidebar |

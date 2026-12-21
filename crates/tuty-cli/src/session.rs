@@ -2,18 +2,68 @@ use super::{
     Reorder, automation, change, environment_id, output_json, print_launch, session_id, tree,
 };
 use anyhow::{Context, Result, bail};
-use clap::{Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use std::{
     io::{self, Read},
+    num::NonZeroUsize,
     path::PathBuf,
     process::{Command, Stdio},
 };
 use tuty_client::Client;
 use tuty_protocol::{
-    ActivityUpdate, Create, Input, Layout, LayoutAction, MAX_INPUT, Navigate, NewTab,
+    ActivityUpdate, AuxiliaryKey, Create, Input, Layout, LayoutAction, MAX_INPUT, Navigate, NewTab,
     NewTabPlacement, Pane, Request, Response, SessionId, Size, SplitAxis, SplitMode, Tab,
     TabControl, TabMove, UndoId, WorkspaceId,
 };
+
+#[derive(Args)]
+pub(super) struct TextRange {
+    /// Read the viewport and all retained scrollback.
+    #[arg(long, conflicts_with = "lines")]
+    all: bool,
+    /// Read the last N content lines, including scrollback.
+    #[arg(long)]
+    lines: Option<NonZeroUsize>,
+}
+
+#[derive(Args)]
+pub(super) struct TypeText {
+    #[arg(required_unless_present = "stdin", conflicts_with = "stdin")]
+    text: Option<String>,
+    /// Read text from standard input as UTF-8.
+    #[arg(long)]
+    stdin: bool,
+    /// Submit the input with Enter.
+    #[arg(long)]
+    enter: bool,
+}
+
+impl TypeText {
+    fn read(self) -> Result<String> {
+        let mut text = self.text.unwrap_or_default();
+        if self.stdin {
+            io::stdin()
+                .take((MAX_INPUT + 1) as u64)
+                .read_to_string(&mut text)?;
+        }
+        if self.enter {
+            text.push('\r');
+        }
+        anyhow::ensure!(
+            text.len() <= MAX_INPUT,
+            "text exceeds the terminal input limit"
+        );
+        Ok(text)
+    }
+}
+
+#[derive(Subcommand)]
+pub(super) enum QuickOperation {
+    /// Read text from the Quick Terminal, even when hidden.
+    Text(TextRange),
+    /// Send text to the Quick Terminal, even when hidden.
+    Type(TypeText),
+}
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(super) enum PaneChoice {
@@ -213,16 +263,17 @@ pub(super) enum SessionOperation {
     },
     Text {
         id: Option<SessionId>,
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, conflicts_with_all = ["all", "lines"])]
         scroll: usize,
+        #[command(flatten)]
+        range: TextRange,
     },
     /// Send text to one shell. Use --enter to submit a line.
     Type {
-        text: String,
+        #[command(flatten)]
+        text: TypeText,
         #[arg(long)]
         id: Option<SessionId>,
-        #[arg(long)]
-        enter: bool,
         #[arg(long, conflicts_with = "enter")]
         paste: bool,
     },
@@ -675,38 +726,18 @@ pub(super) fn run(client: &mut Client, action: SessionOperation, json: bool) -> 
                 id: session_id(id)?,
             })?;
         }
-        SessionOperation::Text { id, scroll } => {
-            let Response::Text(text) = client.request(Request::SessionText {
-                id: session_id(id)?,
-                scroll_offset: scroll,
-            })?
-            else {
-                bail!("expected terminal text");
-            };
-            if json {
-                output_json(&text)?;
-            } else {
-                println!("{text}");
-            }
+        SessionOperation::Text { id, scroll, range } => {
+            read_text(client, session_id(id)?, range, scroll, json)?;
         }
-        SessionOperation::Type {
-            mut text,
-            id,
-            enter,
-            paste,
-        } => {
-            if enter {
-                text.push('\r');
-            }
+        SessionOperation::Type { text, id, paste } => {
+            let id = session_id(id)?;
+            let text = text.read()?;
             let input = if paste {
                 Input::Paste(text)
             } else {
                 Input::Text(text)
             };
-            client.request(Request::SessionInput {
-                id: session_id(id)?,
-                input,
-            })?;
+            client.request(Request::SessionInput { id, input })?;
         }
         SessionOperation::Status { text, id } => {
             client.request(Request::Activity {
@@ -726,6 +757,60 @@ pub(super) fn run(client: &mut Client, action: SessionOperation, json: bool) -> 
                 update: ActivityUpdate::Progress { percent },
             })?;
         }
+    }
+    Ok(())
+}
+
+pub(super) fn quick(client: &mut Client, action: QuickOperation, json: bool) -> Result<()> {
+    let layout = tree(client)?;
+    let surface = layout
+        .tree
+        .auxiliary(AuxiliaryKey::Quick)
+        .context("quick terminal has not been opened")?;
+    let id = layout
+        .surface(surface)
+        .and_then(|item| item.session)
+        .context("quick terminal has no session")?;
+    match action {
+        QuickOperation::Text(range) => read_text(client, id, range, 0, json),
+        QuickOperation::Type(text) => {
+            let text = text.read()?;
+            anyhow::ensure!(!text.contains('\0'), "text must not contain a NUL byte");
+            let text = text.replace("\r\n", "\r").replace('\n', "\r");
+            client.request(Request::SessionInput {
+                id,
+                input: Input::Text(text),
+            })?;
+            Ok(())
+        }
+    }
+}
+
+fn read_text(
+    client: &mut Client,
+    id: SessionId,
+    range: TextRange,
+    scroll: usize,
+    json: bool,
+) -> Result<()> {
+    let request = if range.all || range.lines.is_some() {
+        Request::SessionBuffer {
+            id,
+            lines: range.lines,
+        }
+    } else {
+        Request::SessionText {
+            id,
+            scroll_offset: scroll,
+        }
+    };
+    let Response::Text(text) = client.request(request)? else {
+        bail!("expected terminal text");
+    };
+    if json {
+        output_json(&text)?;
+    } else {
+        println!("{text}");
     }
     Ok(())
 }

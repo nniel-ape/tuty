@@ -41,6 +41,7 @@ enum Operation {
     Directory,
     CloseState,
     Text(usize),
+    Buffer(Option<std::num::NonZeroUsize>),
     CursorColumn,
     Screen(Option<u64>, usize),
     Copy(u64, usize, usize, usize),
@@ -484,15 +485,33 @@ impl Session {
     pub fn text(&self, offset: usize) -> Result<String, ErrorCode> {
         match self.call(Operation::Text(offset)) {
             Ok(Reply::Text(text)) => Ok(text),
-            _ => self
-                .finished()
-                .map(|screen| {
-                    screen_text(&screen, 0, screen.cells.len().saturating_sub(1))
-                        .trim_end_matches('\n')
-                        .to_owned()
-                })
-                .map_err(|_| ErrorCode::SessionUnavailable),
+            _ => self.archived_text(),
         }
+    }
+
+    pub fn buffer_text(&self, lines: Option<std::num::NonZeroUsize>) -> Result<String, ErrorCode> {
+        match self.call(Operation::Buffer(lines)) {
+            Ok(Reply::Text(text)) => Ok(text),
+            Ok(Reply::Error(error)) => Err(error),
+            _ => self.archived_text().map(|mut text| {
+                if let Some(lines) = lines
+                    && let Some((index, _)) = text.rmatch_indices('\n').nth(lines.get() - 1)
+                {
+                    text.drain(..=index);
+                }
+                text
+            }),
+        }
+    }
+
+    fn archived_text(&self) -> Result<String, ErrorCode> {
+        self.finished()
+            .map(|screen| {
+                screen_text(&screen, 0, screen.cells.len().saturating_sub(1))
+                    .trim_end_matches('\n')
+                    .to_owned()
+            })
+            .map_err(|_| ErrorCode::SessionUnavailable)
     }
 
     /// Read the PTY's cursor without attaching or transferring its viewport.

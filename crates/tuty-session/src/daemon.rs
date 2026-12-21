@@ -85,6 +85,9 @@ pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
                 .map_or_else(Reply::Error, Reply::Directory),
             Operation::CloseState => Reply::CloseState(session.close_state()),
             Operation::Text(offset) => Reply::Text(session.text(offset)),
+            Operation::Buffer(lines) => session
+                .buffer_text(lines)
+                .map_or_else(Reply::Error, Reply::Text),
             Operation::CursorColumn => Reply::CursorColumn(session.cursor_column()),
             Operation::Screen(revision, offset) => Reply::Screen(session.screen(revision, offset)),
             Operation::Copy(revision, offset, start, end) => session

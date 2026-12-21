@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use automation::{EventOptions, HookOperation, MessageOperation};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
-use session::{RecentOperation, SessionOperation};
+use session::{QuickOperation, RecentOperation, SessionOperation};
 use std::{path::PathBuf, time::Duration};
 use tuty_client::Client;
 use tuty_protocol::{
@@ -60,6 +60,10 @@ enum Operation {
     Session {
         #[command(subcommand)]
         command: SessionOperation,
+    },
+    Quick {
+        #[command(subcommand)]
+        command: QuickOperation,
     },
     Recent {
         #[command(subcommand)]
@@ -400,6 +404,7 @@ fn main() -> Result<()> {
             )?;
         }
         Operation::Terminal { command } => terminal(&mut client, command, json)?,
+        Operation::Quick { command } => session::quick(&mut client, command, json)?,
         Operation::Surface {
             command: SurfaceOperation::Cursor { target, pane_id },
         } => {

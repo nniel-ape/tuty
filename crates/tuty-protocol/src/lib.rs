@@ -454,6 +454,10 @@ pub enum Request {
         id: SessionId,
         scroll_offset: usize,
     },
+    SessionBuffer {
+        id: SessionId,
+        lines: Option<std::num::NonZeroUsize>,
+    },
     SurfaceCursor {
         target: SurfaceTarget,
     },
@@ -571,6 +575,7 @@ pub enum ErrorCode {
     Exited,
     QueueFull,
     StaleScreen,
+    OutputTooLarge,
     Internal,
 }
 impl Response {

@@ -700,6 +700,9 @@ args = [{json.dumps(str(removed_hook_marker))}]
             return batch if any(event["kind"] == "exited" and event["session"] == id for event in batch["events"]) else None
         assert cli("session", "wait", "--id", id, "--exit", "--timeout", "2") == "7"
         batch = until(recorded_exit)
+        archived = cli("session", "text", id, json_result=True)
+        assert cli("session", "text", id, "--all", json_result=True) == archived
+        assert cli("session", "text", id, "--lines", "1", json_result=True) == archived.split("\n")[-1]
         assert any(event["kind"] == "message" and event["id"] == found["id"] and
                    event["session"] == id and event["from"] == peer for event in batch["events"])
         assert payload not in json.dumps(batch)
