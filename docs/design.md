@@ -64,6 +64,14 @@ Panel item preferences are stored by registration key under `extension_bar.prefe
 
 Click Editor to open its working view. Click Git to inspect the branch and approximate count of changed paths in a popover. **Open Git** reveals the working view and its full status. Escape or an outside click dismisses the popover. The command palette and tool shortcuts remain available with the bar hidden. The Extension Bar uses compact display before moving items into overflow. The Title Bar places pinned items in their own group and shares an overflow menu between pinned items and system actions. **Settings → Interface** controls the visibility and order of the system actions.
 
+## Signature themes
+
+Startup and **Reset to Defaults** select **Tuty Dark**, with a near-black interface (`#0A0A0A`) and a black terminal. **Tuty Porcelain** uses warm `#FFF8EE` for both backgrounds. **Tuty Aubergine** uses deep plum `#410B35` for both. **System** follows the saved light and dark choices. Missing or mismatched interface themes fall back to Porcelain for light mode and Dark for dark mode.
+
+Tangerine (`#FF621F`) marks primary actions and focus. Primary labels stay black on Soft Orange (`#FF854D`) hover. Dark themes use Soft Orange links. Porcelain uses dark link text with an orange underline on Command-hover in the terminal. Selection uses Muted Plum (`#35172D`) on Dark, lighter plum on Aubergine and a pale plum tint on Porcelain. Normal and muted text, links, primary labels and default terminal text target at least 4.5:1 contrast.
+
+**Terminal → Colors → Inherit** follows interface changes in open shells. A separate terminal palette stays fixed across interface changes. Programs keep explicit RGB colors.
+
 ## Theme files
 
 At launch Tuty reads [Zed theme families](https://zed.dev/docs/extensions/themes) from JSON files (including comments and trailing commas) directly inside the following folders.

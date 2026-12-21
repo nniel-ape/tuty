@@ -22,6 +22,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 use storage::{Edit, Writer, load};
 use themes::Catalog;
 
+pub(crate) const SOFT_ORANGE: u32 = 0xff854d;
 const SYSTEM_FONT: &str = "System Default";
 const TERMINAL_FONT: &str = "Menlo";
 const MIN_SIZE: u16 = 10;
@@ -74,8 +75,8 @@ preferences!(General {
 });
 preferences!(Style {
     theme: ColorMode = ColorMode::Dark,
-    light: String = "Tuty Light".into(),
-    dark: String = "Tuty Dark".into(),
+    light: String = themes::LIGHT.into(),
+    dark: String = themes::DARK.into(),
     interface_font: String = SYSTEM_FONT.into(),
     interface_size: u16 = 15,
     sidebar_size: u16 = 13,
@@ -471,14 +472,17 @@ pub(super) fn apply_theme(window: &mut Window, cx: &mut App) {
     apply(&appearance, window, cx);
 }
 
-fn apply(appearance: &Appearance, window: &mut Window, cx: &mut App) {
+fn resolve_theme(
+    appearance: &Appearance,
+    system: ThemeMode,
+    catalog: &Catalog,
+) -> (ThemeMode, themes::Ui, TerminalColors) {
     let mode = match appearance.appearance.theme {
-        ColorMode::System => ThemeMode::from(window.appearance()),
+        ColorMode::System => system,
         ColorMode::Light => ThemeMode::Light,
         ColorMode::Dark => ThemeMode::Dark,
     };
-    Theme::change(mode, None, cx);
-    let catalog = cx.global::<Catalog>();
+
     let chosen = if mode.is_dark() {
         &appearance.appearance.dark
     } else {
@@ -493,7 +497,16 @@ fn apply(appearance: &Appearance, window: &mut Window, cx: &mut App) {
         .unwrap_or(selected)
         .colors
         .clone();
-    let ui = selected.ui;
+    (mode, selected.ui, palette)
+}
+
+fn apply(appearance: &Appearance, window: &mut Window, cx: &mut App) {
+    let (mode, ui, palette) = resolve_theme(
+        appearance,
+        ThemeMode::from(window.appearance()),
+        cx.global::<Catalog>(),
+    );
+    Theme::change(mode, None, cx);
     cx.set_global(palette);
     Theme::update(cx, |theme| {
         ui.apply(theme);
@@ -977,7 +990,12 @@ impl Panel {
                     .caption()
                     .flex_1()
                     .cursor_pointer()
-                    .hover(|style| style.text_color(cx.theme().primary))
+                    .hover(|style| {
+                        style
+                            .text_color(cx.theme().link)
+                            .underline()
+                            .text_decoration_color(rgb(SOFT_ORANGE))
+                    })
                     .on_click(move |_, w, cx| click(!checked, w, cx)),
             )
             .child(
@@ -1664,8 +1682,21 @@ fn prompt_terminate<V: 'static>(
 }
 
 #[cfg(test)]
+pub(crate) fn change_for_test(
+    window: &mut Window,
+    cx: &mut App,
+    edit: impl FnOnce(&mut Appearance),
+) {
+    cx.global::<Settings>()
+        .0
+        .clone()
+        .update(cx, |store, cx| store.change(window, cx, edit));
+}
+
+#[cfg(test)]
 mod tests {
-    use super::symbol_font;
+    use super::{Appearance, Catalog, ColorMode, Panel, ThemeMode, resolve_theme, symbol_font};
+    use gpui_kit::TestAppContext;
 
     #[test]
     fn icon_fallback_prefers_fixed_width_symbols_and_is_optional() {
@@ -1678,5 +1709,40 @@ mod tests {
         names.push("Symbols Nerd Font Mono".into());
         names.reverse();
         assert_eq!(symbol_font(&names), Some("Symbols Nerd Font Mono"));
+    }
+    #[gpui_kit::test]
+    fn signature_theme_choices_defaults_and_fallback(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let catalog = Catalog::builtin();
+            assert_eq!(catalog.0.len(), 3);
+            cx.set_global(catalog);
+            let names = |i| {
+                Panel::theme_names(i, cx)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(names(0), ["Tuty Dark", "Tuty Aubergine"]);
+            assert_eq!(names(1), ["Tuty Porcelain"]);
+            assert_eq!(
+                names(2),
+                ["Inherit", "Tuty Dark", "Tuty Porcelain", "Tuty Aubergine"]
+            );
+            let catalog = cx.global::<Catalog>();
+            let mut a = Appearance::default();
+            assert!(a.appearance.theme == ColorMode::Dark);
+            assert_eq!(a.appearance.dark, "Tuty Dark");
+            assert_eq!(a.appearance.light, "Tuty Porcelain");
+            assert_eq!(a.terminal.theme, "Inherit");
+            a.appearance.dark = "missing".into();
+            a.appearance.light = "Tuty Dark".into();
+            a.terminal.theme = "missing".into();
+            assert_eq!(resolve_theme(&a, ThemeMode::Light, catalog).2.background, 0);
+            a.appearance.theme = ColorMode::Light;
+            assert_eq!(
+                resolve_theme(&a, ThemeMode::Dark, catalog).2.background,
+                0xfff8ee
+            );
+        });
     }
 }
