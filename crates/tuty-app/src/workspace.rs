@@ -7,7 +7,9 @@ pub(crate) mod contributions;
 mod custom;
 mod dashboard;
 mod extensions;
-pub(crate) use extensions::{registered_bar_items, registered_extensions};
+pub(crate) use extensions::{
+    registered_bar_items, registered_extensions, registered_project_extensions,
+};
 mod menus;
 mod palette;
 mod project_settings;

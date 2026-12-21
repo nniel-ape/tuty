@@ -7802,6 +7802,7 @@ dependencies = [
  "tuty-git",
  "tuty-protocol",
  "tuty-terminal",
+ "tuty-usage-limits",
  "tuty-workspace",
 ]
 
@@ -7906,6 +7907,18 @@ dependencies = [
  "serde_json",
  "terminput",
  "tuty-protocol",
+]
+
+[[package]]
+name = "tuty-usage-limits"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tuty-extension",
 ]
 
 [[package]]

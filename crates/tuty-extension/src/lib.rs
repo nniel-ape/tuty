@@ -60,6 +60,7 @@ pub struct BarStatus {
     pub text: String,
     pub detail: String,
     pub badge: Option<usize>,
+    pub badge_text: Option<String>,
     pub approximate: bool,
     /// Intrinsic activity, including for items without a work surface. The
     /// host also treats the item's focused work surface as active.
@@ -88,7 +89,7 @@ pub struct BarWorkspaceState {
     pub root: PathBuf,
     pub drafts: Vec<PathBuf>,
 }
-pub type BarStatusReader = Box<dyn Fn(Option<PathBuf>, &App) -> Task<BarStatus>>;
+pub type BarStatusReader = Box<dyn Fn(Option<PathBuf>, &mut App) -> Task<BarStatus>>;
 
 /// Stable presentation metadata. The host owns placement and visibility.
 pub struct BarItem {
@@ -100,6 +101,8 @@ pub struct BarItem {
     pub command: Option<&'static str>,
     pub indicator: bool,
     pub custom: Option<fn(&BarStatus) -> AnyElement>,
+    /// Allow background reads when the item is configured as an icon.
+    pub read_status_in_icon_mode: bool,
     pub read_status: Option<fn() -> Option<BarStatusReader>>,
 }
 

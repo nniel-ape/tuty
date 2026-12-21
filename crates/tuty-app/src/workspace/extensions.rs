@@ -56,6 +56,18 @@ pub(crate) fn registered_extensions() -> impl Iterator<Item = (&'static str, &'s
         .map(|extension| (extension.key, extension.title))
         .chain(super::contributions::registrations().map(|entry| (entry.key, entry.title)))
 }
+pub(crate) fn registered_project_extensions() -> impl Iterator<Item = (&'static str, &'static str)>
+{
+    EXTENSIONS
+        .iter()
+        .map(|extension| (extension.key, extension.title))
+        .chain(
+            super::contributions::registrations()
+                .filter(|entry| entry.project_scoped())
+                .map(|entry| (entry.key, entry.title)),
+        )
+}
+
 pub(crate) fn registered_bar_items()
 -> impl Iterator<Item = (&'static str, &'static tuty_extension::BarItem)> {
     EXTENSIONS

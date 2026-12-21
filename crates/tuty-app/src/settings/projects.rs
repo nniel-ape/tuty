@@ -253,14 +253,17 @@ impl ProjectConfig {
         {
             return Err("Each extension bar item can appear in one group.".into());
         }
-        let known = |id: &str| crate::workspace::registered_extensions().any(|(key, _)| key == id);
-        if self.extensions.tools.keys().any(|id| !known(id))
+        let has_bar_item =
+            |id: &str| crate::workspace::registered_bar_items().any(|(owner, _)| owner == id);
+        let project_scoped =
+            |id: &str| crate::workspace::registered_project_extensions().any(|(key, _)| key == id);
+        if self.extensions.tools.keys().any(|id| !has_bar_item(id))
             || self
                 .extensions
                 .enabled
                 .iter()
                 .flatten()
-                .any(|id| !known(id))
+                .any(|id| !project_scoped(id))
         {
             return Err("Unknown project extension.".into());
         }
@@ -345,7 +348,7 @@ pub(super) fn project_controls(
         .cloned()
         .unwrap_or_default();
     let root = root.to_owned();
-    let editors = crate::workspace::registered_extensions().map(|(id, title)| {
+    let editors = crate::workspace::registered_project_extensions().map(|(id, title)| {
         let value = personal.enabled.get(id).copied();
         let root = root.clone();
         let controls = [
@@ -480,11 +483,36 @@ pub(super) fn project_controls(
 
 #[cfg(test)]
 mod tests {
+    use super::super::extension_bar::{ItemDisplay, ItemVisibility};
     use super::{
         Appearance, BarPosition, ExtensionItem, ItemLocation, Loaded, PersonalOverride,
         ScratchScope, bar, enabled, refresh, scratch_scope,
     };
     use std::fs;
+
+    #[test]
+    fn projects_can_style_application_items_but_cannot_enable_them() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        fs::create_dir(path.join(".tuty")).unwrap();
+        let file = path.join(".tuty/config.toml");
+        fs::write(
+            &file,
+            "[extensions.usage-limits]\ndisplay = \"text\"\nvisibility = \"attention\"",
+        )
+        .unwrap();
+        let loaded = refresh(&path, Loaded::default());
+        assert_eq!(loaded.error, None);
+        let item = ExtensionItem::all()
+            .find(|item| item.key() == "usage-limits")
+            .unwrap();
+        let preference = bar(&Appearance::default(), &path, loaded.config.as_ref()).item(item);
+        assert_eq!(preference.display, ItemDisplay::Text);
+        assert_eq!(preference.visibility, ItemVisibility::Attention);
+
+        fs::write(&file, "[extensions]\nenabled = [\"usage-limits\"]").unwrap();
+        assert!(refresh(&path, loaded).error.is_some());
+    }
 
     #[test]
     fn project_preferences_are_declarative_layered_and_retain_the_last_valid_config() {

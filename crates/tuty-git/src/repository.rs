@@ -213,6 +213,7 @@ pub(super) async fn bar_status(project: &Path) -> Result<tuty_extension::BarStat
             "{branch} · {ahead} ahead · {behind} behind · about {count} changed {paths}"
         ),
         badge: (count > 0).then_some(count),
+        badge_text: None,
         approximate: true,
         active: false,
         relevant: true,

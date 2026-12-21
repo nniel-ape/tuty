@@ -90,6 +90,7 @@ impl ExtensionItem {
     pub const Editor: Self = Self("editor");
     #[allow(non_upper_case_globals)]
     pub const Git: Self = Self("git");
+    const USAGE_LIMITS: Self = Self("usage-limits");
 
     pub fn all() -> impl Iterator<Item = Self> {
         crate::workspace::registered_bar_items().map(|(_, item)| Self(item.id))
@@ -130,6 +131,19 @@ impl ExtensionItem {
         DISPLAYS
             .into_iter()
             .filter(|(mode, _)| self.supports(*mode))
+            .collect()
+    }
+
+    fn supports_visibility(self, display: ItemDisplay, visibility: ItemVisibility) -> bool {
+        self != Self::USAGE_LIMITS
+            || !matches!(visibility, ItemVisibility::Active)
+                && (visibility != ItemVisibility::Attention || display != ItemDisplay::Icon)
+    }
+
+    pub fn visibilities(self, display: ItemDisplay) -> Vec<(ItemVisibility, &'static str)> {
+        VISIBILITY
+            .into_iter()
+            .filter(|(mode, _)| self.supports_visibility(display, *mode))
             .collect()
     }
 
@@ -188,10 +202,15 @@ impl ExtensionBar {
     }
 
     pub fn item(&self, item: ExtensionItem) -> ItemPreference {
-        self.preferences
+        let mut preference = self
+            .preferences
             .get(&item)
             .copied()
-            .unwrap_or_else(|| item.preference())
+            .unwrap_or_else(|| item.preference());
+        if !item.supports_visibility(preference.display, preference.visibility) {
+            preference.visibility = ItemVisibility::Always;
+        }
+        preference
     }
 
     pub fn item_mut(&mut self, item: ExtensionItem) -> &mut ItemPreference {
@@ -253,7 +272,7 @@ pub(crate) const DISPLAYS: [(ItemDisplay, &str); 6] = [
     (ItemDisplay::Custom, "Custom"),
 ];
 
-pub(crate) const VISIBILITY: [(ItemVisibility, &str); 5] = [
+const VISIBILITY: [(ItemVisibility, &str); 5] = [
     (ItemVisibility::Always, "Always"),
     (ItemVisibility::Active, "When Active"),
     (ItemVisibility::Relevant, "When Relevant"),
@@ -444,7 +463,7 @@ fn item_controls(
         ))
         .child(choices(
             item.key(),
-            &VISIBILITY,
+            &item.visibilities(preference.display),
             preference.visibility,
             move |a, visibility| a.extension_bar.item_mut(item).visibility = visibility,
             cx,
@@ -462,5 +481,39 @@ impl Render for DragItem {
             .shadow_md()
             .bg(cx.theme().popover)
             .child(self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExtensionBar, ExtensionItem, ItemDisplay, ItemVisibility};
+
+    #[test]
+    fn usage_limits_visibility_matches_the_selected_display() {
+        let item = ExtensionItem::USAGE_LIMITS;
+        let mut bar = ExtensionBar::default();
+        bar.item_mut(item).visibility = ItemVisibility::Attention;
+        assert_eq!(bar.item(item).visibility, ItemVisibility::Always);
+        assert!(
+            !item
+                .visibilities(ItemDisplay::Icon)
+                .iter()
+                .any(|(visibility, _)| {
+                    matches!(
+                        visibility,
+                        ItemVisibility::Active | ItemVisibility::Attention
+                    )
+                })
+        );
+
+        bar.item_mut(item).display = ItemDisplay::Text;
+        assert_eq!(bar.item(item).visibility, ItemVisibility::Attention);
+        bar.item_mut(item).visibility = ItemVisibility::Active;
+        assert_eq!(bar.item(item).visibility, ItemVisibility::Always);
+        assert!(
+            item.visibilities(ItemDisplay::Text)
+                .iter()
+                .any(|(visibility, _)| { *visibility == ItemVisibility::Attention })
+        );
     }
 }

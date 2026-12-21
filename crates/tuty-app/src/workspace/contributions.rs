@@ -45,7 +45,6 @@ pub(super) struct Registration {
 }
 
 impl Registration {
-    #[allow(dead_code)] // The production feature set currently contains only workspace tools.
     const fn of<T: Contribution>() -> Self {
         Self {
             key: T::KEY,
@@ -59,7 +58,16 @@ impl Registration {
     }
 }
 
-const CONTRIBUTIONS: &[Registration] = &[];
+const CONTRIBUTIONS: &[Registration] = &[Registration::of::<tuty_usage_limits::UsageLimits>()];
+
+impl Registration {
+    pub(super) fn project_scoped(&self) -> bool {
+        matches!(
+            self.scope,
+            ContributionScope::Workspace | ContributionScope::Tab
+        )
+    }
+}
 
 pub(super) fn registrations() -> impl Iterator<Item = &'static Registration> {
     CONTRIBUTIONS.iter()
@@ -93,6 +101,9 @@ pub(crate) fn start(
     }
     let instances = SharedContributions::with_application(registrations(), enabled, cx);
     cx.set_global(instances);
+    if !registrations().any(Registration::project_scoped) {
+        return;
+    }
     cx.spawn(async move |cx| {
         let executor = cx.background_executor().clone();
         let mut client = None;
@@ -387,6 +398,7 @@ mod tests {
                 command: None,
                 indicator: false,
                 custom: None,
+                read_status_in_icon_mode: false,
                 read_status: None,
             },
             BarItem {
@@ -398,6 +410,7 @@ mod tests {
                 command: None,
                 indicator: false,
                 custom: None,
+                read_status_in_icon_mode: false,
                 read_status: None,
             },
         ];

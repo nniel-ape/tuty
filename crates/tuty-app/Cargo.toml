@@ -22,6 +22,7 @@ tuty-client.workspace = true
 tuty-editor.workspace = true
 tuty-extension.workspace = true
 tuty-git.workspace = true
+tuty-usage-limits.workspace = true
 tuty-protocol.workspace = true
 tuty-workspace.workspace = true
 

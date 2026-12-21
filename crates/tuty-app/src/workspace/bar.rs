@@ -4,7 +4,6 @@ use crate::settings::{
     self,
     extension_bar::{
         BarPosition, ExtensionItem, ItemDisplay, ItemLocation, ItemVisibility, LOCATIONS,
-        VISIBILITY,
     },
 };
 use gpui_kit::{
@@ -61,6 +60,22 @@ pub(super) struct Bar {
     dragging: Option<BarDrag>,
 }
 
+impl Bar {
+    fn close_item_popover(&mut self, item: ExtensionItem) -> bool {
+        let targets_item = self.popover.is_some_and(|(_, trigger)| match trigger {
+            PopoverTrigger::Item(open) => open == item,
+            PopoverTrigger::TitleOverflow | PopoverTrigger::BarOverflow => {
+                self.overflow_item == Some(item)
+            }
+        });
+        if targets_item {
+            self.popover = None;
+            self.overflow_item = None;
+        }
+        targets_item
+    }
+}
+
 pub(super) struct TitleControl {
     pub id: &'static str,
     pub label: &'static str,
@@ -104,7 +119,11 @@ impl WorkspaceView {
                         let shown = preference.location == ItemLocation::TitleBar
                             || (host.effective_bar(cx).position != BarPosition::Hidden
                                 && preference.location != ItemLocation::Hidden);
+                        let registration = item.registration().1;
+                        let reads_status = preference.display != ItemDisplay::Icon
+                            || registration.read_status_in_icon_mode;
                         (shown
+                            && reads_status
                             && preference.visibility != ItemVisibility::Hidden
                             && host.bar_item_enabled(item, cx))
                         .then(|| {
@@ -120,12 +139,18 @@ impl WorkspaceView {
                         Ok(Some((origin, read))) => {
                             let status = read.await;
                             if view
-                                .update_in(cx, |host, _, cx| {
+                                .update_in(cx, |host, window, cx| {
                                     if host.bar_item_origin(item) == origin
                                         && host.bar.statuses.get(&item)
                                             != Some(&(origin, status.clone()))
                                     {
                                         host.bar.statuses.insert(item, (origin, status));
+                                        if host.item_status(item, cx).is_none()
+                                            && host.bar.close_item_popover(item)
+                                            && !settings::is_open(window, cx)
+                                        {
+                                            host.restore_focus(window, cx);
+                                        }
                                         cx.notify();
                                     }
                                 })
@@ -232,7 +257,11 @@ impl WorkspaceView {
             })
         });
         let focused = instance.is_some_and(|id| Some(id) == self.presented_focus());
-        let status = if item.registration().1.read_status.is_some() {
+        let preference = self.effective_bar(cx).item(item);
+        let registration = item.registration().1;
+        let status = if registration.read_status.is_some()
+            && (preference.display != ItemDisplay::Icon || registration.read_status_in_icon_mode)
+        {
             self.bar
                 .statuses
                 .get(&item)
@@ -251,7 +280,6 @@ impl WorkspaceView {
                     ..Default::default()
                 })
         };
-        let preference = self.effective_bar(cx).item(item);
         visible_status(status, preference.visibility, focused)
     }
 
@@ -311,13 +339,15 @@ impl WorkspaceView {
             .custom
             .filter(|_| display == ItemDisplay::Custom)
             .map(|render| render(&status));
-        let badge = status.badge.map_or(String::new(), |n| {
-            let count = if n > 99 { "99+".into() } else { n.to_string() };
-            if status.approximate {
-                format!("~{count}")
-            } else {
-                count
-            }
+        let badge = status.badge_text.clone().unwrap_or_else(|| {
+            status.badge.map_or(String::new(), |n| {
+                let count = if n > 99 { "99+".into() } else { n.to_string() };
+                if status.approximate {
+                    format!("~{count}")
+                } else {
+                    count
+                }
+            })
         });
         let button = Button::new(format!("extension-bar-{}", item.key()))
             .ghost()
@@ -325,7 +355,7 @@ impl WorkspaceView {
             .selected(active)
             .when(compact, |button| button.w(px(32.)))
             .accessibility_label(label.clone())
-            .tooltip(label)
+            .tooltip(label.clone())
             .child(
                 div()
                     .relative()
@@ -351,23 +381,28 @@ impl WorkspaceView {
                         }),
                     )
                     .children((display == ItemDisplay::Indicator).then(|| {
-                        let percent = status.progress.unwrap_or_default().min(100);
+                        let percent = status.progress.map(|value| value.min(100));
                         div()
                             .id(format!("bar-progress-{}", item.key()))
                             .test_support()
                             .role(Role::Status)
-                            .aria_label(format!("{} {percent}%", item.label()))
+                            .aria_label(match percent {
+                                Some(value) if status.detail.is_empty() => {
+                                    format!("{} {value}%", item.label())
+                                }
+                                _ => label.clone(),
+                            })
                             .w(px(32.))
                             .h(px(4.))
                             .rounded_full()
                             .bg(cx.theme().border)
-                            .child(
+                            .children(percent.map(|value| {
                                 div()
-                                    .w(px(32. * f32::from(percent) / 100.))
+                                    .w(px(32. * f32::from(value) / 100.))
                                     .h_full()
                                     .rounded_full()
-                                    .bg(cx.theme().primary),
-                            )
+                                    .bg(cx.theme().primary)
+                            }))
                     }))
                     .children(custom.map(|element| {
                         div()
@@ -378,7 +413,11 @@ impl WorkspaceView {
                     }))
                     .children((display == ItemDisplay::Badge && !compact).then(|| {
                         div()
-                            .w(px(20.))
+                            .w(px(if status.badge_text.is_some() {
+                                30.
+                            } else {
+                                20.
+                            }))
                             .text_xs()
                             .text_center()
                             .child(badge.clone())
@@ -487,9 +526,9 @@ impl WorkspaceView {
                             })
                     })
                     .submenu("Visibility", window, cx, move |menu, _, _| {
-                        VISIBILITY
-                            .into_iter()
-                            .fold(menu, |menu, (visibility, label)| {
+                        item.visibilities(preference.display).into_iter().fold(
+                            menu,
+                            |menu, (visibility, label)| {
                                 let owner = visibility_owner.clone();
                                 menu.item(
                                     PopupMenuItem::new(label)
@@ -502,7 +541,8 @@ impl WorkspaceView {
                                             });
                                         }),
                                 )
-                            })
+                            },
+                        )
                     });
                 let owner = owner.clone();
                 menu.separator()
@@ -959,7 +999,29 @@ impl WorkspaceView {
 
 #[cfg(test)]
 mod tests {
-    use super::{ItemVisibility, visible_slots, visible_status};
+    use super::{
+        Bar, ExtensionItem, ItemVisibility, Origin, PopoverTrigger, visible_slots, visible_status,
+    };
+
+    #[test]
+    fn disappearing_item_clears_its_direct_and_overflow_popover_state() {
+        let item = ExtensionItem::Git;
+        for trigger in [
+            PopoverTrigger::Item(item),
+            PopoverTrigger::TitleOverflow,
+            PopoverTrigger::BarOverflow,
+        ] {
+            let mut bar = Bar {
+                popover: Some((Origin::default(), trigger)),
+                overflow_item: (!matches!(trigger, PopoverTrigger::Item(_))).then_some(item),
+                ..Bar::default()
+            };
+            assert!(!bar.close_item_popover(ExtensionItem::Editor));
+            assert!(bar.close_item_popover(item));
+            assert!(bar.popover.is_none());
+            assert!(bar.overflow_item.is_none());
+        }
+    }
     use gpui_kit::px;
     use tuty_extension::BarStatus;
 

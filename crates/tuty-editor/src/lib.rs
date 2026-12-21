@@ -222,6 +222,7 @@ impl Extension for Editor {
         command: None,
         indicator: false,
         custom: None,
+        read_status_in_icon_mode: false,
         read_status: None,
     }];
     const COMMANDS: &'static [Command] = &[

@@ -202,6 +202,7 @@ impl Extension for Git {
         command: None,
         indicator: false,
         custom: None,
+        read_status_in_icon_mode: true,
         read_status: Some(bar_status_reader),
     }];
     const COMMANDS: &'static [Command] = &[
