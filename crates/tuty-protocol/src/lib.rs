@@ -476,6 +476,8 @@ pub enum Request {
     },
     ReadMessages {
         id: SessionId,
+        #[serde(default)]
+        acknowledge: bool,
     },
     AcknowledgeMessages {
         id: SessionId,

@@ -38,7 +38,19 @@ impl Mailboxes {
                 .cloned()
                 .collect(),
             remaining: inbox.map_or(0, |inbox| inbox.messages.len().saturating_sub(BATCH_SIZE)),
+            acked: None,
         }
+    }
+
+    pub(crate) fn take(&mut self, session: SessionId) -> MessageBatch {
+        let mut batch = self.read(session);
+        let ids = batch
+            .messages
+            .iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>();
+        batch.acked = Some(self.acknowledge(session, &ids));
+        batch
     }
 
     pub(crate) fn acknowledge(&mut self, session: SessionId, ids: &[MessageId]) -> Vec<MessageId> {
@@ -62,8 +74,12 @@ impl Mailboxes {
         removed
     }
 
-    pub(crate) fn remove(&mut self, session: SessionId) {
-        self.0.remove(&session);
+    pub(crate) fn pending(&self, session: SessionId) -> Option<usize> {
+        self.0.get(&session).map(|inbox| inbox.messages.len())
+    }
+
+    pub(crate) fn remove(&mut self, session: SessionId) -> bool {
+        self.0.remove(&session).is_some()
     }
 }
 

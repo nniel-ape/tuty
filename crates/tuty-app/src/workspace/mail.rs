@@ -156,7 +156,10 @@ impl Mailbox {
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let request = match self.content {
             Content::Compose(_) => Request::List,
-            Content::Inbox(_) => Request::ReadMessages { id: self.owner },
+            Content::Inbox(_) => Request::ReadMessages {
+                id: self.owner,
+                acknowledge: false,
+            },
         };
         self.exchange(request, window, cx);
     }
@@ -273,6 +276,7 @@ impl Mailbox {
                 Response::Messages(MessageBatch {
                     messages,
                     remaining,
+                    ..
                 }),
             ) => {
                 inbox.messages = messages;

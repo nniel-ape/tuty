@@ -499,6 +499,42 @@ def close_after_losing_helper(root, socket, workspace, finish, cli):
     return session, heartbeat
 
 
+def check_agent_mail(root, socket, cli, sender):
+    projects = []
+    for name in ("Agent inbox A", "Agent inbox B"):
+        path = root / name
+        path.mkdir()
+        workspace = cli("workspace", "new", str(path), json_result=True)
+        shell = cli("session", "new", "--workspace", workspace, "--no-select", json_result=True)
+        projects.append((workspace, shell["session"]["id"], shell["surface"]))
+    (workspace, first, surface), (_, second, _) = projects
+    before = cli("tree", json_result=True)
+    delivery = cli("msg", "send", "--all", "--as", sender, "Agent broadcast", json_result=True)
+    assert {first, second} <= set(delivery["queued"]) and sender not in delivery["queued"], delivery
+    local = cli("msg", "send", "--all", "--workspace", workspace, "--as", sender,
+                "Only project A", json_result=True)
+    assert local["queued"] == [first], local
+    wire = Wire(socket)
+    try:
+        response = wire.request("tree", {"revision": before["tree"]["revision"],
+                                         "activity_revision": before["activity_revision"]})["value"]
+    finally:
+        wire.close()
+    assert response["tree"]["revision"] == before["tree"]["revision"]
+    assert next(item["pending_messages"] for item in response["surfaces"] if item["id"] == surface) == 2
+    command = [BIN / "tuty", "--socket", socket, "--json", "msg", "read", "--as", first, "--ack"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as a, \
+            subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as b:
+        batches = [json.loads(process.communicate(timeout=5)[0]) for process in (a, b)]
+        assert a.returncode == b.returncode == 0
+    assert sorted(len(batch["messages"]) for batch in batches) == [0, 2], batches
+    assert next(batch["acked"] for batch in batches if batch["messages"]) == [delivery["id"], local["id"]]
+    assert cli("msg", "read", "--as", second, "--ack", json_result=True)["acked"] == [delivery["id"]]
+    after = cli("tree", json_result=True)
+    assert after["activity_revision"] > response["activity_revision"]
+    assert "pending_messages" not in next(item for item in after["surfaces"] if item["id"] == surface)
+
+
 def main():
     root = Path(tempfile.mkdtemp(prefix="tuty-automation-", dir="/tmp"))
     root.chmod(0o700)
@@ -813,6 +849,7 @@ args = [{json.dumps(str(removed_hook_marker))}]
         restarted_events = until(post_restart_exit)
         assert [event["kind"] for event in restarted_events] == ["activity", "exited"], restarted_events
         assert all(event["workspace"] == destination for event in restarted_events), restarted_events
+        check_agent_mail(root, socket, cli, peer)
         print(json.dumps({"passed": True, "artifacts": str(root), "events": batch["cursor"],
                           "moved_session": id, "exit_code": 7}, indent=2))
     finally:

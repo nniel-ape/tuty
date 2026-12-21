@@ -66,7 +66,9 @@ impl Registry {
             if matches!(status, Status::Running) {
                 true
             } else {
-                self.mailboxes.remove(*id);
+                if self.mailboxes.remove(*id) {
+                    self.automation.activity_revision += 1;
+                }
                 self.automation.clear_activity(*id);
                 self.automation
                     .publish(event_target(layout, session), EventKind::Exited { status });
@@ -96,6 +98,12 @@ impl Registry {
         }
         let targets = match target {
             MessageTarget::Sessions { ids } => ids,
+            MessageTarget::All => self
+                .running
+                .iter()
+                .copied()
+                .filter(|id| Some(*id) != from && self.live_session(*id).is_ok())
+                .collect(),
             MessageTarget::Workspace { id } => {
                 let workspace = layout
                     .tree
@@ -191,6 +199,9 @@ impl Registry {
                 Err(error) => delivery.rejected.push((to, error)),
             }
         }
+        if !delivery.queued.is_empty() {
+            self.automation.activity_revision += 1;
+        }
         Ok(delivery)
     }
 
@@ -214,6 +225,9 @@ impl Registry {
         layout.activity_revision = self.automation.activity_revision;
         layout.activity.clone_from(&self.automation.activity);
         layout.sidebar_reveal = self.sidebar_reveal;
+        for surface in &mut layout.surfaces {
+            surface.pending_messages = surface.session.and_then(|id| self.mailboxes.pending(id));
+        }
         Response::Layout(layout)
     }
 }
@@ -1491,10 +1505,18 @@ impl Connection {
                     let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                     Response::MessageDelivery(registry.send_message(&layout, from, target, body)?)
                 }
-                Request::ReadMessages { id } => {
-                    let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                Request::ReadMessages { id, acknowledge } => {
+                    let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                     registry.live_session(id).map_err(message_error)?;
-                    Response::Messages(registry.mailboxes.read(id))
+                    let batch = if acknowledge {
+                        registry.mailboxes.take(id)
+                    } else {
+                        registry.mailboxes.read(id)
+                    };
+                    if acknowledge && !batch.messages.is_empty() {
+                        registry.automation.activity_revision += 1;
+                    }
+                    Response::Messages(batch)
                 }
                 Request::AcknowledgeMessages { id, messages } => {
                     if messages.len() > 256 {
@@ -1502,7 +1524,11 @@ impl Connection {
                     }
                     let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                     registry.live_session(id).map_err(message_error)?;
-                    Response::AcknowledgedMessages(registry.mailboxes.acknowledge(id, &messages))
+                    let removed = registry.mailboxes.acknowledge(id, &messages);
+                    if !removed.is_empty() {
+                        registry.automation.activity_revision += 1;
+                    }
+                    Response::AcknowledgedMessages(removed)
                 }
                 Request::ObserveSession { id } => {
                     let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());

@@ -396,6 +396,7 @@ impl Model {
                     id,
                     directory: surface.directory.clone(),
                     extension: surface.extension.clone(),
+                    pending_messages: None,
                     session: surface.session,
                 })
                 .collect(),

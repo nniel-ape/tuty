@@ -25,8 +25,8 @@ Baseline: the 160 leaf commands in the installed AGTerm 0.47.2 CLI help. Existin
 | `keymap reload` | `tuty keymap reload` | Pending |
 | `keymap run` | `tuty run` | Existing partial equivalent |
 | `msg ack` | `tuty msg ack` | Available (see Automation for syntax) |
-| `msg read` | `tuty msg read` | Available (see Automation for syntax) |
-| `msg send` | `tuty msg send` | Available (see Automation for syntax) |
+| `msg read` | `tuty msg read` | Available with waiting and optional atomic acknowledgement |
+| `msg send` | `tuty msg send` | Available by session, split peer, workspace or all local sessions |
 | `notify` | `tuty session notify` | Existing partial equivalent |
 | `paste receive` | — | Remote transport or companion client |
 | `phone list` | — | Remote transport or companion client |

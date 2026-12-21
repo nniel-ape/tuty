@@ -1148,6 +1148,7 @@ mod tests {
                 id,
                 directory: root.path().into(),
                 session: None,
+                pending_messages: None,
                 extension: Some(Extension {
                     key: "editor".into(),
                     title: "Editor".into(),

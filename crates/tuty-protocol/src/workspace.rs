@@ -262,6 +262,8 @@ pub struct SurfaceInfo {
     /// Only terminals can be bound to a session, including after a restart.
     pub extension: Option<Extension>,
     pub session: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_messages: Option<usize>,
 }
 
 /// Build-time registration identity and a fallback title for headless clients.

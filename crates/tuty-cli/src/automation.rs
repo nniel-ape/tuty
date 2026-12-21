@@ -38,14 +38,17 @@ pub(super) enum HookOperation {
 #[derive(Subcommand)]
 pub(super) enum MessageOperation {
     /// Queue a message without writing to the destination terminal.
-    #[command(group(clap::ArgGroup::new("destination").required(true).args(["to", "workspace", "peer"])),
+    #[command(group(clap::ArgGroup::new("destination").required(true).multiple(true).args(["to", "workspace", "all", "peer"])),
         group(clap::ArgGroup::new("content").required(true).args(["text", "stdin"])))]
     Send {
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["workspace", "all", "peer"])]
         to: Vec<SessionId>,
         #[arg(long)]
         workspace: Option<WorkspaceId>,
+        /// Send to every other live session, or limit the broadcast with --workspace.
         #[arg(long)]
+        all: bool,
+        #[arg(long, conflicts_with_all = ["workspace", "all"])]
         peer: bool,
         #[arg(long = "as")]
         sender: Option<SessionId>,
@@ -57,6 +60,9 @@ pub(super) enum MessageOperation {
     Read {
         #[arg(long = "as")]
         id: Option<SessionId>,
+        /// Remove exactly the returned messages before printing them.
+        #[arg(long)]
+        ack: bool,
         #[arg(long)]
         wait: bool,
         #[arg(long, requires = "wait")]
@@ -118,6 +124,7 @@ pub(super) fn messages(client: &mut Client, action: MessageOperation, json: bool
         MessageOperation::Send {
             to,
             workspace,
+            all,
             peer,
             sender,
             text,
@@ -131,6 +138,8 @@ pub(super) fn messages(client: &mut Client, action: MessageOperation, json: bool
                 MessageTarget::Peer
             } else if let Some(id) = workspace {
                 MessageTarget::Workspace { id }
+            } else if all {
+                MessageTarget::All
             } else {
                 MessageTarget::Sessions { ids: to }
             };
@@ -155,10 +164,13 @@ pub(super) fn messages(client: &mut Client, action: MessageOperation, json: bool
                 bail!("one or more recipients rejected the message");
             }
         }
-        MessageOperation::Read { id, wait, .. } => {
+        MessageOperation::Read { id, ack, wait, .. } => {
             let id = session_id(id)?;
             let batch = loop {
-                let Response::Messages(batch) = client.request(Request::ReadMessages { id })?
+                let Response::Messages(batch) = client.request(Request::ReadMessages {
+                    id,
+                    acknowledge: ack,
+                })?
                 else {
                     bail!("expected mailbox contents");
                 };
@@ -167,6 +179,16 @@ pub(super) fn messages(client: &mut Client, action: MessageOperation, json: bool
                 }
                 std::thread::sleep(Duration::from_millis(100));
             };
+            if ack {
+                let ids = batch.messages.iter().map(|message| message.id);
+                anyhow::ensure!(
+                    batch
+                        .acked
+                        .as_ref()
+                        .is_some_and(|acked| acked.iter().copied().eq(ids)),
+                    "mailbox did not acknowledge the returned batch"
+                );
+            }
             if json {
                 output_json(&batch)?;
             } else {

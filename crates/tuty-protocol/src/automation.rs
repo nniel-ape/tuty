@@ -122,6 +122,7 @@ pub struct EventBatch {
 pub enum MessageTarget {
     Sessions { ids: Vec<SessionId> },
     Workspace { id: WorkspaceId },
+    All,
     Peer,
 }
 
@@ -137,6 +138,8 @@ pub struct Message {
 pub struct MessageBatch {
     pub messages: Vec<Message>,
     pub remaining: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked: Option<Vec<MessageId>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
