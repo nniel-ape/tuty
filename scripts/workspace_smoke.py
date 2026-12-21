@@ -400,9 +400,13 @@ def main():
             until(lambda: shown("appearance-settings"))
             window.command("click id:Appearance")
 
-        signature_theme("dark", "000000", "35172d")
+        assert shown("dock-auto")[0]["selected"]
+        for icon in ("dock-orange", "dock-plum", "dock-auto"):
+            window.command("click id:" + icon)
+            until(lambda: shown(icon)[0]["selected"])
+        signature_theme("dark", "000000", "262626")
         choose_dark("Tuty Aubergine")
-        signature_theme("aubergine", "410b35", "63234e")
+        signature_theme("aubergine", "1c181e", "352e39")
         window.command("click id:theme-light")
         signature_theme("porcelain", "fff8ee", "e1cdd4")
         window.command("click id:theme-dark")
