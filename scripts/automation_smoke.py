@@ -340,6 +340,21 @@ def check_undoable_close(workspace, destination, cli):
     assert "no longer undoable" in cli("session", "undo", "--target", expiring["undoID"], expect_error=True)
 
 
+def check_undo_order(root, cli):
+    project = root / "Undo order"
+    project.mkdir()
+    workspace = cli("workspace", "new", str(project), json_result=True)
+    a, b, c = [cli("session", "new", "--workspace", workspace, "--name", name, json_result=True)
+               for name in ("A", "B", "C")]
+    close = cli("session", "close", "--undoable", "--force", "--target", a["session"]["id"],
+                "--target", c["session"]["id"], json_result=True)
+    unrelated = [cli("session", "new", "--before", b["session"]["id"], "--no-select", "--name", name,
+                     json_result=True) for name in ("X", "Y", "Z")]
+    opened = cli("session", "undo", "--target", close["undoID"], json_result=True)
+    order = next(project["tabs"] for project in opened["tree"]["workspaces"] if project["id"] == workspace)
+    assert [tab["left"] for tab in order] == [tab["surface"] for tab in [*unrelated, a, b, c]], order
+
+
 def session_helper_pid(session):
     helper = int(subprocess.check_output(["/bin/ps", "-o", "ppid=", "-p", str(session["pid"])]))
     owner = subprocess.check_output(["/bin/ps", "-o", "comm=", "-p", str(helper)], text=True).strip()
@@ -646,6 +661,7 @@ args = [{json.dumps(str(removed_hook_marker))}]
         destination = check_tab_navigation(root, workspace, cli)
         check_batch_close(workspace, destination, cli)
         check_undoable_close(workspace, destination, cli)
+        check_undo_order(root, cli)
         check_close_pending(root, socket, workspace, cli)
         orphan, heartbeat = close_after_losing_helper(root, socket, workspace, finish_orphan, cli)
         detached = cli("session", "new", "--workspace", workspace, "--name", "Detach and restart", json_result=True)
@@ -659,6 +675,17 @@ args = [{json.dumps(str(removed_hook_marker))}]
         reopen = cli("session", "new", "--workspace", workspace, "--", "/bin/sleep", "60",
                      json_result=True)["session"]
         undo = cli("session", "close", "--target", reopen["id"], "--undoable", "--force", json_result=True)
+        shutdown_child = root / "finish-lost-undo"
+        lost = cli("session", "new", "--workspace", workspace, "--", "/usr/bin/python3", "-c",
+                   "import pathlib,sys,time\n"
+                   "while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.01)",
+                   str(shutdown_child), json_result=True)
+        lost_session = lost["session"]
+        lost_undo = cli("session", "close", "--target", lost_session["id"], "--undoable", "--force",
+                        json_result=True)
+        os.kill(session_helper_pid(lost_session), signal.SIGKILL)
+        shutdown_child.touch()
+        until(lambda: not process_exists(lost_session["pid"]))
 
         # Crash only the workspace owner. The detached PTY is still running.
         server.kill()
@@ -668,6 +695,11 @@ args = [{json.dumps(str(removed_hook_marker))}]
         assert any(surface["session"] == reopen["id"] for surface in restored["surfaces"])
         restored_info = next(item for item in cli("session", "list", json_result=True) if item["id"] == reopen["id"])
         assert restored_info["pid"] == reopen["pid"] and restored_info["status"]["state"] == "running"
+        dormant = cli("session", "undo", "--target", lost_undo["undoID"], json_result=True)
+        assert any(surface["id"] == lost["surface"] and surface["session"] is None
+                   for surface in dormant["surfaces"])
+        replacement = cli("terminal", "restore", "--surface", lost["surface"], json_result=True)
+        assert replacement["surface"] == lost["surface"] and replacement["session"]["id"] != lost_session["id"]
         assert orphan["id"] in json.loads((root / "layout.json").read_text())["pending_close"]
         retained = next(item for item in cli("session", "list", json_result=True) if item["id"] == orphan["id"])
         assert retained["pid"] == orphan["pid"] and retained["status"]["state"] == "failed", retained
