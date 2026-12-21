@@ -39,9 +39,9 @@ Baseline: the 160 leaf commands in the installed AGTerm 0.47.2 CLI help. Existin
 | `quick text` | `tuty quick text` | Pending |
 | `quick type` | `tuty quick type` | Pending |
 | `quick visibility` | `tuty quick visibility` | Pending |
-| `recent clear` | `tuty recent clear` | Pending |
-| `recent list` | `tuty recent list` | Pending |
-| `recent open` | `tuty recent open` | Pending |
+| `recent clear` | `tuty recent clear` | Available for the local history |
+| `recent list` | `tuty recent list` | Available for recently closed tabs and projects |
+| `recent open` | `tuty recent open` | Available by ID, unique prefix or most recent |
 | `remote list` | — | Remote transport or companion client |
 | `restore capture` | `tuty restore capture` | Pending |
 | `restore clear` | `tuty restore clear` | Pending |
