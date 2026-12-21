@@ -37,6 +37,8 @@ pub(super) struct RecentClose {
     item: RecentItem,
     project: Workspace,
     tab: Option<SavedTab>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tab_order: Vec<TabId>,
     undo: Option<UndoId>,
 }
 
@@ -237,7 +239,9 @@ impl Model {
         };
         let closed_at = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         for mut tab in tabs {
-            let project = empty_project(self.workspace(tab.workspace)?);
+            let workspace = self.workspace(tab.workspace)?;
+            let tab_order = workspace.tabs.iter().map(|tab| tab.id).collect();
+            let project = empty_project(workspace);
             let item = RecentItem {
                 id: RecentId::new(),
                 kind: RecentKind::Tab,
@@ -261,6 +265,7 @@ impl Model {
                     item,
                     project,
                     tab: Some(tab),
+                    tab_order,
                     undo,
                 },
             );
@@ -283,6 +288,7 @@ impl Model {
                         item,
                         project,
                         tab: None,
+                        tab_order: Vec::new(),
                         undo: None,
                     },
                 );
@@ -359,16 +365,36 @@ impl Model {
         let mut targets = Vec::new();
         if self.tree.workspace(workspace).is_none() {
             ensure!(self.tree.workspaces.len() < 128, "workspace limit reached");
+            let project_entry = self.recent_closes.iter().position(|other| {
+                matches!(other.item.kind, RecentKind::Workspace)
+                    && other.item.workspace == workspace
+            });
+            let project = match project_entry {
+                Some(index) => self.recent_closes.remove(index).project,
+                None => entry.project,
+            };
             ensure!(
-                entry.project.root.is_dir(),
+                project.root.is_dir(),
                 "workspace directory no longer exists"
             );
-            self.tree.workspaces.push(entry.project);
-            self.recent_closes
-                .retain(|other| other.tab.is_some() || other.item.workspace != workspace);
+            self.tree.workspaces.push(project);
         }
-        let shells = if let Some(tab) = entry.tab {
+        let shells = if let Some(mut tab) = entry.tab {
             self.reserve_surfaces(tab.terminals.len())?;
+            if tab.index < entry.tab_order.len() {
+                // Earlier opens can make tabs from the same close batch valid anchors again.
+                let workspace = self.workspace(workspace)?;
+                let is_open = |id: &TabId| workspace.tabs.iter().any(|tab| tab.id == *id);
+                tab.predecessor = entry.tab_order[..tab.index]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(is_open);
+                tab.successor = entry.tab_order[tab.index + 1..]
+                    .iter()
+                    .copied()
+                    .find(is_open);
+            }
             let shells = tab.tab.visible_surfaces().collect();
             targets = self.restore_tabs(vec![tab], None, |_| false)?;
             shells

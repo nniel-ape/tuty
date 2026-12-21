@@ -357,6 +357,8 @@ def check_recent(root, cli):
     right = split["session"]["id"]
     cli("session", "resize", "--split-ratio", "0.61", "--target", right)
     cli("session", "close", "--target", right, "--force")
+    cli("workspace", "rename", workspace, "Current layouts")
+    cli("workspace", "collapse", "--target", workspace)
     cli("workspace", "close", workspace)
     items = cli("recent", "list", json_result=True)
     assert [item["kind"] for item in items] == ["workspace", "tab"], items
@@ -365,6 +367,7 @@ def check_recent(root, cli):
     assert reply["complete"] and reply["item"] == items[1], reply
     layout = reply["layout"]
     project = next(project for project in layout["tree"]["workspaces"] if project["id"] == workspace)
+    assert project["name"] == "Current layouts" and project.get("collapsed") is True, project
     [tab] = project["tabs"]
     assert (tab["left"], tab["right"], tab["split_axis"], tab["ratio"]) == (
         shell["surface"], split["surface"], "horizontal", 610), tab
@@ -384,6 +387,18 @@ def check_recent(root, cli):
     cli("recent", "clear")
     cli("session", "undo", "--target", undo["undoID"])
     assert "no recently closed items" in cli("recent", "open", expect_error=True)
+
+    sessions = {}
+    for name in "ABCDE":
+        launch = cli("session", "new", "--workspace", workspace, "--name", name, json_result=True)
+        sessions[name] = launch["session"]["id"]
+    cli("session", "close", "--force", "--target", sessions["B"], "--target", sessions["C"],
+        "--target", sessions["D"])
+    entries = {item["title"]: item["id"] for item in cli("recent", "list", json_result=True)}
+    for name, expected in [("D", "ADE"), ("B", "ABDE"), ("C", "ABCDE")]:
+        layout = cli("recent", "open", entries[name], json_result=True)["layout"]
+        project = next(project for project in layout["tree"]["workspaces"] if project["id"] == workspace)
+        assert [tab["name"] for tab in project["tabs"]] == ["Remember split", *expected], project
 
     for index in range(21):
         project = root / f"Recent cap {index:02}"
