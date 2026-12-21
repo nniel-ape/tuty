@@ -61,6 +61,8 @@ impl Ui {
         c.list = self.surface;
         c.list_even = self.surface;
         c.list_active_border = self.accent;
+        c.table_head = self.surface;
+        c.table_head_foreground = self.text;
         c.selection = self.selected;
         c.link = self.link;
         c.link_hover = self.link;
@@ -398,6 +400,75 @@ mod tests {
                 assert_eq!(line.color, Hsla::from(rgb(0x873400)).opacity(0.4));
             }
         });
+    }
+
+    #[gpui_kit::test]
+    fn signature_theme_markdown_table_header_contrast(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{
+            component::{ThemeMode, text::TextView},
+            *,
+        };
+
+        struct Preview;
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                // An uncolored underline exposes the text run's foreground in the painted scene.
+                div()
+                    .text_color(Theme::global(cx).foreground)
+                    .child(TextView::markdown(
+                        "preview",
+                        "| <u>Area</u> | <u>Interaction</u> |\n| --- | --- |\n| Sidebar | Click |",
+                    ))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        for entry in Catalog::builtin().0 {
+            cx.update(|cx| {
+                let mode = if entry.dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                };
+                Theme::change(mode, None, cx);
+                Theme::update(cx, |theme| entry.ui.apply(theme));
+            });
+            let (_, cx) = cx.add_window_view(|_, _| Preview);
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let underlines = window.painted_underlines();
+                assert_eq!(
+                    underlines.len(),
+                    2,
+                    "{}: expected both headings",
+                    entry.label
+                );
+                let quads = window.painted_quads();
+                for underline in underlines {
+                    let position = underline.bounds.center();
+                    let fill = quads
+                        .iter()
+                        .filter(|quad| {
+                            quad.order <= underline.order
+                                && quad.bounds.contains(&position)
+                                && quad.content_mask.bounds.contains(&position)
+                        })
+                        .filter_map(|quad| quad.background.as_solid())
+                        .rfind(|color| color.a > 0.)
+                        .expect("table header fill under the heading");
+                    let fill = entry.ui.background.blend(fill);
+                    let fg = luminance(fill.blend(underline.color)) + 0.05;
+                    let bg = luminance(fill) + 0.05;
+                    let ratio = fg.max(bg) / fg.min(bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{}: header contrast {ratio:.2}:1",
+                        entry.label
+                    );
+                }
+            });
+        }
     }
 
     #[test]
