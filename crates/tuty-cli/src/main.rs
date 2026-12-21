@@ -1,3 +1,4 @@
+mod agent;
 mod automation;
 mod session;
 use anyhow::{Context, Result, bail};
@@ -72,6 +73,10 @@ enum Operation {
     Msg {
         #[command(subcommand)]
         command: MessageOperation,
+    },
+    Agent {
+        #[command(subcommand)]
+        command: agent::Operation,
     },
     Commands,
     Run {
@@ -238,7 +243,10 @@ fn main() -> Result<()> {
         .socket
         .map_or_else(tuty_client::default_socket, Ok)?;
     let json = options.json;
-    let command = options.command.unwrap_or(Operation::Open { session: None });
+    let command = match options.command.unwrap_or(Operation::Open { session: None }) {
+        Operation::Agent { command } => return agent::run(command, &socket),
+        command => command,
+    };
     if let Operation::Open { session } = command {
         return tuty_client::request_window(&socket, session);
     }
@@ -272,6 +280,7 @@ fn main() -> Result<()> {
         }
     })?;
     match command {
+        Operation::Agent { .. } => unreachable!("agent handled before connecting"),
         Operation::Open { .. } => unreachable!("open handled before connecting"),
         Operation::Tree => {
             let layout = tree(&mut client)?;
