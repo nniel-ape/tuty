@@ -69,6 +69,9 @@ impl Ui {
         c.list_active = self.selected;
         c.sidebar_accent = self.selected;
         c.sidebar_accent_foreground = self.text;
+        // Selected ghost buttons (including Settings navigation) use secondary_active.
+        c.secondary_active = self.selected;
+        c.secondary_foreground = self.text;
         c.button = self.surface;
         c.button_foreground = self.text;
         c.button_hover = self.hover;
@@ -195,7 +198,9 @@ impl Entry {
 impl Catalog {
     pub fn builtin() -> Self {
         let dark = Entry::new(DARK.into(), true, &Value::Null);
-        let light = Entry::new(LIGHT.into(), false, &Value::Null);
+        let mut light = Entry::new(LIGHT.into(), false, &Value::Null);
+        // Markdown derives its translucent underline from the link foreground.
+        light.ui.link = rgb(0x873400).into();
         let mut plum = Entry::new("Tuty Aubergine".into(), true, &Value::Null);
         plum.ui = Ui {
             background: rgb(0x410b35).into(),
@@ -294,8 +299,23 @@ mod tests {
             let mut theme = Theme::default();
             entry.ui.apply(&mut theme);
             let c = theme.colors;
+            for bg in [c.sidebar, c.list_hover, c.sidebar_accent] {
+                check(super::super::notification_text(&theme), bg);
+                check(c.sidebar_foreground, bg);
+                check(c.sidebar_accent_foreground, bg);
+            }
+            assert_eq!(c.secondary_active, c.selection);
+            assert_eq!(c.button_active, c.selection);
+            check(c.secondary_foreground, c.secondary_active);
+            check(c.accent_foreground, c.accent);
+            for bg in [c.button, c.button_hover, c.button_active] {
+                check(c.button_foreground, bg);
+            }
             assert_eq!(c.ring, Hsla::from(rgb(0xff621f)));
             assert_eq!(c.primary, c.ring);
+            assert_eq!(c.button_primary_foreground, gpui_kit::black());
+            assert_eq!(c.link_hover, c.link);
+            assert_eq!(c.link_active, c.link);
             assert_eq!(c.button_primary, c.primary);
             assert_eq!(c.button_primary_hover, Hsla::from(rgb(0xff854d)));
             assert_eq!(
@@ -303,7 +323,7 @@ mod tests {
                 if entry.dark {
                     c.button_primary_hover
                 } else {
-                    rgb(0x61243c).into()
+                    rgb(0x873400).into()
                 }
             );
             assert_eq!(c.selection, entry.colors.selection);
@@ -347,6 +367,37 @@ mod tests {
                 check(entry.colors.foreground_hsla(), bg);
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn signature_theme_porcelain_markdown_underline(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{
+            component::{ThemeMode, text::TextView},
+            *,
+        };
+
+        struct Preview;
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                TextView::markdown("preview", "[Design](docs/design.md)")
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Light, None, cx);
+            Theme::update(cx, |theme| Catalog::builtin().base(false).ui.apply(theme));
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Preview);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let lines = window.painted_underlines();
+            assert!(!lines.is_empty());
+            for line in lines {
+                assert_eq!(line.color, Hsla::from(rgb(0x873400)).opacity(0.4));
+            }
+        });
     }
 
     #[test]
