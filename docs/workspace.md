@@ -40,7 +40,9 @@ Quick Terminal uses a separate floating window and an independent application-wi
 
 ## Dashboard
 
-Open **Dashboard** from the title bar or with **⌥⌘0**. It groups ordinary tabs by project and shows both sides of each split. Search by tab or project name, choose the current workspace or all workspaces, and filter by session state or attention. Use Up and Down to move from the highlighted pane, Enter to open it and Page Up or Page Down to change page. Clicking a preview opens that pane directly. Opening a pane hides the destination's Scratch panel and preserves its shell. Escape restores the previous context.
+Open **Dashboard** from the title bar or with **⌥⌘0**. Its scrollable grid groups ordinary tabs by project. Each tab keeps its split direction and proportions, and both panes are available even if a split is hidden in the workspace. Click a project heading to collapse its section or use the Dashboard project list to jump directly to a tab. Search by tab or project name, choose the current workspace or all workspaces, and filter by session state or attention.
+
+Hover a preview or use Up and Down to highlight a pane. Page Up and Page Down move through the results by larger steps. Click a preview or press Enter to open the pane. Opening a pane hides the destination's Scratch panel and preserves its shell. Escape restores the previous context.
 
 Dashboard reads bounded samples of the current viewports while terminal sessions keep running. Keyboard input stays in Dashboard until a pane is selected. Resizing Dashboard leaves attached PTYs at their existing sizes until the workspace view returns.
 
