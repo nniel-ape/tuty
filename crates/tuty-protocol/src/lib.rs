@@ -262,6 +262,12 @@ pub struct Preview {
     pub revision: u64,
     pub columns: u16,
     pub lines: Vec<Vec<PreviewCell>>,
+    #[serde(default)]
+    pub color_sources: String,
+    #[serde(default)]
+    pub alternate_screen: bool,
+    #[serde(default)]
+    pub cursor_row: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -273,41 +279,66 @@ pub struct PreviewCell {
 }
 
 impl Preview {
+    pub const MAX_COLUMNS: u16 = 160;
+    pub const MAX_ROWS: usize = 60;
+
     pub fn from_screen(screen: Screen) -> Self {
-        let columns = screen.size.columns.min(48);
+        let columns = screen.size.columns.min(Self::MAX_COLUMNS);
         let width = usize::from(screen.size.columns).max(1);
-        let left = screen
-            .cursor
-            .column
-            .saturating_sub(usize::from(columns).saturating_sub(1));
-        let top = if screen.modes.alternate_screen {
+        let alternate_screen = screen.modes.alternate_screen;
+        let left = if alternate_screen {
             0
         } else {
-            screen.cursor.row.saturating_sub(8)
+            screen
+                .cursor
+                .column
+                .saturating_sub(usize::from(columns).saturating_sub(1))
         };
+        let top = if alternate_screen {
+            0
+        } else {
+            screen.cursor.row.saturating_sub(Self::MAX_ROWS - 1)
+        };
+        let mut sources = ColorSources::decode(&screen.color_sources)
+            .chain(std::iter::repeat(ColorSources::default()))
+            .skip(top * width);
+        let mut color_sources = String::new();
         let lines = screen
             .cells
             .chunks(width)
             .skip(top)
-            .take(9)
+            .take(Self::MAX_ROWS)
             .map(|row| {
-                row.iter()
+                let row_sources = sources.by_ref().take(row.len());
+                let cells = row
+                    .iter()
+                    .zip(row_sources)
                     .skip(left)
                     .take(usize::from(columns))
-                    .filter(|cell| !cell.spacer)
-                    .map(|cell| PreviewCell {
-                        text: cell.text.chars().take(12).collect(),
-                        foreground: cell.foreground,
-                        background: cell.background,
-                        width: if cell.wide { 2 } else { 1 },
+                    .filter(|(cell, _)| !cell.spacer)
+                    .map(|(cell, source)| {
+                        source.append(&mut color_sources);
+                        PreviewCell {
+                            text: cell.text.chars().take(12).collect(),
+                            foreground: cell.foreground,
+                            background: cell.background,
+                            width: if cell.wide { 2 } else { 1 },
+                        }
                     })
-                    .collect()
+                    .collect();
+                for _ in left.saturating_add(usize::from(columns)).min(row.len())..row.len() {
+                    sources.next();
+                }
+                cells
             })
             .collect();
         Self {
             revision: screen.revision,
             columns,
             lines,
+            color_sources,
+            alternate_screen,
+            cursor_row: screen.cursor.row - top,
         }
     }
 }

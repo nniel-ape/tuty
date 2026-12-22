@@ -1249,7 +1249,13 @@ fn rgb_number(rgb: Rgb) -> u32 {
 pub(super) fn color(rgb: Rgb) -> Hsla {
     gpui_kit::rgb(rgb_number(rgb)).into()
 }
-fn run(text: &str, family: &SharedString, rgb: Rgb, bold: bool, italic: bool) -> TextRun {
+pub(super) fn run(
+    text: &str,
+    family: &SharedString,
+    rgb: Rgb,
+    bold: bool,
+    italic: bool,
+) -> TextRun {
     let mut font = font(family.clone());
     if bold {
         font = font.bold();
@@ -1269,7 +1275,7 @@ fn run(text: &str, family: &SharedString, rgb: Rgb, bold: bool, italic: bool) ->
 
 // Nerd Fonts may draw a private-use icon with a two-cell advance even though
 // the terminal protocol assigns one column. Never change the PTY grid.
-fn private_glyph(text: &str) -> bool {
+pub(super) fn private_glyph(text: &str) -> bool {
     matches!(
         text.chars().next(),
         Some('\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}')

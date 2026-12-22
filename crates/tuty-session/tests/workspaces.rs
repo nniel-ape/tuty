@@ -1197,8 +1197,8 @@ async fn passive_preview_keeps_the_controlling_attachment_and_pty_geometry() {
         else {
             panic!("expected preview");
         };
-        assert_eq!(frame.columns, 48);
-        assert!(frame.lines.len() <= 9);
+        assert_eq!(frame.columns, 112);
+        assert!(frame.lines.len() <= tuty_protocol::Preview::MAX_ROWS);
         let text = frame
             .lines
             .iter()
