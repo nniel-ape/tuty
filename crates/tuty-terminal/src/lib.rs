@@ -45,6 +45,7 @@ pub struct Terminal {
     events: Events,
     size: Size,
     revision: u64,
+    display_base: Option<(u64, Size, bool)>,
     title: String,
 }
 impl Terminal {
@@ -62,6 +63,7 @@ impl Terminal {
             events,
             size,
             revision: 1,
+            display_base: None,
             title: "Terminal".into(),
         }
     }
@@ -130,11 +132,53 @@ impl Terminal {
     }
 
     pub fn screen(&self, offset: usize, status: Status) -> Screen {
+        self.project(offset, status, None)
+    }
+
+    /// The sole interactive subscriber consumes damage. Passive snapshots never reset it.
+    pub fn display(
+        &mut self,
+        offset: usize,
+        status: Status,
+        previous: Option<u64>,
+        moved: bool,
+    ) -> (Screen, Vec<bool>, bool) {
+        use alacritty_terminal::term::TermDamage;
+        let mut dirty = vec![true; usize::from(self.size.rows)];
+        let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let full = self
+            .display_base
+            .as_ref()
+            .is_none_or(|(revision, size, alt)| {
+                Some(*revision) != previous || size != &self.size || alternate != *alt
+            });
+        self.display_base = Some((self.revision, self.size.clone(), alternate));
+        if !full && !moved && offset == 0 {
+            match self.term.damage() {
+                TermDamage::Full => {}
+                TermDamage::Partial(lines) => {
+                    dirty.fill(false);
+                    for line in lines {
+                        dirty[line.line] = true;
+                    }
+                }
+            }
+        }
+        self.term.reset_damage();
+        (self.project(offset, status, Some(&dirty)), dirty, full)
+    }
+
+    fn project(&self, offset: usize, status: Status, dirty: Option<&[bool]>) -> Screen {
         let history = self.term.grid().history_size();
         let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
         let offset = if alternate { 0 } else { offset.min(history) };
         let columns = usize::from(self.size.columns);
-        let mut cells = Vec::with_capacity(columns * usize::from(self.size.rows));
+        let mut cells = Vec::with_capacity(
+            columns
+                * dirty.map_or(usize::from(self.size.rows), |rows| {
+                    rows.iter().filter(|v| **v).count()
+                }),
+        );
         let mut links: Vec<Hyperlink> = Vec::new();
         let mut directories: Vec<OutputDirectory> = Vec::new();
         // Keep explicit URLs out of the per-cell representation and bound
@@ -144,6 +188,37 @@ impl Terminal {
         for row in 0..usize::from(self.size.rows) {
             for col in 0..columns {
                 let c = &self.term.grid()[Line(row as i32 - offset as i32)][Column(col)];
+                if let Some(link) = c.hyperlink().filter(|_| !c.flags.contains(Flags::HIDDEN)) {
+                    let index = row * columns + col;
+                    if link.id() == output::DIRECTORY_ID {
+                        if directories
+                            .last()
+                            .is_none_or(|last| last.directory.as_os_str() != link.uri())
+                            && link_bytes + link.uri().len() + 64 <= 128 * 1024
+                        {
+                            link_bytes += link.uri().len() + 64;
+                            directories.push(OutputDirectory {
+                                start: index,
+                                directory: link.uri().into(),
+                            });
+                        }
+                    } else if let Some(last) = links
+                        .last_mut()
+                        .filter(|l| l.end == index && l.uri == link.uri())
+                    {
+                        last.end += 1;
+                    } else if link_bytes + link.uri().len() + 64 <= 128 * 1024 {
+                        link_bytes += link.uri().len() + 64;
+                        links.push(Hyperlink {
+                            start: index,
+                            end: index + 1,
+                            uri: link.uri().into(),
+                        });
+                    }
+                }
+                if dirty.is_some_and(|rows| !rows[row]) {
+                    continue;
+                }
                 let (fg, bg) = if c.flags.contains(Flags::INVERSE) {
                     (c.bg, c.fg)
                 } else {
@@ -170,34 +245,6 @@ impl Terminal {
                 if let Some(extra) = c.zerowidth() {
                     for ch in extra {
                         text.push(*ch);
-                    }
-                }
-                if let Some(link) = c.hyperlink().filter(|_| !c.flags.contains(Flags::HIDDEN)) {
-                    let index = cells.len();
-                    if link.id() == output::DIRECTORY_ID {
-                        if directories
-                            .last()
-                            .is_none_or(|last| last.directory.as_os_str() != link.uri())
-                            && link_bytes + link.uri().len() + 64 <= 128 * 1024
-                        {
-                            link_bytes += link.uri().len() + 64;
-                            directories.push(OutputDirectory {
-                                start: index,
-                                directory: link.uri().into(),
-                            });
-                        }
-                    } else if let Some(last) = links
-                        .last_mut()
-                        .filter(|l| l.end == index && l.uri == link.uri())
-                    {
-                        last.end += 1;
-                    } else if link_bytes + link.uri().len() + 64 <= 128 * 1024 {
-                        link_bytes += link.uri().len() + 64;
-                        links.push(Hyperlink {
-                            start: index,
-                            end: index + 1,
-                            uri: link.uri().into(),
-                        });
                     }
                 }
                 cells.push(Cell {

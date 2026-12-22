@@ -20,6 +20,7 @@ tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tuty-client.workspace = true
+tuty-session.workspace = true
 tuty-editor.workspace = true
 tuty-extension.workspace = true
 tuty-git.workspace = true

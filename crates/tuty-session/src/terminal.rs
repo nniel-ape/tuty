@@ -1,6 +1,7 @@
 //! Session ownership and nonblocking PTY pump. No client can stop output draining.
 mod pty;
 use anyhow::{Context, Result};
+use std::os::unix::net::UnixDatagram;
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -37,12 +38,14 @@ pub(super) struct Session {
     pub state: Arc<Mutex<State>>,
     interactive: bool,
     tx: SyncSender<Action>,
+    wake: UnixDatagram,
+    pub changes: Arc<super::live::Changes>,
     stop: Arc<AtomicBool>,
     input_bytes: Arc<AtomicUsize>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 enum Action {
-    Input(Input, usize),
+    Input(Vec<(Input, u16)>, usize),
     Resize(Size),
     Directory(SyncSender<Option<PathBuf>>),
 }
@@ -70,6 +73,11 @@ impl Session {
         let stopping = stop.clone();
         let input_bytes = Arc::new(AtomicUsize::new(0));
         let outstanding = input_bytes.clone();
+        let (wake, reader) = UnixDatagram::pair()?;
+        wake.set_nonblocking(true)?;
+        reader.set_nonblocking(true)?;
+        let changes = Arc::new(super::live::Changes::default());
+        let signal = changes.clone();
         let worker = thread::Builder::new()
             .name(format!("pty-{id}"))
             .spawn(move || {
@@ -89,18 +97,23 @@ impl Session {
                         for _ in 0..32 {
                             let Ok(action) = rx.try_recv() else { break };
                             match action {
-                                Action::Input(input, cost) => {
+                                Action::Input(inputs, cost) => {
                                     accepted_cost += cost;
-                                    let bytes = shared
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .terminal
-                                        .input(input);
-                                    anyhow::ensure!(
-                                        pending.len() + bytes.len() <= 4 * 1024 * 1024,
-                                        "PTY input backlog exceeded"
-                                    );
-                                    pending.extend(bytes);
+                                    for (input, count) in inputs {
+                                        let bytes = shared
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .terminal
+                                            .input(input);
+                                        anyhow::ensure!(
+                                            pending.len() + bytes.len() * usize::from(count)
+                                                <= 4 * 1024 * 1024,
+                                            "PTY input backlog exceeded"
+                                        );
+                                        for _ in 0..count {
+                                            pending.extend(bytes.iter().copied());
+                                        }
+                                    }
                                 }
                                 Action::Directory(reply) => {
                                     let directory = if exit.is_none() {
@@ -129,6 +142,7 @@ impl Session {
                                         .unwrap_or_else(|e| e.into_inner())
                                         .terminal
                                         .resize(size);
+                                    signal.notify();
                                 }
                             }
                         }
@@ -162,6 +176,7 @@ impl Session {
                                         "terminal reply backlog exceeded"
                                     );
                                     pending.extend(replies);
+                                    signal.notify();
                                 }
                                 None => break,
                             }
@@ -181,6 +196,7 @@ impl Session {
                         {
                             next_directory_check = Instant::now() + Duration::from_millis(500);
                             Self::sample_directory(&process, &shared);
+                            signal.notify();
                         }
                         if exit.is_none() {
                             exit = process.try_wait()?;
@@ -194,7 +210,7 @@ impl Session {
                             state.terminal.changed();
                             break;
                         }
-                        process.ready(!pending.is_empty())?;
+                        process.ready(!pending.is_empty(), &reader)?;
                     }
                     Ok(())
                 })();
@@ -219,6 +235,8 @@ impl Session {
             }),
             state,
             tx,
+            wake,
+            changes,
             stop,
             worker: Mutex::new(Some(worker)),
             input_bytes,
@@ -332,10 +350,31 @@ impl Session {
     }
 
     pub fn input(&self, input: Input) -> Result<(), ErrorCode> {
-        if input.byte_len() > tuty_protocol::MAX_INPUT {
+        self.input_batch(vec![(input, 1)])
+    }
+    pub fn input_batch(&self, inputs: Vec<(Input, u16)>) -> Result<(), ErrorCode> {
+        if inputs.is_empty() || inputs.len() > 64 {
             return Err(ErrorCode::InvalidRequest);
         }
-        let cost = input.byte_len() + 32;
+        let mut cost = 0;
+        for (input, count) in &inputs {
+            let count = *count;
+            if !(1..=1024).contains(&count)
+                || (count != 1
+                    && !matches!(
+                        input,
+                        Input::Mouse {
+                            button: 64 | 65,
+                            release: false,
+                            ..
+                        }
+                    ))
+                || input.byte_len() > tuty_protocol::MAX_INPUT
+            {
+                return Err(ErrorCode::InvalidRequest);
+            }
+            cost += input.byte_len() + 32 * usize::from(count);
+        }
         self.input_bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
@@ -343,7 +382,7 @@ impl Session {
                     .filter(|next| *next <= 1024 * 1024)
             })
             .map_err(|_| ErrorCode::QueueFull)?;
-        let result = self.enqueue(Action::Input(input, cost));
+        let result = self.enqueue(Action::Input(inputs, cost));
         if result.is_err() {
             self.input_bytes.fetch_sub(cost, Ordering::AcqRel);
         }
@@ -362,10 +401,13 @@ impl Session {
         self.tx.try_send(action).map_err(|error| match error {
             mpsc::TrySendError::Full(_) => ErrorCode::QueueFull,
             mpsc::TrySendError::Disconnected(_) => ErrorCode::Exited,
-        })
+        })?;
+        let _ = self.wake.send(&[1]);
+        Ok(())
     }
     pub fn terminate(&self) {
         self.stop.store(true, Ordering::Release);
+        let _ = self.wake.send(&[1]);
     }
 }
 impl Drop for Session {

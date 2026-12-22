@@ -23,10 +23,11 @@ use gpui_kit::{
 };
 use std::{collections::HashMap, ops::Range, path::PathBuf, sync::Arc, time::Duration};
 use tuty_protocol::{
-    ColorSources, CursorShape, Input, Key, Request, Rgb, Screen, SessionId, SessionInfo, Size,
-    Status, TerminalPalette,
+    ColorSources, CursorShape, Input, Key, Request, Rgb, SessionId, SessionInfo, Size, Status,
+    TerminalPalette,
 };
 
+use tuty_session::Frame as Screen;
 pub(super) enum PaneEvent {
     Activated,
     Open(tuty_extension::FileLocation),
@@ -77,7 +78,18 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         let palette = settings::colors(cx).terminal_palette();
-        let mut view = Self::build(Connection::start(path, id, cwd, palette), None, window, cx);
+        let mut view = Self::build(
+            Connection::start(
+                path,
+                id,
+                cwd,
+                palette,
+                cx.global::<crate::Terminals>().0.clone(),
+            ),
+            None,
+            window,
+            cx,
+        );
         view.palette = Some(palette);
         view
     }
@@ -94,7 +106,13 @@ impl TerminalView {
     pub fn pane(path: PathBuf, id: SessionId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let palette = settings::colors(cx).terminal_palette();
         let mut view = Self::build(
-            Connection::start(path, Some(id), PathBuf::new(), palette),
+            Connection::start(
+                path,
+                Some(id),
+                PathBuf::new(),
+                palette,
+                cx.global::<crate::Terminals>().0.clone(),
+            ),
             Some(id),
             window,
             cx,
@@ -164,11 +182,14 @@ impl TerminalView {
 
     fn poll(&mut self, cx: &mut Context<Self>) {
         let updates = self.connection.updates.clone();
+        let wake = self.connection.wake.clone();
         self.polling = Some(cx.spawn(async move |view, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+                let timer = cx.background_executor().timer(Duration::from_millis(550));
+                tokio::select! {
+                    _ = wake.notified() => {},
+                    _ = timer => {},
+                }
                 let next = std::mem::take(&mut *updates.lock().unwrap_or_else(|e| e.into_inner()));
                 if view.update(cx, |view, cx| view.apply(next, cx)).is_err() {
                     break;
@@ -258,6 +279,7 @@ impl TerminalView {
             self.left_pressed = false;
             if self.active.as_ref().map(|session| session.id) != Some(active.id) {
                 self.screen = None;
+                self.scroll_offset = 0;
                 self.clear_selection();
             }
             self.active = Some(active);
@@ -265,7 +287,17 @@ impl TerminalView {
             changed = true;
         }
         if let Some(screen) = updates.screen.take() {
-            self.scroll_offset = screen.scroll_offset;
+            // The frame may predate a later wheel event or a jump to the bottom
+            // on typing. Only a smaller history can invalidate the desired offset.
+            let limit = if screen.modes.alternate_screen {
+                0
+            } else {
+                screen.history_lines
+            };
+            if self.scroll_offset > limit {
+                self.scroll_offset = limit;
+                self.command(Command::Scroll(limit), cx);
+            }
             if !self.snapshot_ready
                 || self
                     .screen
@@ -297,10 +329,6 @@ impl TerminalView {
         }
         if let Some(message) = updates.message {
             self.message = message;
-            changed = true;
-        }
-        if let Some(text) = updates.clipboard {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
             changed = true;
         }
         if changed {
@@ -703,15 +731,21 @@ impl TerminalView {
         }
         self.scroll_remainder -= lines as f32;
         if mouse {
-            for _ in 0..lines.unsigned_abs().min(20) {
-                self.mouse(
-                    event.position,
-                    if lines > 0 { 64 } else { 65 },
-                    false,
-                    event.modifiers,
-                    cx,
-                );
-            }
+            let (column, row) = self.position(event.position);
+            let input = Input::Mouse {
+                column,
+                row,
+                button: if lines > 0 { 64 } else { 65 },
+                release: false,
+                shift: false,
+                alt: event.modifiers.alt,
+                control: event.modifiers.control,
+            };
+            self.queue_input(
+                false,
+                |id| Command::Wheel(id, input, lines.unsigned_abs().min(20) as u16),
+                cx,
+            );
         } else {
             let next = if lines > 0 {
                 self.scroll_offset.saturating_add(lines as usize)
@@ -798,19 +832,43 @@ impl TerminalView {
             // Paint backgrounds first so a neighboring cell cannot erase a wide glyph.
             let sources = ColorSources::decode(&screen.color_sources)
                 .chain(std::iter::repeat(ColorSources::default()));
-            for (index, (cell, source)) in screen.cells.iter().zip(sources).enumerate() {
+            let mut cells = screen
+                .cells
+                .iter()
+                .zip(sources)
+                .enumerate()
+                .map(|(index, (cell, source))| {
+                    let selected = self
+                        .selection
+                        .is_some_and(|(a, b)| index >= a.min(b) && index <= a.max(b));
+                    (
+                        index,
+                        colors.resolve(source.background, cell.background, false),
+                        selected,
+                    )
+                })
+                .peekable();
+            while let Some((index, background, selected)) = cells.next() {
                 let x = bounds.left() + self.cell_width * (index % columns) as f32;
                 let y = bounds.top() + self.cell_height * (index / columns) as f32;
                 if y >= bounds.bottom() {
                     break;
                 }
-                let rect = Bounds::new(point(x, y), size(self.cell_width, self.cell_height));
-                let background = colors.resolve(source.background, cell.background, false);
-                window.paint_quad(fill(rect, color(background)));
-                if let Some((a, b)) = self.selection
-                    && index >= a.min(b)
-                    && index <= a.max(b)
+                let mut length = 1;
+                while cells
+                    .next_if(|(next, bg, sel)| {
+                        !next.is_multiple_of(columns) && *bg == background && *sel == selected
+                    })
+                    .is_some()
                 {
+                    length += 1;
+                }
+                let rect = Bounds::new(
+                    point(x, y),
+                    size(self.cell_width * length as f32, self.cell_height),
+                );
+                window.paint_quad(fill(rect, color(background)));
+                if selected {
                     window.paint_quad(fill(rect, colors.selection));
                 }
             }
@@ -979,6 +1037,20 @@ impl TerminalView {
                 }
             }
         });
+        #[cfg(all(feature = "ui-driver", debug_assertions))]
+        if std::env::var_os("TUTY_TEST_PAINT_TIMES").is_some() {
+            // The test child advances its cursor once per received key.
+            // No cell content or typed bytes leave the test window.
+            if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                eprintln!(
+                    "tuty-paint {} {} {} {}",
+                    screen.size.columns,
+                    screen.size.rows,
+                    screen.cursor.column,
+                    now.as_nanos()
+                );
+            }
+        }
     }
 }
 impl TerminalView {
@@ -1287,8 +1359,8 @@ fn icon_overhang(text: &str, col: usize, columns: usize, next: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        Arc, ColorSources, Command, Connection, PathBuf, Rgb, SessionId, SessionInfo, Size, Status,
-        TerminalView, Updates, icon_overhang, settings,
+        Arc, ColorSources, Command, Connection, PathBuf, Rgb, Screen, SessionId, SessionInfo, Size,
+        Status, TerminalView, Updates, icon_overhang, settings,
     };
     use gpui_kit::{Hsla, TestAppContext, component::ActiveTheme, rgb};
     #[gpui_kit::test]
@@ -1298,7 +1370,7 @@ mod tests {
         let id = SessionId::new();
         let mut emulator = tuty_terminal::Terminal::new(Size::default());
         emulator.advance(b"X\x1b[38;2;1;2;3mY");
-        let screen = Arc::new(emulator.screen(0, Status::Running));
+        let screen = Arc::new(Screen::from(emulator.screen(0, Status::Running)));
         cx.update(gpui_kit::init);
         let handle = cx.add_window(|window, cx| {
             settings::Startup::for_test().install(window, cx);

@@ -1,5 +1,9 @@
 //! Private transport to the process that owns a single terminal.
 mod daemon;
+mod frame;
+mod live;
+pub use frame::Frame;
+pub use live::{Command as LiveCommand, Display, Interactive};
 mod terminal;
 
 use anyhow::{Context, Result};
@@ -37,6 +41,10 @@ struct Launch {
 
 #[derive(Serialize, Deserialize)]
 enum Operation {
+    Interactive(SessionId),
+    Display(SessionId),
+    Watch,
+    Preview(Option<u64>),
     Info,
     Directory,
     CloseState,
@@ -53,6 +61,7 @@ enum Operation {
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    Preview(Option<tuty_protocol::Preview>),
     Info(SessionInfo),
     Directory(PathBuf),
     CloseState(CloseState),
@@ -317,8 +326,9 @@ impl Session {
 
     fn call(&self, operation: Operation) -> Result<Reply> {
         let mut socket = UnixStream::connect(&self.endpoint)?;
-        // A full scrollback snapshot can take longer to assemble and encode than a viewport.
-        let response_timeout = if matches!(operation, Operation::Buffer(_)) {
+        // Large control snapshots can take longer to encode than small control replies.
+        let response_timeout = if matches!(operation, Operation::Buffer(_) | Operation::Screen(..))
+        {
             Duration::from_secs(3)
         } else {
             Duration::from_millis(500)
@@ -361,6 +371,21 @@ impl Session {
             .unwrap_or_else(|e| e.into_inner())
             .revision = Some(screen.revision);
         Ok(screen)
+    }
+
+    pub fn preview(
+        &self,
+        revision: Option<u64>,
+    ) -> Result<Option<tuty_protocol::Preview>, ErrorCode> {
+        match self.call(Operation::Preview(revision)) {
+            Ok(Reply::Preview(p)) => Ok(p),
+            _ => self
+                .archived_screen()
+                .map(|s| {
+                    (Some(s.revision) != revision).then(|| tuty_protocol::Preview::from_screen(s))
+                })
+                .map_err(|_| ErrorCode::SessionUnavailable),
+        }
     }
 
     pub fn try_info(&self) -> Result<SessionInfo> {

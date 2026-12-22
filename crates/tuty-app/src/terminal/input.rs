@@ -260,7 +260,9 @@ mod workflows {
     ) -> TerminalView {
         let mut emulator = Terminal::new(Size::default());
         emulator.advance("界e\u{301}\r\nnext".as_bytes());
-        let screen = Arc::new(emulator.screen(0, Status::Running));
+        let screen = Arc::new(tuty_session::Frame::from(
+            emulator.screen(0, Status::Running),
+        ));
         let mut view = TerminalView::with_connection(connection, window, cx);
         view.apply(
             Updates {
@@ -278,6 +280,40 @@ mod workflows {
             cx,
         );
         view
+    }
+
+    #[gpui_kit::test]
+    fn delayed_frame_does_not_rewind_scroll_target(cx: &mut TestAppContext) {
+        let (handle, _requests, _) = terminal(cx);
+        cx.update(|cx| {
+            handle
+                .update(cx, |view, _, cx| {
+                    let mut frame = view.screen.as_deref().unwrap().clone();
+                    frame.history_lines = 100;
+                    let mut deliver =
+                        |offset,
+                         view: &mut TerminalView,
+                         cx: &mut gpui_kit::Context<TerminalView>| {
+                            frame.scroll_offset = offset;
+                            view.apply(
+                                Updates {
+                                    screen: Some(Arc::new(frame.clone())),
+                                    ..Default::default()
+                                },
+                                cx,
+                            );
+                        };
+                    deliver(0, view, cx);
+                    view.scroll(10, cx);
+                    view.scroll(20, cx);
+                    deliver(10, view, cx);
+                    assert_eq!(view.scroll_offset, 20);
+                    view.send_input(Input::Text("x".into()), cx);
+                    deliver(20, view, cx);
+                    assert_eq!(view.scroll_offset, 0);
+                })
+                .unwrap()
+        });
     }
 
     #[gpui_kit::test]

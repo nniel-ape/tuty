@@ -98,6 +98,8 @@ fn cancel_quit(cx: &mut App) {
 type WindowTask = Task<Result<(AnyWindowHandle, Entity<AppView>)>>;
 type Service = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
+struct Terminals(tuty_workspace::Terminals);
+impl Global for Terminals {}
 struct LocalApp {
     path: PathBuf,
     requests: mpsc::Sender<tuty_workspace::OpenWindow>,
@@ -111,7 +113,7 @@ impl Global for LocalApp {}
 fn start_service(
     path: PathBuf,
     requests: mpsc::Sender<tuty_workspace::OpenWindow>,
-) -> Result<Service> {
+) -> Result<(Service, Terminals)> {
     let (ready, startup) = std::sync::mpsc::sync_channel(1);
     let (stop, shutdown) = oneshot::channel();
     let (finished, done) = oneshot::channel();
@@ -141,7 +143,7 @@ fn start_service(
                         }
                     };
                     service.set_window_requests(requests);
-                    let _ = ready.send(Ok(()));
+                    let _ = ready.send(Ok(Terminals(service.terminals())));
                     service
                         .run(async {
                             let _ = shutdown.await;
@@ -154,8 +156,8 @@ fn start_service(
             }
             let _ = finished.send(());
         })?;
-    startup.recv()??;
-    Ok((stop, done))
+    let terminals = startup.recv()??;
+    Ok(((stop, done), terminals))
 }
 
 fn enqueue_workspace(cx: &mut App) {
@@ -176,7 +178,7 @@ fn main() -> Result<()> {
         .socket
         .map_or_else(tuty_client::default_socket, Ok)?;
     let (requests, mut windows) = mpsc::channel::<tuty_workspace::OpenWindow>(16);
-    let service = match start_service(path.clone(), requests.clone()) {
+    let (service, terminals) = match start_service(path.clone(), requests.clone()) {
         Ok(service) => service,
         Err(_) if tuty_client::Client::connect(&path).is_ok() => {
             if !options.start_without_window {
@@ -195,6 +197,7 @@ fn main() -> Result<()> {
         terminal::bind_input(cx);
         let startup = settings::Startup::load();
         workspace::contributions::start(path.clone(), startup.enabled_extensions(), cx);
+        cx.set_global(terminals);
         cx.set_global(LocalApp {
             path,
             requests,

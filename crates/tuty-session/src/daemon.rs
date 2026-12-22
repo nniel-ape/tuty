@@ -19,7 +19,13 @@ pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
     }
     let _socket = Socket(endpoint);
     listener.set_nonblocking(true)?;
-    let session = terminal::Session::spawn(id, create, &control, target, login_shell)?;
+    let session = std::sync::Arc::new(terminal::Session::spawn(
+        id,
+        create,
+        &control,
+        target,
+        login_shell,
+    )?);
     save(
         record,
         &Record {
@@ -79,6 +85,22 @@ pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
             continue;
         };
         let reply = match operation {
+            Operation::Interactive(_) | Operation::Display(_) | Operation::Watch => {
+                if std::sync::Arc::strong_count(&session) < 16 {
+                    let session = session.clone();
+                    std::thread::Builder::new()
+                        .name("terminal stream".into())
+                        .spawn(move || {
+                            let _ = live::serve(session, socket, operation);
+                        })?;
+                }
+                continue;
+            }
+            Operation::Preview(rev) => Reply::Preview(
+                session
+                    .screen(rev, 0)
+                    .map(tuty_protocol::Preview::from_screen),
+            ),
             Operation::Info => Reply::Info(session.info()),
             Operation::Directory => session
                 .directory()

@@ -304,13 +304,24 @@ impl Process {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    pub fn ready(&self, writable: bool) -> Result<()> {
+    pub fn ready(&self, writable: bool, wake: &std::os::unix::net::UnixDatagram) -> Result<()> {
         let mut flags = PollFlags::POLLIN;
         if writable {
             flags |= PollFlags::POLLOUT;
         }
-        let mut fds = [PollFd::new(self.reader.as_fd(), flags)];
-        match poll(&mut fds, 10u16) {
+        let mut fds = [
+            PollFd::new(self.reader.as_fd(), flags),
+            PollFd::new(wake.as_fd(), PollFlags::POLLIN),
+        ];
+        match poll(&mut fds, 50u16) {
+            Ok(_)
+                if fds[1]
+                    .revents()
+                    .is_some_and(|v| v.contains(PollFlags::POLLIN)) =>
+            {
+                while wake.recv(&mut [0]).is_ok() {}
+                Ok(())
+            }
             Ok(_) | Err(Errno::EINTR) => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -334,7 +345,10 @@ impl Process {
                     if Instant::now() >= deadline {
                         break;
                     }
-                    self.ready(false)?;
+                    poll(
+                        &mut [PollFd::new(self.reader.as_fd(), PollFlags::POLLIN)],
+                        10u16,
+                    )?;
                 }
             }
             if Instant::now() >= deadline {

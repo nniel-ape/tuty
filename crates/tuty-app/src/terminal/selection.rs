@@ -1,5 +1,5 @@
 //! Selection bounds are inclusive indices into the displayed screen snapshot.
-use tuty_protocol::Screen;
+use tuty_session::Frame as Screen;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Unit {
@@ -100,7 +100,7 @@ pub(super) fn link(
     let (start, end) = bounds(screen, index, Unit::Line);
     let mut quote = None;
     let mut quoted = None;
-    for (offset, cell) in screen.cells[start..=end].iter().enumerate() {
+    for (offset, cell) in screen.cells.range(start..=end).enumerate() {
         let i = start + offset;
         let c = cell.text.as_str();
         if matches!(c, "\"" | "'" | "\u{60}") {
@@ -197,9 +197,9 @@ pub(super) fn reproject(
         return None;
     }
     let same = if columns == width {
-        old.cells[start..=end]
-            .iter()
-            .zip(&current.cells[first..=last])
+        old.cells
+            .range(start..=end)
+            .zip(current.cells.range(first..=last))
             .all(|(a, b)| {
                 a.text == b.text
                     && a.spacer == b.spacer
@@ -218,7 +218,7 @@ pub(super) fn text(screen: &Screen, (start, end): (usize, usize)) -> String {
     for row in start / columns..=end / columns {
         let first = start.max(row * columns);
         let last = end.min((row + 1) * columns - 1);
-        for cell in &screen.cells[first..=last] {
+        for cell in screen.cells.range(first..=last) {
             if !cell.spacer {
                 result.push_str(&cell.text);
             }
@@ -252,7 +252,7 @@ mod tests {
             "  src/界.rs:42:9:\r\n\"a test.md\"\r\n\x1b]8;;https://example.com\x07docs\x1b]8;;\x07"
                 .as_bytes(),
         );
-        let screen = term.screen(0, Status::Running);
+        let screen = Screen::from(term.screen(0, Status::Running));
         let file = |index| {
             let Some((_, tuty_editor::Link::File(file))) = link(&screen, index) else {
                 panic!()
@@ -278,7 +278,7 @@ mod tests {
             ..Size::default()
         });
         term.advance(format!("URL: {url}.\r\nurl={url}").as_bytes());
-        let screen = term.screen(0, Status::Running);
+        let screen = Screen::from(term.screen(0, Status::Running));
         for start in [5, 64] {
             for index in start..start + url.len() {
                 let Some((range, tuty_editor::Link::Web(found))) = link(&screen, index) else {
@@ -299,7 +299,7 @@ mod tests {
             ..Size::default()
         });
         term.advance("one 世界foo\r\nnext".as_bytes());
-        let screen = term.screen(0, Status::Running);
+        let screen = Screen::from(term.screen(0, Status::Running));
         let word = Anchor::new(&screen, 5, 2);
         assert_eq!(word.extend(&screen, 5), Some((4, 10)));
         assert_eq!(text(&screen, (4, 10)), "世界foo");
@@ -323,7 +323,7 @@ mod tests {
                 ..Size::default()
             });
             term.advance(content.as_bytes());
-            term.screen(0, Status::Running)
+            Screen::from(term.screen(0, Status::Running))
         };
         let old = snapshot(8, "one\r\ntwo");
         let next = snapshot(12, "one\r\ntwo\r\nthree");

@@ -40,6 +40,9 @@ struct Registry {
     sessions: HashMap<SessionId, Arc<Session>>,
     attachments: HashMap<SessionId, Uuid>,
     running: HashSet<SessionId>,
+    lifecycle: Arc<tokio::sync::Notify>,
+    observing: HashSet<SessionId>,
+    changes: tokio::sync::watch::Sender<()>,
     automation: Automation,
     sidebar_reveal: Option<SidebarReveal>,
     mailboxes: automation::mailbox::Mailboxes,
@@ -58,6 +61,36 @@ impl Registry {
             },
         );
         self.sessions.insert(session.id, session);
+        self.lifecycle.notify_one();
+    }
+
+    fn subscribe_sessions(&mut self) {
+        for id in self
+            .running
+            .difference(&self.observing)
+            .copied()
+            .collect::<Vec<_>>()
+        {
+            let changes = self.changes.clone();
+            let lifecycle = self.lifecycle.clone();
+            if let Some(session) = self.sessions.get(&id) {
+                match session.watch(move |exited| {
+                    changes.send_replace(());
+                    if exited {
+                        lifecycle.notify_one();
+                    }
+                }) {
+                    Ok(()) => {
+                        self.observing.insert(id);
+                    }
+                    Err(error) => {
+                        eprintln!("watch session: {error}");
+                        self.lifecycle.notify_one();
+                    }
+                }
+            }
+        }
+        self.observing.retain(|id| self.running.contains(id));
     }
 
     fn observe_exits(&mut self, layout: &Model) {
@@ -343,7 +376,64 @@ pub struct Server {
     workspaces: Workspaces,
     instance: Uuid,
 }
+/// Local GUI access shares the public control socket's exclusive attachment registry.
+#[derive(Clone)]
+pub struct Terminals(Shared);
+pub struct Attachment {
+    registry: Shared,
+    owner: Uuid,
+    pub session: Arc<Session>,
+}
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        if registry.attachments.get(&self.session.id) == Some(&self.owner) {
+            registry.attachments.remove(&self.session.id);
+        }
+    }
+}
+impl Terminals {
+    pub fn attach(&self, id: SessionId) -> Result<Attachment> {
+        let mut registry = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let session = registry
+            .sessions
+            .get(&id)
+            .cloned()
+            .context("unknown session")?;
+        anyhow::ensure!(
+            !registry.attachments.contains_key(&id),
+            "session already has a controlling window"
+        );
+        let owner = Uuid::new_v4();
+        registry.attachments.insert(id, owner);
+        Ok(Attachment {
+            session,
+            registry: self.0.clone(),
+            owner,
+        })
+    }
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .changes
+            .subscribe()
+    }
+    pub fn titles(&self) -> HashMap<SessionId, String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .iter()
+            .map(|(id, s)| (*id, s.info().title))
+            .collect()
+    }
+}
 impl Server {
+    pub fn terminals(&self) -> Terminals {
+        Terminals(self.registry.clone())
+    }
+
     pub fn bind(path: &Path) -> Result<Self> {
         Self::bind_with_config(path, None)
     }
@@ -425,6 +515,9 @@ impl Server {
             registry: Arc::new(Mutex::new(Registry {
                 sessions,
                 attachments: HashMap::new(),
+                lifecycle: Default::default(),
+                observing: HashSet::new(),
+                changes: tokio::sync::watch::channel(()).0,
                 running,
                 mailboxes: Default::default(),
                 mailbox_readers: HashMap::new(),
@@ -466,28 +559,26 @@ impl Server {
                 .clone()
                 .checkpoint(self.registry.clone(), checkpoint_signal),
         );
-        let mut lifecycle = tokio::time::interval(Duration::from_millis(50));
-        lifecycle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut refresh = None;
+        let lifecycle = self
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lifecycle
+            .clone();
+        lifecycle.notify_one();
+        let mut refresh = JoinSet::new();
         let result = loop {
             tokio::select! {
                 _ = &mut shutdown => break Ok(()),
-                _ = lifecycle.tick() => {
+                Some(done) = refresh.join_next(), if !refresh.is_empty() => done?,
+                _ = lifecycle.notified(), if refresh.is_empty() => {
                     let registry = self.registry.clone();
                     let store = self.workspaces.store.clone();
-                    if refresh.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
-                        refresh = Some(tokio::task::spawn_blocking(move || {
-                            let sessions: Vec<_> = {
-                                let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
-                                registry.running.iter().filter_map(|id| registry.sessions.get(id).cloned()).collect()
-                            };
-                            for session in sessions {
-                                let _ = session.try_info();
-                            }
-                            let store = store.lock().unwrap_or_else(|e| e.into_inner());
-                            registry.lock().unwrap_or_else(|e| e.into_inner()).observe_exits(&store.model);
-                        }));
-                    }
+                    refresh.spawn_blocking(move || {
+                        registry.lock().unwrap_or_else(|e| e.into_inner()).subscribe_sessions();
+                        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+                        registry.lock().unwrap_or_else(|e| e.into_inner()).observe_exits(&store.model);
+                    });
                 },
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 connection = self.listener.accept() => {
@@ -508,8 +599,8 @@ impl Server {
                 }
             }
         };
-        if let Some(refresh) = refresh {
-            refresh.await?;
+        while let Some(done) = refresh.join_next().await {
+            done?;
         }
         let _ = stop_hooks.send(());
         let _ = stop_clients.send(true);
@@ -1289,9 +1380,9 @@ impl Connection {
                 Request::Preview { id, revision } => {
                     let session = self.session(id, false)?;
                     tokio::task::spawn_blocking(move || {
-                        session.screen(revision, 0).map(|screen| {
+                        session.preview(revision).map(|screen| {
                             screen.map_or(Response::Unchanged, |screen| {
-                                Response::Preview(tuty_protocol::Preview::from_screen(screen))
+                                Response::Preview(screen)
                             })
                         })
                     })

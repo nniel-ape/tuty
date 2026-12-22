@@ -183,6 +183,8 @@ pub(super) struct WorkspaceView {
     visited_workspaces: HashSet<WorkspaceId>,
     pending_fold: Option<Task<()>>,
     panes: HashMap<SurfaceId, Pane>,
+    titles: HashMap<SessionId, String>,
+    _titles: Option<Task<()>>,
     bar: bar::Bar,
     contributions: contributions::Contributions,
     dashboard: Option<dashboard::Dashboard>,
@@ -233,6 +235,35 @@ impl WorkspaceView {
         if settings::installed(cx) {
             settings::observe_workspace_preferences(cx);
         }
+        let titles = cx
+            .try_global::<crate::Terminals>()
+            .map(|t| t.0.clone())
+            .map(|terminals| {
+                cx.spawn(async move |view, cx| {
+                    let mut changes = terminals.subscribe();
+                    loop {
+                        let source = terminals.clone();
+                        let titles = cx
+                            .background_executor()
+                            .spawn(async move { source.titles() })
+                            .await;
+                        if view
+                            .update(cx, |v, cx| {
+                                if v.titles != titles {
+                                    v.titles = titles;
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if changes.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            });
         let project_reload = Arc::new(Notify::new());
         Self::watch_projects(project_reload.clone(), window, cx);
         let updates = connection.update.clone();
@@ -300,6 +331,8 @@ impl WorkspaceView {
             visited_workspaces: HashSet::new(),
             pending_fold: None,
             panes: HashMap::new(),
+            titles: HashMap::new(),
+            _titles: titles,
             bar: bar::Bar::default(),
             contributions: contributions::Contributions::default(),
             dashboard: None,
@@ -1229,6 +1262,21 @@ impl WorkspaceView {
             && let Some(instance) = self.extensions.get(&tab.focus)
         {
             return instance.title(cx);
+        }
+        if tab.automatic_title
+            && self.panes.get(&tab.focus).is_none_or(|p| !p.visible)
+            && let Some(id) = self
+                .layout
+                .as_ref()
+                .and_then(|l| l.surface(tab.focus))
+                .and_then(|s| s.session)
+            && let Some(title) = self.titles.get(&id)
+        {
+            return if title.is_empty() {
+                tab.name.clone()
+            } else {
+                title.clone()
+            };
         }
         if tab.automatic_title
             && let Some(title) = self

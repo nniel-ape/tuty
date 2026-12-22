@@ -92,7 +92,7 @@ pub enum Status {
     Exited { code: u32 },
     Failed { message: String },
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SessionInfo {
     pub id: SessionId,
     pub pid: u32,
