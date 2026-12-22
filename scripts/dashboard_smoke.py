@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 """Exercise the passive dashboard with live, focused shell processes."""
+import argparse
 from pathlib import Path
+from statistics import median
 import tempfile
+from time import perf_counter
 
 from smoke import AppProcess, Window, Wire, until
 
 
 def main():
-    root = Path(tempfile.mkdtemp(prefix="tuty-dashboard-", dir="/tmp"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--theme", choices=("dark", "light"), default="dark")
+    parser.add_argument("--crowded", action="store_true", help="Capture and time a dashboard with many live tabs")
+    args = parser.parse_args()
+    root = Path(tempfile.mkdtemp(prefix="tdash-", dir="/tmp"))
+    (root / "settings.toml").write_text(f'[appearance]\ntheme = "{args.theme}"\n')
     print(f"Dashboard artifacts: {root}", flush=True)
     alpha = root / "Alpha"
     beta = root / "Beta"
@@ -35,6 +43,7 @@ def main():
         right = launch(project, "Right", placement="right", tab=tab)
         other = action("create_workspace", root=str(beta))["tree"]["active"]
         beta_shell = launch(other, "Beta session", placement="tab")
+        action("resize", tab=tab, ratio=650)
         action("focus", surface=left["surface"])
         session = left["session"]["id"]
         window = Window(root, None)
@@ -63,9 +72,33 @@ def main():
         until(lambda: shown(thumbnail))
         wire.request("session_input", {"id": session, "input": {"Text": "echo DASHBOARD-LIVE-PREVIEW\r"}})
         until(lambda: any("DASHBOARD-LIVE-PREVIEW" in element["label"] for element in shown(thumbnail)))
+        def pane_bounds(shell):
+            return shown("dashboard-pane-" + shell["surface"])[0]["bounds"]
+
+        command("resize 1200 780")
+        command("frame 6")
+        assert abs(pane_bounds(left)["y"] - pane_bounds(right)["y"]) < 2
+        assert pane_bounds(left)["width"] > pane_bounds(right)["width"] * 1.7
+        command("screenshot " + str(root / "dashboard-wide.png"))
+        project_header = "dashboard-project-" + project
+        command("click id:" + project_header)
+        until(lambda: not shown("dashboard-pane-" + left["surface"]))
+        command("click id:" + project_header)
+        until(lambda: shown("dashboard-pane-" + left["surface"]))
+        wire.request("set_split", {"session": session, "mode": "on", "axis": "horizontal"})
+        until(lambda: pane_bounds(right)["y"] > pane_bounds(left)["y"])
+        assert pane_bounds(left)["height"] > pane_bounds(right)["height"] * 1.7
         command("resize 770 510")
         command("frame 6")
+        for shell in (left, right, beta_shell):
+            until(lambda: shown("dashboard-thumbnail-" + shell["surface"]))
+        command("screenshot " + str(root / "dashboard-narrow.png"))
+        command("move id:dashboard-pane-" + right["surface"])
+        until(lambda: any(item["selected"] for item in shown("dashboard-pane-" + right["surface"])))
+        command("move id:dashboard-pane-" + left["surface"])
+        until(lambda: any(item["selected"] for item in shown("dashboard-pane-" + left["surface"])))
         assert write(alpha / "size-during", session, "stty size > size-during") == before
+        wire.request("set_split", {"session": session, "mode": "on", "axis": "vertical"})
         command("type touch MUST_NOT_REACH_PTY")
         until(lambda: not shown("dashboard-pane-" + left["surface"]))
         command("key enter")
@@ -134,6 +167,53 @@ def main():
         window.type('printf "%s" "$TUTY_SESSION_ID" > scratch-after-dashboard')
         scratch_file = beta / "scratch-after-dashboard"
         assert until(lambda: scratch_file.read_text() if scratch_file.exists() else None) == scratch_session
+        command("key cmd-alt-0")
+        until(lambda: shown("workspace-dashboard"))
+        command("click id:dashboard-projects")
+        until(lambda: shown("dashboard-project-list"))
+        command("click id:dashboard-list-tab-" + tab)
+        until(lambda: not shown("workspace-dashboard") and ready(left["surface"]))
+
+        if args.crowded:
+            gamma = root / "Gamma"
+            gamma.mkdir()
+            crowded = action("create_workspace", root=str(gamma))["tree"]["active"]
+            shells = [launch(crowded, f"Live job {i + 1}", placement="tab") for i in range(24)]
+            for i, shell in enumerate(shells):
+                marker = f"JOB-{i + 1:02}-LIVE"
+                wire.request("session_input", {"id": shell["session"]["id"], "input": {
+                    "Text": f"for i in 1 2 3 4 5 6 7 8; do echo {marker} check-$i; done\r",
+                }})
+            last = shells[-1]["surface"]
+            action("focus", surface=last)
+            until(lambda: ready(last))
+            command("resize 1700 1000")
+            command("frame 6")
+            started = perf_counter()
+            command("key cmd-alt-0")
+            until(lambda: any("JOB-24-LIVE" in item["label"]
+                              for item in shown("dashboard-thumbnail-" + last)))
+            first_preview = perf_counter() - started
+            for shell in shells[-8:]:
+                until(lambda: shown("dashboard-thumbnail-" + shell["surface"]))
+            command("screenshot " + str(root / "dashboard-crowded.png"))
+            samples = []
+            for sequence in range(5):
+                marker = f"UPDATE-{sequence}-READY"
+                started = perf_counter()
+                wire.request("session_input", {"id": shells[-1]["session"]["id"], "input": {
+                    "Text": f"echo {marker}\r",
+                }})
+                until(lambda: any(marker in item["label"] for item in shown("dashboard-thumbnail-" + last)))
+                samples.append(perf_counter() - started)
+            print(f"24 live tabs, first selected preview {first_preview * 1000:.0f} ms, "
+                  f"selected updates median {median(samples) * 1000:.0f} ms, max {max(samples) * 1000:.0f} ms")
+            command("key up")
+            previous = shells[-2]["surface"]
+            until(lambda: any(item["selected"] for item in shown("dashboard-pane-" + previous)))
+            command("key enter")
+            until(lambda: not shown("workspace-dashboard") and ready(previous))
+
         print("Dashboard search, scope, attention, Escape, split navigation and stable PTY size passed.")
     finally:
         if window:
