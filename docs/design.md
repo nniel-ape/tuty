@@ -15,6 +15,8 @@ Define tokens for surfaces, foregrounds, borders, accent and status colors, type
 
 ## Keyboard interaction
 
+Terminal Paste (⌘V, the context menu or enabled right-click paste) inserts copied files as shell-quoted paths, otherwise plain text, otherwise an image as a local PNG path. Tuty leaves private PNG files in the system temporary directory for the receiving program to read after the window closes. Pasting does not upload files to remote hosts.
+
 Open the [Command Palette](architecture.md#command-palette) with a configurable shortcut. Show a compact floating search field above the current view, preserving the active surface.
 
 Use fuzzy matching. Label results by kind, show workspace names for duplicate tab titles and display assigned shortcuts beside commands. Arrow keys move the selection without changing the workspace. Enter activates the selected result. Escape restores the original focus without sending keystrokes to the terminal.
