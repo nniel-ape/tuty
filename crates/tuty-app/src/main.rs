@@ -1,4 +1,5 @@
 //! Native terminal client; all process and socket work belongs to the worker.
+mod command_history;
 mod connection;
 mod quick;
 mod settings;
@@ -42,9 +43,9 @@ fn background_test() -> bool {
 fn quit(cx: &mut App) {
     let service = cx.global_mut::<LocalApp>().service.take();
     if let Some((stop, done)) = service {
-        let _ = stop.send(());
         cx.defer(move |cx| {
             let writes = settings::drain_writes(cx);
+            let history = command_history::drain(cx);
             let servers = tuty_editor::shutdown_language_servers(cx);
             let git = tuty_git::drain_writes(cx);
             for handle in cx.windows() {
@@ -52,6 +53,8 @@ fn quit(cx: &mut App) {
             }
             cx.spawn(async move |cx| {
                 tokio::join!(writes, servers, git, async {
+                    history.await;
+                    let _ = stop.send(());
                     let _ = done.await;
                 });
                 #[cfg(target_os = "macos")]
@@ -190,10 +193,16 @@ fn main() -> Result<()> {
     };
     #[cfg(target_os = "macos")]
     let mut system_quit = termination::install()?;
+    let history_path = command_history::path_for(&path);
+    let history = history_path
+        .as_deref()
+        .map(command_history::History::load)
+        .unwrap_or_default();
     let app = application().with_assets(assets::AllAssets);
     app.on_reopen(enqueue_workspace);
     app.run(move |cx| {
         init(cx);
+        history.install(history_path, cx);
         terminal::bind_input(cx);
         let startup = settings::Startup::load();
         workspace::contributions::start(path.clone(), startup.enabled_extensions(), cx);
@@ -365,6 +374,7 @@ impl Render for AppView {
                     if settings::is_open(window, cx) {
                         return;
                     }
+                    workspace::Builtin::Settings.record(cx);
                     let workspace = view.workspace.clone();
                     if let Some(workspace) = &workspace {
                         workspace.update(cx, |view, cx| view.prepare_settings(window, cx));

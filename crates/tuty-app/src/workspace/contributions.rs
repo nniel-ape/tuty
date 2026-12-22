@@ -349,6 +349,7 @@ impl WorkspaceView {
             return;
         };
         if entry.commands.iter().any(|command| command.id == id) && instance.available(id, cx) {
+            crate::command_history::record(cx, format!("contribution:{key}:{id}"));
             instance.clone().invoke(id, Some(window), cx);
         }
     }

@@ -149,6 +149,7 @@ impl Recovery {
 }
 
 pub(super) struct Instance {
+    pub(super) key: &'static str,
     recovery: Option<Recovery>,
     content: Box<dyn Hosted>,
     bindings: Vec<(&'static Command, KeyBinding)>,
@@ -293,6 +294,7 @@ fn create<T: Extension>(
         })
         .collect();
     Instance {
+        key: T::KEY,
         recovery: None,
         content: Box::new(view),
         bindings,
@@ -925,6 +927,7 @@ impl WorkspaceView {
             && let Some(instance) = self.extensions.get(&surface)
             && instance.content.available(id, cx)
         {
+            crate::command_history::record(cx, format!("extension:{}:{id}", instance.key));
             instance.content.handle(Intent::Command(id), window, cx);
         } else {
             self.message = "This action is no longer available.".into();

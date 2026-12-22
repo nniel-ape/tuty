@@ -74,7 +74,27 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.navigation.is_some()
+            || !self.connected
+            || self
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.tree.workspace(workspace))
+                .is_none()
+            || !self
+                .custom
+                .items
+                .iter()
+                .any(|(command, _)| command.id == id)
+        {
+            self.restore_focus(window, cx);
+            return;
+        }
+        let key = format!("user:{id}");
         self.navigate(Request::RunCommand { workspace, id }, window, cx);
+        if self.navigation.is_some() {
+            crate::command_history::record(cx, key);
+        }
     }
 
     pub(super) fn custom_key(

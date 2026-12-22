@@ -31,6 +31,14 @@ macro_rules! commands {
                 match self { $(Self::$name => stringify!($name)),+ }
             }
 
+            pub(crate) fn history_key(self) -> String {
+                format!("builtin:{}", self.preference_key())
+            }
+
+            pub(crate) fn record(self, cx: &mut App) {
+                crate::command_history::record(cx, self.history_key());
+            }
+
             pub(crate) fn default_key(self) -> &'static str {
                 match self { $(Self::$name => concat!($($key)?)),+ }
             }
@@ -492,6 +500,9 @@ impl WorkspaceView {
             self.restore_focus(window, cx);
             cx.notify();
             return;
+        }
+        if !matches!(command, SendMessage | OpenInbox | Settings | QuickTerminal) {
+            command.record(cx);
         }
         match command {
             ToggleSidebar => {

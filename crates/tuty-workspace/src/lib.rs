@@ -456,7 +456,7 @@ impl Server {
         anyhow::ensure!(
             !matches!(
                 path.file_name().and_then(|name| name.to_str()),
-                Some("layout.json" | "server.lock")
+                Some("layout.json" | "server.lock" | "command-history.json")
             ),
             "socket filename is reserved"
         );

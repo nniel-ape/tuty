@@ -106,11 +106,13 @@ pub fn toggle(cx: &mut App) {
     if let Some(handle) = state.window
         && handle.update(cx, |_, window, cx| hide(window, cx)).is_ok()
     {
+        crate::workspace::Builtin::QuickTerminal.record(cx);
         return;
     }
     if cx.global::<Quick>().pending || cx.global::<LocalApp>().quitting {
         return;
     }
+    crate::workspace::Builtin::QuickTerminal.record(cx);
     let socket = cx.global::<LocalApp>().path.clone();
     let previous = cx.active_window();
     let state = cx.global_mut::<Quick>();

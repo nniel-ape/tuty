@@ -68,7 +68,6 @@ impl WorkspaceView {
             selected: None,
             scroll: ScrollHandle::new(),
         });
-        self.select_first(cx);
         cx.focus_view(&self.palette_input, window);
         cx.notify();
     }
@@ -82,7 +81,14 @@ impl WorkspaceView {
     }
 
     pub(super) fn select_first(&mut self, cx: &App) {
-        let first = self.rows(cx).into_iter().next().map(|r| r.target);
+        // An empty query can promote any command, including Quit-like
+        // actions and user scripts. Require a deliberate selection first.
+        let first = self
+            .palette
+            .as_ref()
+            .filter(|palette| !palette.query.trim().is_empty())
+            .and_then(|_| self.rows(cx).into_iter().next())
+            .map(|row| row.target);
         if let Some(palette) = &mut self.palette {
             palette.selected = first;
             palette.scroll.scroll_to_top_of_item(0);
@@ -244,8 +250,29 @@ impl WorkspaceView {
                 }
             }
         }
-        rows.sort_by_key(|row| row.score);
+        if query.is_empty() {
+            promote_recent(&mut rows, crate::command_history::keys(cx), |target| {
+                self.history_key(target)
+            });
+        } else {
+            rows.sort_by_key(|row| row.score);
+        }
         rows
+    }
+
+    fn history_key(&self, target: &Target) -> Option<String> {
+        match target {
+            Target::Builtin(command) | Target::Mailbox { command, .. } => {
+                Some(command.history_key())
+            }
+            Target::Extension { surface, id } => self
+                .extensions
+                .get(surface)
+                .map(|instance| format!("extension:{}:{id}", instance.key)),
+            Target::Contribution { key, id } => Some(format!("contribution:{key}:{id}")),
+            Target::User { id, .. } => Some(format!("user:{id}")),
+            Target::Navigate(_) => None,
+        }
     }
 
     fn dismiss_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -493,6 +520,22 @@ impl WorkspaceView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+fn promote_recent(rows: &mut [Row], history: &[String], key: impl Fn(&Target) -> Option<String>) {
+    let mut next = 0;
+    for recent in history {
+        if let Some(position) = rows[next..]
+            .iter()
+            .position(|row| key(&row.target).as_ref() == Some(recent))
+        {
+            rows[next..=next + position].rotate_right(1);
+            next += 1;
+            if next == 5 {
+                break;
+            }
+        }
     }
 }
 

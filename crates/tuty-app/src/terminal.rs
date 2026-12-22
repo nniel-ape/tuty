@@ -218,7 +218,13 @@ impl TerminalView {
         }
     }
 
+    fn new_session(&mut self, cx: &mut Context<Self>) {
+        crate::workspace::Builtin::NewTab.record(cx);
+        self.command(Command::New, cx);
+    }
+
     fn terminate(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        crate::workspace::Builtin::Terminate.record(cx);
         let run = move |view: &mut Self, cx: &mut Context<Self>| {
             view.command(Command::Request(Request::Terminate { id }), cx)
         };
@@ -226,6 +232,11 @@ impl TerminalView {
     }
     pub fn reconnect(&mut self, cx: &mut Context<Self>) {
         self.command(Command::Reconnect, cx);
+    }
+
+    fn reconnect_from_ui(&mut self, cx: &mut Context<Self>) {
+        crate::workspace::Builtin::Reconnect.record(cx);
+        self.reconnect(cx);
     }
 
     // A user picking a pane is distinct from the host restoring keyboard focus
@@ -1110,7 +1121,7 @@ impl TerminalView {
                 crate::hint("hint-new-session", "New Session  ⌘T").child(
                     control("new", "New session", IconName::Plus).on_click(cx.listener(
                         |view, _, window, cx| {
-                            view.command(Command::New, cx);
+                            view.new_session(cx);
                             view.activate(window, cx);
                         },
                     )),
@@ -1120,7 +1131,7 @@ impl TerminalView {
                 crate::hint("hint-reconnect", "Reconnect to this session").child(
                     control("reconnect", "Reconnect", IconName::RefreshCw).on_click(cx.listener(
                         |view, _, window, cx| {
-                            view.reconnect(cx);
+                            view.reconnect_from_ui(cx);
                             view.activate(window, cx);
                         },
                     )),
@@ -1178,11 +1189,9 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::select_screen))
             .when(!self.embedded, |view| {
                 view.on_action(|_: &CloseWindow, window, _| window.remove_window())
-                    .on_action(
-                        cx.listener(|view, _: &NewSession, _, cx| view.command(Command::New, cx)),
-                    )
+                    .on_action(cx.listener(|view, _: &NewSession, _, cx| view.new_session(cx)))
                     .on_action(cx.listener(|view, _: &Reconnect, _, cx| {
-                        view.command(Command::Reconnect, cx)
+                        view.reconnect_from_ui(cx);
                     }))
                     .when(self.running(), |view| {
                         view.on_action(cx.listener(|view, _: &Terminate, window, cx| {

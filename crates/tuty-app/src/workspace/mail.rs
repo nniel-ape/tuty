@@ -73,6 +73,7 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        command.record(cx);
         let mut labels = HashMap::new();
         for workspace in &layout.tree.workspaces {
             let project = self.effective_workspace_name(workspace);
