@@ -1,12 +1,13 @@
 //! Optional native adapters for agents that expose a local input API.
 mod codex;
+mod external;
 mod mail_tool;
 
-use anyhow::{Context, Result, ensure};
-use clap::{Subcommand, ValueEnum};
+use anyhow::{Context, Result};
+use clap::{Args, Subcommand};
 use std::path::{Path, PathBuf};
-use tuty_client::Client;
-use tuty_protocol::{Request, Response};
+
+use tuty_protocol::SessionId;
 use uuid::Uuid;
 
 #[derive(Subcommand)]
@@ -15,20 +16,21 @@ pub(super) enum Operation {
     Codex {
         #[arg(long, default_value = "codex")]
         codex: PathBuf,
-        #[arg(long, value_enum)]
-        role: Option<Role>,
+        #[command(flatten)]
+        options: Options,
     },
-    /// Run Sol in this terminal and open read-only Astra beside it.
-    CodexPair {
-        #[arg(long, default_value = "codex")]
-        codex: PathBuf,
-    },
+    /// Open Claude Code with a session-local mail hook.
+    Claude(External),
+    /// Attach to a private OpenCode session with mail.
+    Opencode(External),
+    /// Open Pi with a temporary mail extension.
+    Pi(External),
     #[command(hide = true)]
     CodexServer {
         #[arg(long)]
         codex: PathBuf,
-        #[arg(long, value_enum)]
-        role: Option<Role>,
+        #[command(flatten)]
+        options: Options,
     },
     #[command(hide = true)]
     CodexInbox {
@@ -36,27 +38,51 @@ pub(super) enum Operation {
         endpoint: PathBuf,
         #[arg(long)]
         thread: Uuid,
+        #[arg(long)]
+        peer: Option<SessionId>,
     },
     #[command(hide = true)]
     MailTool {
         #[arg(long = "as")]
-        session: tuty_protocol::SessionId,
+        session: SessionId,
+        #[arg(long)]
+        peer: Option<SessionId>,
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(super) enum Role {
-    Sol,
-    Astra,
+#[derive(Args)]
+pub(super) struct External {
+    #[arg(long)]
+    executable: Option<PathBuf>,
+    #[arg(long)]
+    peer: Option<SessionId>,
+    #[arg(long)]
+    instructions: Option<String>,
+    #[arg(last = true)]
+    args: Vec<String>,
 }
 
-impl Role {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Sol => "sol",
-            Self::Astra => "astra",
-        }
-    }
+#[derive(Args)]
+pub(super) struct Options {
+    #[arg(long)]
+    peer: Option<SessionId>,
+    #[arg(long)]
+    instructions: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    effort: Option<String>,
+    #[arg(long)]
+    read_only: bool,
+}
+
+fn terminal_inbox() -> Result<SessionId> {
+    use std::io::IsTerminal;
+    anyhow::ensure!(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "Agent needs an interactive terminal"
+    );
+    super::session_id(None)
 }
 
 pub(super) fn run(operation: Operation, socket: &Path) -> Result<()> {
@@ -64,50 +90,22 @@ pub(super) fn run(operation: Operation, socket: &Path) -> Result<()> {
         .enable_all()
         .build()?;
     match operation {
-        Operation::Codex { codex, role } => runtime.block_on(codex::launch(&codex, socket, role)),
-        Operation::CodexPair { codex } => {
-            let codex = resolve_executable(&codex)?;
-            launch_astra(&codex, socket)?;
-            runtime.block_on(codex::launch(&codex, socket, Some(Role::Sol)))
+        Operation::Codex { codex, options } => {
+            runtime.block_on(codex::launch(&codex, socket, &options))
         }
-        Operation::CodexServer { codex, role } => {
-            runtime.block_on(codex::serve(&codex, socket, role))
+        Operation::CodexServer { codex, options } => {
+            runtime.block_on(codex::serve(&codex, socket, &options))
         }
-        Operation::CodexInbox { endpoint, thread } => {
-            runtime.block_on(codex::deliver(&endpoint, thread))
-        }
-        Operation::MailTool { session } => mail_tool::serve(socket, session),
+        Operation::CodexInbox {
+            endpoint,
+            thread,
+            peer,
+        } => runtime.block_on(codex::deliver(&endpoint, thread, peer)),
+        Operation::MailTool { session, peer } => mail_tool::serve(socket, session, peer),
+        Operation::Claude(args) => external::run("claude", args, socket),
+        Operation::Opencode(args) => external::run("opencode", args, socket),
+        Operation::Pi(args) => external::run("pi", args, socket),
     }
-}
-
-fn launch_astra(codex: &Path, socket: &Path) -> Result<()> {
-    let session = codex::terminal_inbox()?;
-    let program = std::env::current_exe()?;
-    let mut client = Client::connect(socket)?;
-    let reply = client.request(Request::LaunchPeer {
-        session,
-        cwd: std::env::current_dir()?,
-        program: program
-            .to_str()
-            .context("Tuty executable path must be UTF-8")?
-            .into(),
-        args: vec![
-            "agent".into(),
-            "codex".into(),
-            "--role".into(),
-            "astra".into(),
-            "--codex".into(),
-            codex
-                .to_str()
-                .context("Codex executable path must be UTF-8")?
-                .into(),
-        ],
-    })?;
-    ensure!(
-        matches!(reply, Response::Launched(_)),
-        "expected the Astra peer launch result"
-    );
-    Ok(())
 }
 
 fn resolve_executable(program: &Path) -> Result<PathBuf> {

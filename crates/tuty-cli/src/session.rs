@@ -89,6 +89,13 @@ pub(super) enum Visibility {
 
 #[derive(Subcommand)]
 pub(super) enum SplitOperation {
+    /// Start a program on the right, retaining focus on the current session.
+    Launch {
+        #[arg(long)]
+        target: Option<SessionId>,
+        #[arg(last=true, required=true, num_args=1..)]
+        command: Vec<String>,
+    },
     Visibility {
         #[arg(value_enum, default_value = "toggle")]
         mode: Visibility,
@@ -817,6 +824,18 @@ fn read_text(
 
 fn split(client: &mut Client, action: SplitOperation, json: bool) -> Result<()> {
     match action {
+        SplitOperation::Launch {
+            target,
+            mut command,
+        } => {
+            let response = client.request(Request::LaunchPeer {
+                session: session_id(target)?,
+                cwd: std::env::current_dir()?,
+                program: command.remove(0),
+                args: command,
+            })?;
+            print_launch(response, json)
+        }
         SplitOperation::Visibility { mode, axis, target } => {
             let mode = match mode {
                 Visibility::On => SplitMode::On,

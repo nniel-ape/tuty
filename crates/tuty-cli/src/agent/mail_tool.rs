@@ -9,7 +9,7 @@ use std::{
 use tuty_client::Client;
 use tuty_protocol::{MAX_INPUT, MessageTarget, Request, Response, SessionId};
 
-pub(super) fn serve(socket: &Path, session: SessionId) -> Result<()> {
+pub(super) fn serve(socket: &Path, session: SessionId, peer: Option<SessionId>) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let max_frame = (MAX_INPUT * 6 + 16 * 1024) as u64;
@@ -40,12 +40,12 @@ pub(super) fn serve(socket: &Path, session: SessionId) -> Result<()> {
             Some("ping") => json!({}),
             Some("tools/list") => json!({"tools": [{
                 "name": "send",
-                "description": "Queue a text message for another live Tuty session. Omit to to use the other pane in this split.",
+                "description": "Queue a text message for another live Tuty session. Omit to for the configured peer or current split partner.",
                 "inputSchema": {"type": "object", "required": ["text"], "additionalProperties": false,
                     "properties": {"text": {"type": "string"}, "to": {"type": "string", "format": "uuid"}}},
             }]}),
             Some("tools/call") => {
-                let (text, failed) = match send(socket, session, &request["params"]) {
+                let (text, failed) = match send(socket, session, peer, &request["params"]) {
                     Ok(text) => (text, false),
                     Err(error) => (format!("{error:#}"), true),
                 };
@@ -74,7 +74,12 @@ fn reply(output: &mut impl Write, response: Value) -> Result<()> {
     Ok(())
 }
 
-fn send(socket: &Path, session: SessionId, params: &Value) -> Result<String> {
+fn send(
+    socket: &Path,
+    session: SessionId,
+    peer: Option<SessionId>,
+    params: &Value,
+) -> Result<String> {
     ensure!(params["name"] == "send", "unknown mailbox tool");
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -86,6 +91,7 @@ fn send(socket: &Path, session: SessionId, params: &Value) -> Result<String> {
         Arguments::deserialize(&params["arguments"]).context("invalid mailbox tool arguments")?;
     let target = arguments
         .to
+        .or(peer)
         .map_or(MessageTarget::Peer, |id| MessageTarget::Sessions {
             ids: vec![id],
         });
@@ -103,5 +109,5 @@ fn send(socket: &Path, session: SessionId, params: &Value) -> Result<String> {
         "target did not accept the message: {:?}",
         delivery.rejected
     );
-    Ok(serde_json::to_string(&delivery)?)
+    Ok("Message queued".into())
 }
