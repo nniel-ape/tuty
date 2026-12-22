@@ -49,9 +49,17 @@ See [keyboard interaction](design.md#keyboard-interaction) for focus and selecti
 
 ## Terminal boundary
 
-Start with [alacritty_terminal](https://github.com/alacritty/alacritty/tree/master/alacritty_terminal). Keep engine-specific grid, parser and event types inside the terminal module. Expose Tuty-owned screen data, input, resize and terminal events. GPUI draws the cells. Handle terminal protocol replies in the session helper so programs can run unattended.
+Each helper owns one instance of [alacritty_terminal](https://github.com/alacritty/alacritty/tree/master/alacritty_terminal). Keep engine-specific grid, parser and event types inside the terminal module. Expose Tuty-owned screen data, input, resize and terminal events. GPUI draws the cells. Handle terminal protocol replies in the session helper so programs can run unattended.
 
 The terminal adapter uses `terminput` for xterm input encoding and applies Alacritty’s negotiated input modes before writing to the PTY. Kitty keyboard negotiation is deferred.
+
+The workspace grants the same exclusive controlling attachment to either the GUI or a public client. The GUI opens two private Unix streams directly to the selected helper. One carries ordered JSON input batches, resize and palette commands with acknowledgements. A wakeup socket interrupts the PTY wait. Only an explicit queue rejection permits a bounded retry. The other stream carries absolute scroll offsets and display frames. A blocked display writer holds no emulator lock and cannot delay input acknowledgements.
+
+Display frames contain a JSON header and binary rows. After the initial snapshot, the helper projects damaged rows and the GUI shares unchanged rows between frames. A missing base revision requests a fresh snapshot. During sustained output the helper coalesces updates at up to 120 Hz. The UI consumes the latest decoded frame. The public JSON screen API stays available for automation.
+
+A separate metadata subscription per session updates the workspace cache even when a hidden pane has no display stream. Title and status changes wake the workspace without rendering the hidden terminal.
+
+This changes the private helper protocol. Restart Tuty and create fresh terminal sessions for the new build. Older development helpers cannot serve live attachments from this version. Finish any work in them before closing those tabs. Reopening the GUI on the same version preserves live sessions.
 
 Keep this boundary small. A future Ghostty experiment should be possible without changing workspace placement or CLI addressing. No second implementation is required in v1.
 
@@ -69,4 +77,4 @@ Keep this boundary small. A future Ghostty experiment should be possible without
 
 ## Open questions
 
-Measure snapshot and incremental update costs separately from control traffic. Choose screen encoding, batching and slow-client handling from the [stage 0 results](roadmap.md). A slow or absent GUI must never block PTY draining. Pin mutually compatible GPUI and editor dependencies after a working build. Record versions and measurements alongside the decision.
+Measure presentation latency on a physical display under sustained load separately from the [hidden-window input and paint checks](terminal-prototype.md).

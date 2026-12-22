@@ -21,20 +21,20 @@ Use **⌥⌘E** to open the [editor](docs/extensions.md#editor), **⌘P** to fin
 
 Closing a tab stops its sessions. Tuty asks first if work may be running. Closing the window keeps the application, its CLI, and terminal sessions running. Quit Tuty to stop the workspace API and leave terminal sessions running. See [closing and restoring terminals](docs/workspace.md#closing-terminals).
 
-The app and CLI use `~/Library/Application Support/Tuty/local/control.sock` by default.
+The app and CLI use `~/Library/Application Support/Tuty/local-v2/control.sock` by default.
 
 ```sh
-target/debug/tuty tree --json
-target/debug/tuty session list
-target/debug/tuty open --session <id>
-target/debug/tuty session terminate <id>
+target/release/tuty tree --json
+target/release/tuty session list
+target/release/tuty open --session <id>
+target/release/tuty session terminate <id>
 ```
 
 See [automation](docs/automation.md) for headless workflows and [verification](docs/terminal-prototype.md) for the native and load checks.
 
 ## Development
 
-Run `make` from the repository root to list the targets. `make build` builds debug binaries in `target/debug/` with the default Cargo configuration. `make app` also packages the binaries into the macOS app.
+Run `make` from the repository root to list the targets. `make build` builds debug binaries in `target/debug/` with the default Cargo configuration. `make app` builds release binaries and packages them into the macOS app.
 
 Run `make fmt` to apply formatting or `make verify` to check formatting, compile all workspace targets, run tests and run Clippy with warnings denied. The individual checks are available as `make fmt-check`, `make check`, `make test` and `make lint`.
 

@@ -1,6 +1,6 @@
 # Terminal verification
 
-The server owns each PTY, emulator and scrollback. A workspace window restores its layout and reconnects to live terminals. A dedicated window can also open a specific session by ID.
+Each terminal helper owns its PTY, emulator and scrollback. A workspace window restores its layout and reconnects to live terminals. A dedicated window can also open a specific session by ID.
 
 Run the verification suite from a logged-in macOS desktop session with the Xcode Metal Toolchain, Vim, htop and Python 3 installed:
 
@@ -20,6 +20,14 @@ The workspace scenario uses two projects with identically named tabs. It drags t
 The server tests exercise foreground and background jobs, a replacement session while confirmation is pending, a failed layout save and a restart after an explicit close. Run all destructive scenarios with a private socket and temporary shells.
 
 A daily-use milestone run on macOS 27.3 passed the native workspace, CLI and hook scenarios. The 32 background PTYs completed in 3.31 seconds. The median time from input to a matching foreground snapshot was 28.9 ms alone and 29.5 ms during that workload.
+
+### Interactive terminal latency
+
+Run `make test-interactive` for the optimized hidden-window check. It enables the UI driver and the assertions required by its reflection macros. Use `make app` for the normal release bundle without instrumentation.
+
+The fixture enables mouse reporting and writes a timestamp when its raw PTY reader receives a key. The driver sends 12 or 20 wheel commands of 20 lines each, immediately types one key, then sends 40 more. The check verifies delivery and order, records the first key separately and reports p95 for the remaining 40. A cursor movement identifies the corresponding GPUI paint. These timings start at driver dispatch and exclude hardware keyboard and display presentation latency. Another scenario checks three title changes in a background tab while a different tab remains selected.
+
+In three local optimized runs at 160×45, both 240 and 400 mouse reports arrived with all 41 keys every time. Across those runs p95 ranged from 0.59 to 2.88 ms to the child and from 1.79 to 7.61 ms to paint including the first key. The frame codec test at that size measured 101,596 bytes for a snapshot and 2,760 bytes for a single character edit. The historical control API snapshot timings above measure a different path.
 
 ### Input and editor checks
 

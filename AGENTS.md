@@ -112,7 +112,7 @@ src/
 
 ## Build and verification
 
-Run `make` from the repository root to list the development targets. Use `make build` for debug binaries, `make app` to package `target/Tuty.app` with the default Cargo configuration, and `make fmt` to apply formatting.
+Run `make` from the repository root to list the development targets. Use `make build` for debug binaries, `make app` to package `target/Tuty.app` in release mode, and `make fmt` to apply formatting.
 
 Put private unit tests in the owning module under `#[cfg(test)]`. Group integration tests by public workflow in the owning crate's `tests/` directory. Use isolated temporary sockets, directories and repositories. Clean up child processes even after failure. Prefer explicit readiness signals and bounded waits over sleeps.
 
