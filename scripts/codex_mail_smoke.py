@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from threading import Thread
 
-from smoke import AppProcess, BIN, Wire, until
+from smoke import AppProcess, BIN, Window, Wire, until
 
 
 class ModelFixture(BaseHTTPRequestHandler):
@@ -24,7 +24,7 @@ class ModelFixture(BaseHTTPRequestHandler):
             return
         tool = next((tool for tool in request.get("tools", []) if tool.get("name") == "mcp__tuty_mail__send"), None)
         namespace = next((tool for tool in request.get("tools", []) if tool.get("name") == "mcp__tuty_mail"), None)
-        assert tool is not None or namespace is not None, "Codex did not offer the Tuty mail tool"
+        assert tool is not None or namespace is not None, [(t.get("name"), t.get("type")) for t in request.get("tools", [])]
         item = {"type": "function_call", "call_id": "tuty-pair-fixture",
                 "arguments": json.dumps({"text": "Native Astra reply AG42"})}
         if tool is not None:
@@ -66,9 +66,9 @@ os.execv({codex!r}, [{codex!r}, *sys.argv[1:]])
 ''')
     traced_codex.chmod(0o700)
     config = root / "tuty.toml"
-    config.write_text('[[commands]]\nid = "user.codex-pair"\ntitle = "Open Codex Pair"\n'
-                      f'program = {json.dumps(str(BIN / "tuty"))}\n'
-                      f'args = {json.dumps(["agent", "codex-pair", "--codex", str(traced_codex)])}\n')
+    config.write_text('[[commands]]\nid = "user.codex-pair"\ntitle = "Codex + Codex"\n'
+                      f'program = {json.dumps(str(Path(__file__).resolve().with_name("tuty-codex-pair")))}\n'
+                      'args = []\n')
     config.chmod(0o600)
     codex_home = root / "codex"
     codex_home.mkdir()
@@ -90,7 +90,7 @@ wire_api = "responses"
 request_max_retries = 0
 stream_max_retries = 0
 ''')
-    environment = dict(PATH=os.environ["PATH"], HOME=str(root), CODEX_HOME=str(codex_home), SHELL="/bin/sh")
+    environment = dict(REVIEW_MODEL="gpt-5.4", TUTY_BIN=str(BIN / "tuty"), CODEX_BIN=str(traced_codex), PATH=os.environ["PATH"], HOME=str(root), CODEX_HOME=str(codex_home), SHELL="/bin/sh")
     server = wire = None
     launches = []
 
@@ -120,7 +120,25 @@ stream_max_retries = 0
                 arguments = ["agent", "codex", "--codex", str(traced_codex)]
                 program, args = ("/bin/zsh", ["-f"]) if interactive_shell else (str(BIN / "tuty"), arguments)
                 if pair:
-                    reply = cli("run", "user.codex-pair", "--workspace", workspace)
+                    cli("workspace", "select", workspace)
+                    window = Window(root, None)
+                    try:
+                        until(lambda: window.command("find id:sidebar-actions")["elements"])
+                        window.command("key cmd-shift-p")
+                        until(lambda: window.command("find role:textinput within=command-palette")["elements"])
+                        window.command("type Codex + Codex")
+                        window.command("key enter")
+                        def paired_tab():
+                            layout = cli("tree")
+                            for item in layout["tree"]["workspaces"]:
+                                if item["id"] == workspace:
+                                    for tab in item["tabs"]:
+                                        if tab["right"]:
+                                            return next(s["session"] for s in layout["surfaces"]
+                                                        if s["id"] == tab["left"])
+                        return until(paired_tab, timeout=15)
+                    finally:
+                        window.disconnect()
                 else:
                     reply = wire.request("launch", {"workspace": workspace, "placement": {"placement": "tab"},
                                                    "name": name, "program": program, "args": args})["value"]
@@ -183,6 +201,7 @@ stream_max_retries = 0
                     raise AssertionError("overlapping peer launch was accepted")
             assert cli("tree")["tree"] == before_pair
             until(lambda: all("OpenAI Codex" in text(id) for id in (sol, astra)), timeout=20)
+            assert not any("You are Astra" in json.dumps(r) or "You are Sol" in json.dumps(r) for r in model.requests)
             sent = cli("msg", "send", "--as", sol, "--peer", "Pair first letter AG42")
             assert sent["queued"] == [astra]
             until(lambda: "Native Astra reply AG42" in text(sol), timeout=12)
@@ -191,12 +210,14 @@ stream_max_retries = 0
             astra_requests = [request for request in model.requests if "Pair first letter AG42" in json.dumps(request)]
             assert astra_requests and "You are Astra" in json.dumps(astra_requests[0]), "Astra role was missing"
             assert astra_requests[0].get("reasoning", {}).get("effort") == "high", astra_requests[0].get("reasoning")
+            assert astra_requests[0]["model"] == "gpt-5.4"
             def thread_policy(marker, role):
                 for rollout in (codex_home / "sessions").rglob("*.jsonl"):
                     records = [json.loads(line) for line in rollout.read_text().rpartition("\n")[0].splitlines()]
                     if not any(record["type"] == "response_item" and record["payload"].get("role") == "user"
                                and marker in json.dumps(record["payload"]) for record in records):
                         continue
+                    assert "Tuty mail" not in json.dumps([r for r in records if r["payload"].get("role") == "user"])
                     assert any(record["type"] == "response_item" and record["payload"].get("role") == "developer"
                                and f"You are {role}" in json.dumps(record["payload"]) for record in records), role
                     for record in records:
