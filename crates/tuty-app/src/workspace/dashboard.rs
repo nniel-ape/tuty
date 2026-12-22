@@ -822,12 +822,30 @@ impl WorkspaceView {
                         let painted = dashboard.painted.clone();
                         let colors = crate::settings::colors(cx).clone();
                         let terminal_bg = colors.background_hsla();
+                        let weight = if !split {
+                            1.
+                        } else if index == 0 {
+                            f32::from(tile.ratio)
+                        } else {
+                            f32::from(1000 - tile.ratio)
+                        };
+                        let compact = stacked && (height - px(3.)) * (weight / 1000.) < px(60.);
+                        let label_strip = if compact && label.is_some() {
+                            (width / 3.).min(px(120.))
+                        } else {
+                            px(0.)
+                        };
                         let draw = preview::Renderer {
                             colors,
                             family: theme.mono_font_family.clone(),
                             base_size: theme.mono_font_size,
                             symbol_fallback: crate::settings::symbol_fallback(cx),
-                            top_padding: if label.is_some() { px(27.) } else { px(6.) },
+                            top_padding: if label.is_some() && !compact {
+                                px(27.)
+                            } else {
+                                px(6.)
+                            },
+                            left_reserved: label_strip,
                         };
                         let has_preview = frame.is_some();
                         let description = frame.as_ref().map(|frame| {
@@ -845,13 +863,6 @@ impl WorkspaceView {
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         });
-                        let weight = if !split {
-                            1.
-                        } else if index == 0 {
-                            f32::from(tile.ratio)
-                        } else {
-                            f32::from(1000 - tile.ratio)
-                        };
                         let side = match (stacked, index) {
                             (true, 0) => "Top",
                             (true, _) => "Bottom",
@@ -940,9 +951,16 @@ impl WorkspaceView {
                             .children(label.map(|label| {
                                 div()
                                     .absolute()
-                                    .left_2()
-                                    .right_2()
-                                    .top_2()
+                                    .when(compact, |badge| {
+                                        badge
+                                            .left_0()
+                                            .top_0()
+                                            .bottom_0()
+                                            .w(label_strip)
+                                            .px_1()
+                                            .overflow_hidden()
+                                    })
+                                    .when(!compact, |badge| badge.left_2().right_2().top_2())
                                     .flex()
                                     .items_center()
                                     .gap_1()
