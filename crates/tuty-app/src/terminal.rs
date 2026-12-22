@@ -1,6 +1,7 @@
 //! Terminal view and interaction. The only terminal state here is a projection.
 pub(super) mod colors;
 mod input;
+pub(super) use input::bind_input;
 pub(crate) mod paste;
 mod selection;
 use crate::settings::{self, Cursor};

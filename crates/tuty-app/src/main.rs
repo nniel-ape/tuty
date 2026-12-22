@@ -192,6 +192,7 @@ fn main() -> Result<()> {
     app.on_reopen(enqueue_workspace);
     app.run(move |cx| {
         init(cx);
+        terminal::bind_input(cx);
         let startup = settings::Startup::load();
         workspace::contributions::start(path.clone(), startup.enabled_extensions(), cx);
         cx.set_global(LocalApp {

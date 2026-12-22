@@ -89,6 +89,37 @@ class UI(Window):
         assert observed == session, (name, observed, session)
 
 
+def terminal_keys(ui, root):
+    """Read through a final marker to catch duplicated or missing key events."""
+    client = root / "keys.py"
+    client.write_text(r"""import os, signal, termios, tty
+before = termios.tcgetattr(0)
+try:
+    tty.setraw(0)
+    signal.alarm(12)
+    os.write(1, b"\033]0;Keys ready\007")
+    data = b""
+    while not data.endswith(b"!"):
+        chunk = os.read(0, 128)
+        if not chunk:
+            break
+        data += chunk
+    with open("keys.data", "wb") as out:
+        out.write(data)
+finally:
+    termios.tcsetattr(0, termios.TCSANOW, before)
+    os.write(1, b"\033]0;Keys finished\007")
+""")
+    ui.type(shlex.join([sys.executable, str(client)]))
+    until(lambda: ui.status() == "Keys ready")
+    for key in "shift-tab tab ctrl-c ctrl-d escape enter up f1".split():
+        ui.command("key " + key)
+    ui.command("type !")
+    until(lambda: ui.status() == "Keys finished")
+    data = (root / "Orchard" / "keys.data").read_bytes()
+    assert data == b"\x1b[Z\t\x03\x04\x1b\r\x1b[A\x1bOP!", data
+
+
 def mouse_reporting(ui, root):
     """Use a real PTY mouse client. Never read or replace the system clipboard."""
     client = root / "mouse.py"
@@ -567,6 +598,8 @@ def main():
         dedicated = launch("Session diagnostics")["session"]["id"]
         ui = UI(root, dedicated)
         until(lambda: ui.status() == "Terminal")
+        terminal_keys(ui, root)
+        checks.append("terminal navigation and control keys reach the PTY exactly once")
         mouse_reporting(ui, root)
         checks.append("Shift opens the local menu and a TUI receives exactly one right press and release")
         ui.type(r"printf '\033]0;Continuous integration / debug output with a very long title\007'")

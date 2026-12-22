@@ -1,4 +1,4 @@
-//! Native text services edit only the local IME composition, never the PTY buffer.
+//! Terminal key routing and native text services for the local IME composition.
 use super::TerminalView;
 use gpui_kit::{
     Bounds, ClipboardItem, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window,
@@ -6,6 +6,66 @@ use gpui_kit::{
 };
 use std::ops::Range;
 use tuty_protocol::Input;
+
+/// Run after Kit initialization, before registering Tuty actions. GPUI resolves
+/// actions before key-down listeners. Shadow inherited shortcuts only in terminal
+/// focus, including complete sequences so their prefixes never delay typing.
+pub(crate) fn bind_input(cx: &mut gpui_kit::App) {
+    use gpui_kit::{
+        KeyBinding, KeyBindingContextPredicate, KeyContext, NoAction,
+        component::menu::ShowContextMenu,
+    };
+    use std::{collections::BTreeSet, rc::Rc};
+
+    let os = cx.platform_info().os;
+    let root = [
+        KeyContext::new_with_defaults(os),
+        KeyContext::parse("Root").expect("valid Kit root context"),
+    ];
+    let terminal =
+        Rc::new(KeyBindingContextPredicate::parse("Terminal").expect("valid terminal context"));
+    let shortcuts: BTreeSet<_> = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .filter(|binding| {
+            binding
+                .predicate()
+                .is_none_or(|p| p.depth_of(&root).is_some())
+        })
+        .filter(|binding| !binding.action().as_any().is::<ShowContextMenu>())
+        .filter(|binding| {
+            binding
+                .keystrokes()
+                .first()
+                .is_some_and(|key| !key.modifiers().platform)
+        })
+        .map(|binding| {
+            binding
+                .keystrokes()
+                .iter()
+                .map(|key| key.unparse(os))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    let bindings: Vec<_> = shortcuts
+        .iter()
+        .map(|keys| {
+            KeyBinding::load(
+                keys,
+                Box::new(NoAction {}),
+                Some(terminal.clone()),
+                false,
+                None,
+                cx,
+            )
+            .expect("GPUI must parse its own serialized key bindings")
+        })
+        .collect();
+    cx.bind_keys(bindings);
+}
+
 impl EntityInputHandler for TerminalView {
     fn text_for_range(
         &mut self,
@@ -185,30 +245,115 @@ mod workflows {
         cx.update(gpui_kit::init);
         let (connection, requests) = Connection::for_test();
         let id = SessionId::new();
+        let handle = cx.add_window(|window, cx| {
+            crate::settings::Startup::for_test().install(window, cx);
+            running_view(connection, id, window, cx)
+        });
+        (handle, requests, id)
+    }
+
+    fn running_view(
+        connection: Connection,
+        id: SessionId,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<TerminalView>,
+    ) -> TerminalView {
         let mut emulator = Terminal::new(Size::default());
         emulator.advance("界e\u{301}\r\nnext".as_bytes());
         let screen = Arc::new(emulator.screen(0, Status::Running));
-        let handle = cx.add_window(|window, cx| {
-            crate::settings::Startup::for_test().install(window, cx);
-            let mut view = TerminalView::with_connection(connection, window, cx);
-            view.apply(
-                Updates {
-                    active: Some(SessionInfo {
-                        id,
-                        pid: 1,
-                        cwd: PathBuf::from("/tmp"),
-                        title: "Test".into(),
-                        status: Status::Running,
-                    }),
-                    connected: Some(true),
-                    screen: Some(screen),
-                    ..Updates::default()
-                },
-                cx,
+        let mut view = TerminalView::with_connection(connection, window, cx);
+        view.apply(
+            Updates {
+                active: Some(SessionInfo {
+                    id,
+                    pid: 1,
+                    cwd: PathBuf::from("/tmp"),
+                    title: "Test".into(),
+                    status: Status::Running,
+                }),
+                connected: Some(true),
+                screen: Some(screen),
+                ..Updates::default()
+            },
+            cx,
+        );
+        view
+    }
+
+    #[gpui_kit::test]
+    fn terminal_owns_navigation_keys(cx: &mut TestAppContext) {
+        use gpui_kit::{AppContext, KeyBinding, base::Root};
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys([
+                KeyBinding::new("f5", Copy, None),
+                KeyBinding::new("f6 f7", Paste, Some("Root")),
+            ]);
+            super::bind_input(cx);
+            crate::workspace::bind(cx);
+
+            use gpui_kit::{KeyContext, Keystroke, component::menu::ShowContextMenu};
+            let map = cx.key_bindings();
+            let map = map.borrow();
+            let root = KeyContext::parse("Root").unwrap();
+            let f5 = Keystroke::parse("f5").unwrap();
+            assert!(
+                !map.bindings_for_input(&[f5], std::slice::from_ref(&root))
+                    .0
+                    .is_empty()
             );
-            view
+            for terminal in ["Terminal", "Terminal StandaloneTerminal"] {
+                let path = [root.clone(), KeyContext::parse(terminal).unwrap()];
+                for binding in map.bindings() {
+                    let Some(first) = binding.keystrokes().first() else {
+                        continue;
+                    };
+                    if first.modifiers().platform {
+                        continue;
+                    }
+                    let (actions, pending) =
+                        map.bindings_for_input(std::slice::from_ref(first), &path);
+                    assert!(!pending, "terminal key delayed: {first:?}");
+                    assert!(
+                        actions
+                            .iter()
+                            .all(|b| b.action().as_any().is::<ShowContextMenu>()),
+                        "terminal key intercepted: {first:?}"
+                    );
+                }
+            }
         });
-        (handle, requests, id)
+        let (connection, requests) = Connection::for_test();
+        let id = SessionId::new();
+        let window = cx.add_window(|window, cx| {
+            crate::settings::Startup::for_test().install(window, cx);
+            let view = cx.new(|cx| running_view(connection, id, window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.simulate_keystrokes(window.into(), "shift-tab tab f5 f6 f7");
+        let keys: Vec<_> = requests
+            .try_iter()
+            .filter_map(|command| match command {
+                Command::Request(Request::Input {
+                    id: target,
+                    input: Input::Key(key),
+                }) => {
+                    assert_eq!(target, id);
+                    Some((key.name, key.shift))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("tab".to_owned(), true),
+                ("tab".to_owned(), false),
+                ("f5".into(), false),
+                ("f6".into(), false),
+                ("f7".into(), false)
+            ]
+        );
     }
 
     fn next_text_input(requests: &Receiver<Command>) -> Result<Command, TryRecvError> {
