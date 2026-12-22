@@ -45,7 +45,7 @@ See [keyboard interaction](design.md#keyboard-interaction) for focus and selecti
 3. On startup the workspace service reconciles saved bindings with the private session records before returning the tree. Live sessions keep their IDs. An unavailable owner retains its ID until its loss can be established. A replacement shell receives a new ID.
 4. An attachment provides the current screen and scrollback. A stale display resynchronizes from a snapshot. Mutating operations with an uncertain response are never replayed automatically.
 5. Closing a tab and explicitly terminating a terminal end the identified processes. A natural exit leaves a final screen and status for the workspace to retrieve.
-6. Dashboard requests a bounded viewport sample over a read-only connection. The workspace window retains its controlling attachments and defers PTY resize while Dashboard is open.
+6. Dashboard requests a bounded viewport sample over a read-only connection. Thumbnails fit the sample width, showing rows near the cursor for shells and fitting both axes for alternate screens. The workspace window retains its controlling attachments and defers PTY resize while Dashboard is open.
 
 ## Terminal boundary
 

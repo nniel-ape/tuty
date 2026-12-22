@@ -19,7 +19,7 @@ Terminal Paste (⌘V, the context menu or enabled right-click paste) inserts cop
 
 Open the [Command Palette](architecture.md#command-palette) with a configurable shortcut. Show a compact floating search field above the current view, preserving the active surface.
 
-Use fuzzy matching. Label results by kind, show workspace names for duplicate tab titles and display assigned shortcuts beside commands. Arrow keys move the selection without changing the workspace. Enter activates the selected result. Escape restores the original focus without sending keystrokes to the terminal.
+With an empty query, show up to five recently invoked commands that are available in the current context. Tuty remembers invocations from the palette, menus and shortcuts across restarts. On an empty query, use an arrow key or click a row to choose a command. Use fuzzy matching for typed queries. Label results by kind, show workspace names for duplicate tab titles and display assigned shortcuts beside commands. Arrow keys move the selection without changing the workspace. Enter activates the selected result. Escape restores the original focus without sending keystrokes to the terminal.
 
 Support keyboard navigation across workspaces, tabs and panes. Route ordinary typing to the focused surface. Preserve terminal shortcuts unless an application binding explicitly handles them.
 
@@ -72,7 +72,7 @@ Click Editor to open its working view. Click Git to inspect the branch and appro
 
 Startup and **Reset to Defaults** select **Tuty Dark**, with a near-black interface (`#0A0A0A`) and a black terminal. **Tuty Porcelain** uses warm `#FFF8EE` for both backgrounds. **Tuty Aubergine** uses smoky plum `#1C181E` with `#221D25` panels. **System** follows the saved light and dark choices. Missing or mismatched interface themes fall back to Porcelain for light mode and Dark for dark mode.
 
-Dark and Aubergine use `#F47A42` for focus, the active tab indicator and primary buttons. Links and primary button hover use `#F59869`. Dark uses graphite `#262626` for active rows and `#404040` for text selection. Aubergine uses `#352E39` and `#4A3F4F` respectively. Porcelain retains Tangerine (`#FF621F`), Soft Orange hover (`#FF854D`), dark orange links (`#873400`) and pale plum selection. Sidebar notification text and counts use the link foreground. Command-hover underlines follow the terminal palette. Normal and muted text, links, primary labels and default terminal text target at least 4.5:1 contrast.
+Focused controls use a thin neutral line. Dark and Aubergine use `#F47A42` for the active tab indicator and primary buttons. Links and primary button hover use `#F59869`. Dark uses graphite `#262626` for active rows and `#404040` for text selection. Aubergine uses `#352E39` and `#4A3F4F` respectively. Porcelain retains Tangerine (`#FF621F`), Soft Orange hover (`#FF854D`), dark orange links (`#873400`) and pale plum selection. Sidebar notification text and counts use the link foreground. Command-hover underlines follow the terminal palette. Normal and muted text, links, primary labels and default terminal text target at least 4.5:1 contrast.
 
 **Appearance → Dock icon** defaults to **Follow Theme**. The running app uses **Plum** for dark interfaces and **Orange** for light interfaces, independent of terminal colors. Choosing either icon explicitly pins it across theme changes and restarts. The application bundle uses Plum in Finder.
 
