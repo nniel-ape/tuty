@@ -46,6 +46,8 @@ fn luminance(color: Hsla) -> f32 {
 
 impl Ui {
     pub fn apply(self, t: &mut Theme) {
+        t.focus_ring = false;
+        let focus = rgb(if t.is_dark() { 0x858585 } else { 0x707070 });
         let c = &mut t.colors;
         c.background = self.background;
         c.foreground = self.text;
@@ -93,7 +95,7 @@ impl Ui {
         c.title_bar = self.background;
         c.title_bar_border = self.border;
         c.primary = self.accent;
-        c.ring = self.accent;
+        c.ring = focus.into();
     }
 }
 #[derive(Deserialize)]
@@ -317,6 +319,11 @@ mod tests {
         };
         for entry in Catalog::builtin().0 {
             let mut theme = Theme::default();
+            theme.mode = if entry.dark {
+                gpui_kit::component::ThemeMode::Dark
+            } else {
+                gpui_kit::component::ThemeMode::Light
+            };
             entry.ui.apply(&mut theme);
             let c = theme.colors;
             for bg in [c.sidebar, c.list_hover, c.sidebar_accent] {
@@ -331,11 +338,10 @@ mod tests {
             for bg in [c.button, c.button_hover, c.button_active] {
                 check(c.button_foreground, bg);
             }
-            assert_eq!(
-                c.ring,
-                Hsla::from(rgb(if entry.dark { 0xf47a42 } else { 0xff621f }))
-            );
-            assert_eq!(c.primary, c.ring);
+            assert!(!theme.focus_ring);
+            assert_eq!(c.ring.s, 0.);
+            let accent = Hsla::from(rgb(if entry.dark { 0xf47a42 } else { 0xff621f }));
+            assert_eq!(c.primary, accent);
             assert_eq!(c.button_primary_foreground, gpui_kit::black());
             assert_eq!(c.link_hover, c.link);
             assert_eq!(c.link_active, c.link);
