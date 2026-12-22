@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from smoke import AppProcess, BIN, Window, until
+from smoke import AppProcess, BIN, Window, Wire, until
 
 
 def main():
@@ -118,6 +118,78 @@ args = [{json.dumps(str(hook))}]
         until(lambda: not window.command("find id:switching-terminal")["elements"])
         window.command("key cmd-shift-r")
         from_shortcut = next_session(old, root / "Alpha")
+
+        def recent_is_first(title="Print project root", selected=False):
+            elements = window.command("find role:listboxoption within=command-palette")["elements"]
+            return bool(elements and elements[0]["label"] == title
+                        and elements[0]["selected"] == selected)
+
+        window.command("key cmd-shift-l")
+        until(recent_is_first)
+        window.command("key escape")
+        window.close()
+        window = None
+        assert server.poll() is None
+        window = Window(root, None)
+        window.command("key cmd-shift-l")
+        until(recent_is_first)
+        window.command("key escape")
+        window.command("key cmd-q", allow_disconnect=True)
+        assert server.wait(timeout=8) == 0
+        assert json.loads((root / "command-history.json").read_text())["tuty_recent_commands"].count(
+            "user:user.print-root"
+        ) == 1
+        window.disconnect()
+        window = None
+        server = AppProcess(socket, config=config)
+        window = Window(root, None)
+        until(lambda: window.command("find id:sidebar-actions")["elements"])
+        window.command("key cmd-shift-l")
+        until(recent_is_first)
+        window.command("key escape")
+        window.command("click id:new-tab")
+        menu_item = 'role:menuitem label:"New Terminal Tab"'
+        until(lambda: window.command("find " + menu_item)["elements"])
+        old = sessions()
+        window.command("click " + menu_item)
+        created, = until(lambda: sessions().keys() - old.keys())
+        until(lambda: not window.command("find id:switching-terminal")["elements"])
+        window.command("key cmd-shift-l")
+        until(lambda: recent_is_first("New terminal tab"))
+        window.command("key enter")
+        until(lambda: recent_is_first("New terminal tab"))
+        assert not sessions().keys() - old.keys() - {created}
+        window.command("type Print project root")
+        until(lambda: recent_is_first(selected=True))
+
+        window.command("key escape")
+        workspace_window, = window.command("windows")["windows"]
+        wire = Wire(socket)
+        try:
+            wire.request("open_window", {"session": from_shortcut})
+        finally:
+            wire.close()
+
+        def dedicated_window():
+            return next((item for item in window.command("windows")["windows"]
+                         if item["id"] != workspace_window["id"]), None)
+
+        terminal_window = until(dedicated_window)
+        window.command(f'target {terminal_window["id"]}')
+        until(lambda: window.command("find id:reconnect")["elements"])
+        window.command("click id:reconnect")
+        window.command(f'target {workspace_window["id"]}')
+        window.command("key cmd-shift-l")
+        until(lambda: recent_is_first("Reconnect"))
+        window.command("key escape")
+        window.command(f'target {terminal_window["id"]}')
+        old = sessions()
+        window.command("key cmd-t")
+        until(lambda: sessions().keys() - old.keys())
+        window.command(f'target {workspace_window["id"]}')
+        window.command("key cmd-shift-l")
+        until(lambda: recent_is_first("New terminal tab"))
+
         print(json.dumps({"passed": True, "artifacts": str(root), "headless": headless,
                           "palette": from_palette, "shortcut": from_shortcut,
                           "project_root": str((root / "Alpha").resolve())}, indent=2))

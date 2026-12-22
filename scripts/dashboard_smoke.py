@@ -80,6 +80,40 @@ def main():
         assert abs(pane_bounds(left)["y"] - pane_bounds(right)["y"]) < 2
         assert pane_bounds(left)["width"] > pane_bounds(right)["width"] * 1.7
         command("screenshot " + str(root / "dashboard-wide.png"))
+        # Color the last cells of the existing PTY viewport. The thumbnail
+        # can get very small without changing the terminal's own dimensions.
+        right_session = right["session"]["id"]
+        right_size = write(alpha / "size-right", right_session, "stty size > size-right")
+        rows, columns = map(int, right_size.split())
+        shell_columns = int(before.split()[1])
+        wire.request("session_input", {"id": session, "input": {"Text":
+            f"printf '\\033[2J\\033[HLEFT界\\033[1;{shell_columns}H\\033[45mX\\033[0m\\033[1;7H'; sleep 60\r"}})
+        wire.request("session_input", {"id": right_session, "input": {"Text":
+            f"printf '\\033[?1049h\\033[2J\\033[HALT界\\033[{rows};{columns}H\\033[46mY\\033[0m\\033[H'; sleep 60\r"}})
+        right_thumbnail = "dashboard-thumbnail-" + right["surface"]
+        until(lambda: any("ALT界" in item["label"] and "Y" in item["label"]
+                          for item in shown(right_thumbnail)))
+        until(lambda: any("LEFT界" in item["label"] and "X" in item["label"]
+                          for item in shown(thumbnail)))
+        for ratio in (500, 100, 900):
+            action("resize", tab=tab, ratio=ratio)
+            until(lambda: abs(pane_bounds(left)["width"] /
+                              (pane_bounds(left)["width"] + pane_bounds(right)["width"])
+                              - ratio / 1000) < 0.02)
+            command("screenshot " + str(root / f"dashboard-ratio-{ratio}.png"))
+        wire.request("activity", {"id": session,
+                                  "update": {"kind": "notification", "text": "Compact preview"}})
+        wire.request("set_split", {"session": session, "mode": "on", "axis": "horizontal"})
+        action("resize", tab=tab, ratio=100)
+        until(lambda: pane_bounds(right)["y"] > pane_bounds(left)["y"]
+              and pane_bounds(left)["height"] < 35)
+        command("screenshot " + str(root / "dashboard-stacked-100.png"))
+        wire.request("activity", {"id": session, "update": {"kind": "notification", "text": None}})
+        wire.request("set_split", {"session": session, "mode": "on", "axis": "vertical"})
+        until(lambda: abs(pane_bounds(right)["y"] - pane_bounds(left)["y"]) < 2)
+        wire.request("session_input", {"id": session, "input": {"Text": "\x03"}})
+        wire.request("session_input", {"id": right_session, "input": {"Text": "\x03printf '\\033[?1049l'\r"}})
+        action("resize", tab=tab, ratio=650)
         project_header = "dashboard-project-" + project
         command("click id:" + project_header)
         until(lambda: not shown("dashboard-pane-" + left["surface"]))
