@@ -912,6 +912,30 @@ impl Model {
         Ok((surface, tab))
     }
 
+    pub fn add_peer(&mut self, session: SessionId, directory: &Path) -> Result<SurfaceId> {
+        ensure!(
+            directory.is_absolute() && directory.is_dir(),
+            "expected an existing absolute terminal directory"
+        );
+        let (workspace, tab) = self.terminal_tab(Some(session))?;
+        let left = tab.left;
+        ensure!(
+            self.surfaces.get(&left).and_then(|surface| surface.session) == Some(session),
+            "peer launch requires the primary terminal"
+        );
+        let launch = Launch {
+            workspace,
+            cwd: None,
+            placement: Placement::Right { tab: tab.id },
+            name: None,
+            program: None,
+            args: Vec::new(),
+        };
+        let (surface, _) = self.add(&launch, directory.to_path_buf(), false)?;
+        self.apply(LayoutAction::Focus { surface: left })?;
+        Ok(surface)
+    }
+
     pub fn new_tab_location(
         &self,
         placement: NewTabPlacement,

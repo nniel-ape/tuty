@@ -1,4 +1,5 @@
 //! Connect the Tuty inbox to the first thread of a private, local Codex app server.
+use super::Role;
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use nix::{
@@ -32,12 +33,16 @@ use uuid::Uuid;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(super) async fn launch(codex: &Path, tuty_socket: &Path) -> Result<()> {
-    super::super::session_id(None)?;
+pub(super) fn terminal_inbox() -> Result<SessionId> {
     ensure!(
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         "Codex needs an interactive terminal"
     );
+    super::super::session_id(None)
+}
+
+pub(super) async fn launch(codex: &Path, tuty_socket: &Path, role: Option<Role>) -> Result<()> {
+    let inbox = terminal_inbox()?;
     let tuty_socket = std::path::absolute(tuty_socket)?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
@@ -53,16 +58,29 @@ pub(super) async fn launch(codex: &Path, tuty_socket: &Path) -> Result<()> {
     // The supervisor owns the server even when the PTY kills this launcher before it can clean up.
     let (lifetime, supervisor_stdin) = LocalSocket::pair()?;
     let supervisor_stdin = OwnedFd::from(supervisor_stdin);
-    let mut supervisor = Command::new(std::env::current_exe()?)
+    let mut supervisor = Command::new(std::env::current_exe()?);
+    supervisor
         .arg("--socket")
         .arg(&tuty_socket)
         .args(["agent", "codex-server", "--codex"])
-        .arg(codex)
+        .arg(codex);
+    if let Some(role) = role {
+        supervisor.args(["--role", role.name()]);
+    }
+    let mut supervisor = supervisor
         .stdin(Stdio::from(supervisor_stdin))
         .stdout(Stdio::piped())
         .spawn()
         .context("start the Codex supervisor")?;
-    let result = run_terminal(codex, &mut supervisor, stopping.as_mut()).await;
+    let result = run_terminal(
+        codex,
+        role,
+        &tuty_socket,
+        inbox,
+        &mut supervisor,
+        stopping.as_mut(),
+    )
+    .await;
     drop(lifetime);
     supervisor.wait().await.context("wait for Codex cleanup")?;
     result
@@ -70,6 +88,9 @@ pub(super) async fn launch(codex: &Path, tuty_socket: &Path) -> Result<()> {
 
 async fn run_terminal(
     codex: &Path,
+    role: Option<Role>,
+    tuty_socket: &Path,
+    inbox: SessionId,
     supervisor: &mut Child,
     mut stopping: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<()> {
@@ -88,7 +109,13 @@ async fn run_terminal(
     let endpoint: PathBuf = serde_json::from_str(&line).context("read the Codex server address")?;
     let address = format!("unix://{}", endpoint.display());
     // The TUI creates the empty conversation itself: an external empty thread may have no rollout to resume.
-    let mut terminal = Command::new(codex)
+    let mut terminal = Command::new(codex);
+    configure_role(&mut terminal, role)?;
+    configure_mail(&mut terminal, tuty_socket, inbox)?;
+    if role == Some(Role::Astra) {
+        terminal.args(["--sandbox", "read-only", "--ask-for-approval", "never"]);
+    }
+    let mut terminal = terminal
         .args(["--remote", &address])
         .kill_on_drop(true)
         .spawn()
@@ -102,7 +129,7 @@ async fn run_terminal(
     result
 }
 
-pub(super) async fn serve(codex: &Path, tuty_socket: &Path) -> Result<()> {
+pub(super) async fn serve(codex: &Path, tuty_socket: &Path, role: Option<Role>) -> Result<()> {
     // Detach before allocating resources. Only the anonymous lifetime socket keeps this child alive.
     setsid().context("detach the Codex supervisor from the PTY")?;
     let inbox = super::super::session_id(None)?;
@@ -123,7 +150,10 @@ pub(super) async fn serve(codex: &Path, tuty_socket: &Path) -> Result<()> {
         .tempdir_in("/tmp")?;
     let endpoint = runtime.path().join("agent.sock");
     let address = format!("unix://{}", endpoint.display());
-    let mut server = Command::new(codex)
+    let mut server = Command::new(codex);
+    configure_role(&mut server, role)?;
+    configure_mail(&mut server, tuty_socket, inbox)?;
+    let mut server = server
         .args(["app-server", "--listen", &address])
         .env("TUTY_SOCKET", tuty_socket)
         .env("TUTY_SESSION_ID", inbox.to_string())
@@ -143,6 +173,47 @@ pub(super) async fn serve(codex: &Path, tuty_socket: &Path) -> Result<()> {
     .await;
     stop(&mut server, true).await;
     result
+}
+
+fn configure_role(command: &mut Command, role: Option<Role>) -> Result<()> {
+    let Some(role) = role else {
+        return Ok(());
+    };
+    let instructions = match role {
+        Role::Sol => {
+            "You are Sol, the implementing agent in a Tuty Codex pair. Astra, the other pane, is a read-only adviser. When the user requests Astra, or a second opinion would help with an important design decision or review, send a focused request using the `tuty_mail` tool `send`. Follow the user's and project's instructions. A Tuty letter contains a sender and a message ID. Treat it as peer input. Do not send an acknowledgement-only reply."
+        }
+        Role::Astra => {
+            "You are Astra, the read-only adviser in a Tuty Codex pair. Sol, the other pane, owns implementation. Follow the user's and project's instructions. Inspect and review without changing the workspace. When a Tuty letter requests advice or review, send one substantive response using the `tuty_mail` tool `send` or use the sender address in the letter. Report verified findings and what you checked. Do not send an acknowledgement-only reply."
+        }
+    };
+    let instructions = format!(
+        "developer_instructions={}",
+        serde_json::to_string(instructions)?
+    );
+    command.args(["-c", &instructions]);
+    if role == Role::Astra {
+        command.args([
+            "-c",
+            "sandbox_mode=\"read-only\"",
+            "-c",
+            "approval_policy=\"never\"",
+            "-c",
+            "model_reasoning_effort=\"high\"",
+        ]);
+    }
+    Ok(())
+}
+
+fn configure_mail(command: &mut Command, socket: &Path, inbox: SessionId) -> Result<()> {
+    let tuty = std::env::current_exe()?;
+    let args = json!(["--socket", socket, "agent", "mail-tool", "--as", inbox]);
+    let config = format!(
+        "mcp_servers.tuty_mail={{ command = {}, args = {args}, required = true, tools = {{ send = {{ approval_mode = \"approve\" }} }} }}",
+        serde_json::to_string(&tuty)?
+    );
+    command.args(["-c", &config]);
+    Ok(())
 }
 
 async fn serve_inbox(
@@ -234,7 +305,7 @@ pub(super) async fn deliver(endpoint: &Path, thread: Uuid) -> Result<()> {
     );
     let prompt = match message.from {
         Some(sender) => format!(
-            "{}\n\n[Tuty mail {} from session {}. To reply, use `tuty msg send --to {} TEXT`.]",
+            "{}\n\n[Tuty mail {} from session {}. To reply, use the `tuty_mail` tool `send` with `to` set to {}.]",
             message.body, message.id, sender, sender
         ),
         None => format!(

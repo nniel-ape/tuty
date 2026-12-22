@@ -429,6 +429,12 @@ pub enum Request {
         confirmed: bool,
     },
     Launch(Launch),
+    LaunchPeer {
+        session: SessionId,
+        cwd: PathBuf,
+        program: String,
+        args: Vec<String>,
+    },
     LaunchTab(NewTab),
     DuplicateTab {
         session: Option<SessionId>,

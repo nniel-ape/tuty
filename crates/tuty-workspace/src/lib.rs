@@ -540,6 +540,12 @@ struct Connection {
 }
 enum LaunchRequest {
     Terminal(Launch),
+    Peer {
+        session: SessionId,
+        cwd: PathBuf,
+        program: String,
+        args: Vec<String>,
+    },
     Tab(NewTab),
     Duplicate(Option<SessionId>),
     Restore(SurfaceId),
@@ -982,6 +988,15 @@ impl Connection {
                     let (surface, _) = next.add(&launch, cwd.clone(), false).map_err(invalid)?;
                     (surface, cwd, launch.program, launch.args)
                 }
+                LaunchRequest::Peer {
+                    session,
+                    cwd,
+                    program,
+                    args,
+                } => {
+                    let surface = next.add_peer(session, &cwd).map_err(invalid)?;
+                    (surface, cwd, Some(program), args)
+                }
                 LaunchRequest::Tab(tab) => {
                     let (workspace, anchor, after) =
                         next.new_tab_location(tab.placement).map_err(invalid)?;
@@ -1348,6 +1363,9 @@ impl Connection {
                     self.launch(LaunchRequest::Split { session, mode, axis }).await?
                 }
                 Request::Launch(launch) => self.launch(LaunchRequest::Terminal(launch)).await?,
+                Request::LaunchPeer { session, cwd, program, args } => {
+                    self.launch(LaunchRequest::Peer { session, cwd, program, args }).await?
+                }
                 Request::LaunchTab(tab) => self.launch(LaunchRequest::Tab(tab)).await?,
                 Request::DuplicateTab { session } => self.launch(LaunchRequest::Duplicate(session)).await?,
                 Request::OpenAuxiliary { key, cwd } => {
