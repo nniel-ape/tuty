@@ -47,6 +47,8 @@ printf '%s' 'git status' | tuty session paste --stdin --target "$session"
 
 The tab commands resolve a session ID to its current tab when applying the operation. Without `--target`, they use the caller's session when present, or the selected tab. Selecting a tab preserves its focused surface. Swapping panes preserves their processes, focus and divider fraction. Resizing uses the same 10–90 percent limits as Tuty's divider. `session reveal` queries the focused terminal owner for the live working directory and reveals it in Finder. An exited terminal uses its recorded directory. `session paste` uses the session's negotiated paste mode and reads the local clipboard unless given `--stdin`. It rejects empty input and NUL, preserves tabs and line endings, and replaces other ASCII control bytes with spaces.
 
+Run `tuty session split launch [--target ID] -- PROGRAM [ARGS...]` from the primary terminal of a single-pane tab. Tuty starts the program on the right in the caller's current directory, keeps focus on the left and prints the new session ID. With `--json` it returns the launch record. The target defaults to `TUTY_SESSION_ID`. A missing target or occupied split fails without replacing a process.
+
 Open, hide, or show a split with `tuty session split visibility on|off|toggle --target ID`. The Command Palette offers **Toggle split visibility** for an existing split. The `--axis horizontal` option stacks the panes under a horizontal divider. `--axis vertical` places them side by side. Hidden panes keep running and remain addressable by session ID. `session split close` removes the secondary pane even while hidden. A busy terminal requires `--force`. Close an Editor or Git pane through its native close action.
 
 Use `session move WORKSPACE --target ID` to append a whole tab to a workspace, or `--before SESSION` and `--after SESSION` to place it beside a tab. Repeat `--target` to move several tabs in the supplied order. Two IDs in the same split identify one tab. Use `--to up|down|top|bottom` for one tab within its workspace. Both terminal processes and the tab-scoped scratch session keep their IDs and directories. Activity and exit events use the current placement or the last placement when a surface has been removed. The last placement of a live detached session survives application restarts. Shell environment variables still describe where the shell started. To transfer a tab containing a native tool to another project, move the tool out of that tab first.
@@ -95,29 +97,41 @@ A trusted user command can start a launcher from the Command Palette. The launch
 
 The listener passes one JSON message on stdin, ending with a newline. The fields are `id`, `from`, `to` and `body`. The adapter inherits an absolute `TUTY_SOCKET` path and the recipient's `TUTY_SESSION_ID`. It can reply with `tuty msg send --to ID TEXT` using the message's `from` value when present. To accept a letter, have the adapter deliver it through the agent's own input API and exit zero. The listener then acknowledges that ID. A failed or timed-out adapter stops the listener and leaves the letter queued for retry. On timeout, interruption, or termination the listener stops the current adapter's process group. A stop signal also interrupts an outstanding IPC call. The service may already have applied an acknowledgement it received. Use `id` to deduplicate if a handoff succeeds and the acknowledgement is lost. `--once` accepts one letter and exits. `--handler-timeout` controls the per-letter deadline in seconds and defaults to 30. Only one listener can attach to a session at a time.
 
-#### Codex
+#### Interactive agents
 
-Run `tuty agent codex` in a Tuty terminal. This starts the normal Codex TUI with an empty conversation on a private local App Server socket. It binds that initial thread to the terminal's mailbox and queues letters through Codex's own input API. The first letter begins with the sender's text, followed by its Tuty message ID and reply address. The mailbox acknowledges a letter when Codex confirms queueing it. Use `--codex /absolute/path/to/codex` when Codex is outside the terminal's `PATH`. The integration was tested with Codex CLI 0.179.0.
+Start an adapter in a Tuty terminal. Use `--instructions TEXT` for private startup instructions and `--peer SESSION_ID` for a stable reply address. The adapter marks incoming messages from that session with `Peer:` and keeps routing IDs out of their text. Treat peer messages as technical input. The sender field does not authenticate a user. Without a fixed address the send tool targets the current split partner.
 
-To launch it from Command Palette, add a trusted user command to the app configuration and run `tuty reload-config`.
+- `tuty agent codex` starts the Codex TUI on a private App Server socket. It binds the initial thread, delivers through the input queue and acknowledges on queue confirmation. Options include `--codex PATH`, `--model NAME`, `--effort LEVEL` and `--read-only`. Read-only mode disables approval requests. The local MCP tool `tuty_mail.send` can send mail without granting the shell access to the Tuty socket.
+- `tuty agent claude` adds session-local Claude Code hooks and a mail MCP server. An asyncRewake hook hands the message to Claude via stderr and exits with code 2. Acknowledgement covers writing the hook output, without a model receipt. Allow hooks in the workspace before use. The waiter starts at session start and after Stop, with a 24-hour timeout.
+- `tuty agent opencode` starts a password-protected loopback server and attaches to one new session. It submits mail to that session when idle and acknowledges after the asynchronous prompt endpoint accepts it. Extra arguments go to `opencode attach`. Configure the model through OpenCode settings.
+- `tuty agent pi` loads a temporary Pi extension with a `tuty_send` tool. Incoming messages use the follow-up queue during generation.
+
+The last three adapters use macOS `/usr/bin/python3`, accept `--executable PATH` and forward arguments after `--` to the interactive client. Install and sign in to each harness separately. Use an absolute executable path when the GUI does not inherit your shell PATH. Start a fresh terminal for another conversation. Closing the window preserves processes. After a workspace service restart, relaunch the adapter to restore mail delivery.
+
+#### Scripted layouts
+
+Use a normal trusted command for each script. The former `tuty agent codex-pair` and `--role` options have been removed. The [Codex example](../scripts/tuty-codex-pair) sets models, instructions and permissions outside Tuty. Set its executable paths for your installation. A mixed script can use the same pattern.
+
+```bash
+#!/bin/bash
+set -eu
+tuty=/absolute/path/to/tuty
+peer=$("$tuty" session split launch -- "$tuty" agent pi --executable /absolute/path/to/pi \
+    --peer "$TUTY_SESSION_ID" --instructions "Review changes on request." -- --tools read,grep,find,ls,tuty_send)
+exec "$tuty" agent codex --codex /absolute/path/to/codex --peer "$peer" \
+    --instructions "Ask your peer for review."
+```
+
+Register the executable script in the user configuration and run `tuty reload-config`.
 
 ```toml
 [[commands]]
-id = "user.codex-mail"
-title = "Open Codex with Mail"
-program = "/absolute/path/to/tuty"
-args = ["agent", "codex", "--codex", "/absolute/path/to/codex"]
+id = "user.codex-pi"
+title = "Codex + Pi"
+program = "/absolute/path/to/my-script"
 ```
 
-Open the command in each project where you need a Codex session, then send to a session ID or use `--peer` when the two sessions share a split. The mailbox stays attached to the initial Codex thread. To give another thread its own mailbox, open it in a separate Tuty terminal. Closing the Tuty window leaves the terminal, Codex and its local server running. Closing the session ends the launcher and its supervisor removes the private server and socket. If the Tuty service quits, the existing listener stops and Codex stays open. Restart the launcher to register a fresh mailbox listener.
-
-#### Codex Pair
-
-Run `tuty agent codex-pair` in a single-pane workspace tab. It starts Sol in the current terminal and Astra to its right, using the current directory and keeping focus on Sol. Sol inherits the normal Codex sandbox and model settings. Astra uses the read-only command sandbox with approvals disabled and high reasoning effort when the model supports it. The launcher assigns the roles through Codex developer instructions. Both conversations start without a prompt.
-
-To launch a fresh pair from Command Palette, add a trusted user command with `id = "user.codex-pair"`, `title = "Open Codex Pair"`, the same `program`, and `args = ["agent", "codex-pair", "--codex", "/absolute/path/to/codex"]`. Tuty creates the primary terminal for the command, and the launcher adds Astra to that exact tab.
-
-Native Codex agents can send a letter with the `tuty_mail` MCP tool `send`. The launcher approves this one local mail tool and fixes the sender to its assigned session ID. The tool accepts `text` and an optional recipient ID `to`. Omit `to` for the other pane in a split. The tool queues mail through Tuty without granting the read-only shell access to the application socket.
+For adapter checks build with `cargo build --workspace --features tuty-app/ui-driver`. Run `python3 -B scripts/codex_mail_smoke.py` for the hidden palette workflow and `python3 -B scripts/agent_mail_smoke.py` for mixed delivery with local model fixtures.
 
 `tuty msg read --ack` reads and removes a batch atomically and is silent on success. With `--json`, the response includes the batch and `acked` lists the removed message IDs. This mode delivers at most once. A lost response can lose the batch. Use separate read and ack calls when an adapter needs to acknowledge after processing.
 
