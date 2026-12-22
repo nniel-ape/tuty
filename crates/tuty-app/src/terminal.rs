@@ -1,6 +1,7 @@
 //! Terminal view and interaction. The only terminal state here is a projection.
 pub(super) mod colors;
 mod input;
+pub(crate) mod paste;
 mod selection;
 use crate::settings::{self, Cursor};
 use crate::{
@@ -320,18 +321,32 @@ impl TerminalView {
             cx.notify();
             return;
         }
+        let reset_scroll = !matches!(input, Input::Focus(_) | Input::Mouse { .. });
+        self.queue_input(
+            reset_scroll,
+            |id| Command::Request(Request::Input { id, input }),
+            cx,
+        );
+    }
+
+    fn queue_input(
+        &mut self,
+        reset_scroll: bool,
+        command: impl FnOnce(SessionId) -> Command,
+        cx: &mut Context<Self>,
+    ) {
         if self.exited() || (!self.connected && self.bound.is_none()) {
             return;
         }
         if let Some(id) = self.bound.or_else(|| self.active.as_ref().map(|s| s.id)) {
-            if !matches!(input, Input::Focus(_) | Input::Mouse { .. }) {
+            if reset_scroll {
                 self.clear_selection();
                 if self.scroll_offset != 0 {
                     self.scroll_offset = 0;
                     self.command(Command::Scroll(0), cx);
                 }
             }
-            self.command(Command::Request(Request::Input { id, input }), cx);
+            self.command(command(id), cx);
         }
     }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -340,8 +355,8 @@ impl TerminalView {
         }
     }
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.send_input(Input::Paste(text), cx);
+        if let Some(item) = cx.read_from_clipboard() {
+            self.paste_item(item, paste::Kind::Normal, cx);
         }
     }
     fn select_screen(&mut self, _: &SelectScreen, _: &mut Window, cx: &mut Context<Self>) {
@@ -569,11 +584,11 @@ impl TerminalView {
         if !self.right_pressed && settings::current(cx).general.right_click_paste {
             if event.modifiers.shift {
                 self.paste(&Paste, window, cx);
-            } else if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            } else if let Some(item) = cx.read_from_clipboard() {
                 let (column, row) = self.position(event.position);
-                self.send_input(
-                    Input::RightClickPaste {
-                        text,
+                self.paste_item(
+                    item,
+                    paste::Kind::RightClick {
                         column,
                         row,
                         alt: event.modifiers.alt,

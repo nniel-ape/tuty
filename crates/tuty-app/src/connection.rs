@@ -20,6 +20,11 @@ pub(super) enum Command {
     Reconnect,
     Visibility(bool),
     Request(Request),
+    PasteImage {
+        id: SessionId,
+        image: gpui_kit::Image,
+        kind: crate::terminal::paste::Kind,
+    },
     Scroll(usize),
     Palette(TerminalPalette),
 }
@@ -188,6 +193,25 @@ impl Connection {
                             Command::Scroll(value) => {
                                 offset = value;
                                 revision = None;
+                            }
+                            Command::PasteImage { id, image, kind } => {
+                                let c = client
+                                    .as_mut()
+                                    .context("disconnected; image was not sent")?;
+                                let text = match crate::terminal::paste::save(
+                                    image,
+                                    &std::env::temp_dir(),
+                                ) {
+                                    Ok(text) => text,
+                                    Err(error) => {
+                                        publish_error(&error.context("Cannot paste image"), false);
+                                        return Ok(());
+                                    }
+                                };
+                                c.request(Request::Input {
+                                    id,
+                                    input: kind.input(text),
+                                })?;
                             }
                             Command::Request(request) => {
                                 let c = client

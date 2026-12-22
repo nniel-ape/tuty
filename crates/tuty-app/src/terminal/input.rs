@@ -45,9 +45,7 @@ impl EntityInputHandler for TerminalView {
         cx.notify();
     }
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = item.text() {
-            self.send_input(Input::Paste(text), cx);
-        }
+        self.paste_item(item, super::paste::Kind::Normal, cx);
     }
     fn replace_text_in_range(
         &mut self,
@@ -455,6 +453,60 @@ mod workflows {
                         next_text_input(&requests),
                         Err(TryRecvError::Empty)
                     ));
+                })
+                .unwrap()
+        });
+    }
+
+    #[gpui_kit::test]
+    fn image_paste_precedes_enter_and_keeps_original_session(cx: &mut TestAppContext) {
+        let (handle, requests, id) = terminal(cx);
+        cx.write_to_clipboard(ClipboardItem::new_image(&gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Png,
+            vec![1, 2, 3],
+        )));
+        cx.update(|cx| {
+            handle
+                .update(cx, |view, window, cx| {
+                    requests.try_iter().for_each(drop);
+                    view.paste(&Paste, window, cx);
+                    view.send_input(Input::Text("\r".into()), cx);
+                    view.bound = Some(SessionId::new());
+                    let Ok(Command::PasteImage {
+                        id: target, image, ..
+                    }) = requests.try_recv()
+                    else {
+                        panic!("expected image before Enter");
+                    };
+                    assert_eq!(target, id);
+                    assert_eq!(image.bytes, [1, 2, 3]);
+                    assert!(matches!(
+                        requests.try_recv(),
+                        Ok(Command::Request(Request::Input {
+                            id: target, input: Input::Text(text)
+                        })) if target == id && text == "\r"
+                    ));
+                })
+                .unwrap()
+        });
+    }
+
+    #[gpui_kit::test]
+    fn native_image_paste_ignores_exited_session(cx: &mut TestAppContext) {
+        let (handle, requests, _) = terminal(cx);
+        cx.update(|cx| {
+            handle
+                .update(cx, |view, window, cx| {
+                    requests.try_iter().for_each(drop);
+                    Arc::make_mut(view.screen.as_mut().unwrap()).status =
+                        Status::Exited { code: 0 };
+                    EntityInputHandler::paste(
+                        view,
+                        ClipboardItem::new_image(&gpui_kit::Image::empty()),
+                        window,
+                        cx,
+                    );
+                    assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
                 })
                 .unwrap()
         });
