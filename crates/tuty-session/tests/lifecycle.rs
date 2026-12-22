@@ -11,16 +11,21 @@ use tuty_protocol::{
 };
 
 async fn with_server(test: impl FnOnce(&Path) + Send + 'static) {
+    with_terminals(move |path, _| test(path)).await
+}
+
+async fn with_terminals(test: impl FnOnce(&Path, tuty_workspace::Terminals) + Send + 'static) {
     let temp = support::Runtime::new();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = temp.path().join("control.sock");
     let server = support::service(&path);
+    let terminals = server.terminals();
     let (stop, shutdown) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(server.run(async {
         let _ = shutdown.await;
     }));
-    let result = tokio::task::spawn_blocking(move || test(&path)).await;
+    let result = tokio::task::spawn_blocking(move || test(&path, terminals)).await;
     let _ = stop.send(());
     task.await.unwrap().unwrap();
     result.unwrap();
@@ -460,4 +465,37 @@ async fn paused_helper_stays_owned_and_lost_helper_reports_failure() {
     shutdown.send(()).unwrap();
     service.await.unwrap().unwrap();
     checks.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_display_does_not_block_input_or_release_control() {
+    use tuty_session::LiveCommand;
+    with_terminals(|path, terminals| {
+        let mut client = Client::connect(path).unwrap();
+        let id = create(&mut client, "/bin/sh", &[]).id;
+        let lease = terminals.attach(id).unwrap();
+        assert!(client.request(Request::Attach { id }).is_err());
+        let (mut channel, paused) = lease.session.interactive().unwrap();
+        channel
+            .send(LiveCommand::Resize(Size {
+                columns: Size::MAX_COLUMNS,
+                rows: Size::MAX_ROWS,
+                ..Size::default()
+            }))
+            .unwrap();
+        let marker = path.with_file_name("received");
+        let text = format!("echo ok > '{}'\r", marker.display());
+        channel
+            .send(LiveCommand::InputBatch(vec![(Input::Text(text), 1)]))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !marker.exists() {
+            assert!(Instant::now() < deadline, "input stalled behind display");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop((channel, paused, lease));
+        client.request(Request::Attach { id }).unwrap();
+        client.request(Request::Terminate { id }).unwrap();
+    })
+    .await;
 }

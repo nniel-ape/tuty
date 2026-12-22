@@ -1,9 +1,10 @@
-.PHONY: help build app fmt fmt-check check test lint verify
+.PHONY: help build app test-interactive fmt fmt-check check test lint verify
 
 help:
 	@printf '%s\n' \
 		'make build      Build the workspace in debug mode' \
-		'make app        Build and package Tuty.app' \
+		'make app        Build and package Tuty.app in release mode' \
+		'make test-interactive  Run optimized terminal input checks with the UI driver' \
 		'make fmt        Format Rust code' \
 		'make fmt-check  Check formatting' \
 		'make check      Check all workspace targets' \
@@ -16,6 +17,11 @@ build:
 
 app:
 	scripts/build-app.sh
+
+# The driver and its reflection macros require assertions even with optimization.
+test-interactive:
+	cargo build --locked --release --workspace --features tuty-app/ui-driver --config 'profile.release.package.gpui-kit.debug-assertions=true' --config 'profile.release.package.tuty-app.debug-assertions=true' --config 'profile.release.package.gpui-pre-macros.debug-assertions=true'
+	python3 -B scripts/terminal_interactive.py --optimized
 
 fmt:
 	cargo fmt --all

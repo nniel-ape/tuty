@@ -16,6 +16,7 @@ fi
 make verify
 cargo build --workspace --locked --features tuty-app/ui-driver
 python3 -B scripts/smoke.py "$@"
+python3 -B scripts/terminal_interactive.py
 python3 -B scripts/terminal_load.py
 python3 -B scripts/workspace_smoke.py
 python3 -B scripts/auxiliary_smoke.py
