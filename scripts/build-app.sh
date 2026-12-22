@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 artifacts=$(mktemp)
 trap 'rm -f "$artifacts"' EXIT
-cargo build --workspace --locked --message-format=json-render-diagnostics > "$artifacts"
+cargo build --workspace --release --locked --message-format=json-render-diagnostics > "$artifacts"
 target_dir=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 bundle="$target_dir/Tuty.app"
 python3 - "$artifacts" "$bundle" "$PWD/scripts/Tuty-Info.plist" <<'PYCODE'
