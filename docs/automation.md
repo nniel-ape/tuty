@@ -103,13 +103,21 @@ To launch it from Command Palette, add a trusted user command to the app configu
 
 ```toml
 [[commands]]
-id = "codex-mail"
+id = "user.codex-mail"
 title = "Open Codex with Mail"
 program = "/absolute/path/to/tuty"
 args = ["agent", "codex", "--codex", "/absolute/path/to/codex"]
 ```
 
 Open the command in each project where you need a Codex session, then send to a session ID or use `--peer` when the two sessions share a split. The mailbox stays attached to the initial Codex thread. To give another thread its own mailbox, open it in a separate Tuty terminal. Closing the Tuty window leaves the terminal, Codex and its local server running. Closing the session ends the launcher and its supervisor removes the private server and socket. If the Tuty service quits, the existing listener stops and Codex stays open. Restart the launcher to register a fresh mailbox listener.
+
+#### Codex Pair
+
+Run `tuty agent codex-pair` in a single-pane workspace tab. It starts Sol in the current terminal and Astra to its right, using the current directory and keeping focus on Sol. Sol inherits the normal Codex sandbox and model settings. Astra uses the read-only command sandbox with approvals disabled and high reasoning effort when the model supports it. The launcher assigns the roles through Codex developer instructions. Both conversations start without a prompt.
+
+To launch a fresh pair from Command Palette, add a trusted user command with `id = "user.codex-pair"`, `title = "Open Codex Pair"`, the same `program`, and `args = ["agent", "codex-pair", "--codex", "/absolute/path/to/codex"]`. Tuty creates the primary terminal for the command, and the launcher adds Astra to that exact tab.
+
+Native Codex agents can send a letter with the `tuty_mail` MCP tool `send`. The launcher approves this one local mail tool and fixes the sender to its assigned session ID. The tool accepts `text` and an optional recipient ID `to`. Omit `to` for the other pane in a split. The tool queues mail through Tuty without granting the read-only shell access to the application socket.
 
 `tuty msg read --ack` reads and removes a batch atomically and is silent on success. With `--json`, the response includes the batch and `acked` lists the removed message IDs. This mode delivers at most once. A lost response can lose the batch. Use separate read and ack calls when an adapter needs to acknowledge after processing.
 
