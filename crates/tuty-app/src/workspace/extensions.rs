@@ -1207,19 +1207,21 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        cx.update_window(window.into(), |_, w, cx| {
-            host.update(cx, |v, cx| {
-                assert!(v.extensions[&id].content.available("save", cx));
-                v.perform(Builtin::CloseTab, w, cx);
-            });
-        })
-        .unwrap();
-        cx.run_until_parked();
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Cancel");
-        cx.run_until_parked();
-        assert!(requests.try_recv().is_err());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+        for command in [Builtin::CloseTab, Builtin::CloseProject] {
+            cx.update_window(window.into(), |_, w, cx| {
+                host.update(cx, |v, cx| {
+                    assert!(v.extensions[&id].content.available("save", cx));
+                    v.perform(command, w, cx);
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(cx.has_pending_prompt());
+            cx.simulate_prompt_answer("Cancel");
+            cx.run_until_parked();
+            assert!(requests.try_recv().is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+        }
         cx.update_window(window.into(), |_, w, cx| {
             crate::settings::show(Some(host.downgrade()), w, cx);
             w.render_frame(cx);

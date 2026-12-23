@@ -265,6 +265,28 @@ def main():
         ui = UI(root, None)
         until(lambda: ui.ready(left))
         ui.check_sidebar_header()
+        temporary = project("Temporary")
+        until(lambda: workspace(temporary)["tabs"])
+        temporary_surface = workspace(temporary)["tabs"][0]["left"]
+        until(lambda: ui.ready(temporary_surface))
+        ui.type("sh -c 'touch running; exec sleep 45'")
+        until((root / "Temporary" / "running").exists)
+        layout("focus", surface=left)
+        until(lambda: ui.ready(left))
+        for confirm in [False, True]:
+            ui.click(f"workspace-{temporary}", "right")
+            ui.choose("Close Workspace")
+            until(lambda: ui.by_id("cancel-close") and ui.by_id("cancel-close")[0]["focused"])
+            if confirm:
+                ui.click("confirm-close")
+                until(lambda: all(w["id"] != temporary for w in tree()["tree"]["workspaces"]))
+            else:
+                ui.escape()
+                until(lambda: not ui.by_id("confirm-close"))
+                assert state(session(temporary_surface)) == "running"
+            assert tree()["tree"]["active"] == alpha
+            until(lambda: ui.ready(left))
+        checks.append("closing an inactive workspace checks its jobs and leaves the active terminal intact")
         ui.hover("toggle-sidebar", "Hide Sidebar  ⌃⌘S")
         assert not ui.by_id("new-terminal")
         ui.command("move id:workspace-" + alpha)

@@ -1235,3 +1235,112 @@ async fn passive_preview_keeps_the_controlling_attachment_and_pty_geometry() {
     })
     .await;
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_close_checks_the_entire_snapshot_before_stopping_any_job() {
+    let runtime = support::Runtime::new();
+    let socket = runtime.path().join("control.sock");
+    serve(&socket, |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let root = socket.parent().unwrap();
+        let id = workspace(&mut client, root);
+        let left = launch(&mut client, id, Placement::Tab);
+        let tab = tree(&mut client)
+            .tree
+            .active_workspace()
+            .unwrap()
+            .active_tab
+            .unwrap();
+        let right = launch(&mut client, id, Placement::Right { tab });
+        type_line(
+            &mut client,
+            right.session.id,
+            "sh -c 'printf \"JOB_%s\\n\" READY; exec sleep 15'",
+        );
+        wait_text(&mut client, right.session.id, "JOB_READY");
+        let before = action(
+            &mut client,
+            LayoutAction::OpenExtension {
+                workspace: id,
+                extension: Extension {
+                    key: "fixture".into(),
+                    title: "Test view".into(),
+                },
+            },
+        );
+        let target = before.close_workspace(id).unwrap();
+        let response = client
+            .request(Request::CloseWorkspace {
+                target: target.clone(),
+                confirmed: false,
+            })
+            .unwrap();
+        let Response::ConfirmWorkspaceClose {
+            target: echoed,
+            busy,
+        } = response
+        else {
+            panic!("expected confirmation");
+        };
+        assert_eq!(echoed, target);
+        assert!(busy.contains(&right.session.id));
+        assert_eq!(tree(&mut client).tree.revision, before.tree.revision);
+        let extra = launch(&mut client, id, Placement::Tab);
+        assert!(
+            client
+                .request(Request::CloseWorkspace {
+                    target,
+                    confirmed: true
+                })
+                .is_err()
+        );
+        let sessions = [left.session.id, right.session.id, extra.session.id];
+        for session in sessions {
+            assert!(matches!(status(&mut client, session), Status::Running));
+        }
+        let other_root = root.join("other");
+        std::fs::create_dir(&other_root).unwrap();
+        let other = workspace(&mut client, &other_root);
+        let survivor = launch(&mut client, other, Placement::Tab);
+        let target = tree(&mut client).close_workspace(id).unwrap();
+        let Response::Layout(after) = client
+            .request(Request::CloseWorkspace {
+                target,
+                confirmed: true,
+            })
+            .unwrap()
+        else {
+            panic!("expected layout")
+        };
+        assert_eq!(after.tree.active, Some(other));
+        assert!(after.tree.workspace(id).is_none());
+        assert_eq!(after.surfaces.len(), 1);
+        assert_eq!(live_surface(&after, survivor.surface), survivor.session.id);
+        for session in sessions {
+            wait_exit(&mut client, session);
+        }
+        assert!(matches!(
+            status(&mut client, survivor.session.id),
+            Status::Running
+        ));
+        let target = after.close_workspace(other).unwrap();
+        client
+            .request(Request::CloseWorkspace {
+                target,
+                confirmed: true,
+            })
+            .unwrap();
+        assert!(tree(&mut client).tree.workspaces.is_empty());
+        let empty = workspace(&mut client, root);
+        let target = tree(&mut client).close_workspace(empty).unwrap();
+        client
+            .request(Request::CloseWorkspace {
+                target,
+                confirmed: false,
+            })
+            .unwrap();
+        assert!(tree(&mut client).tree.active.is_none());
+    })
+    .await;
+}
