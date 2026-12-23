@@ -358,6 +358,7 @@ pub(super) fn events(client: &mut Client, options: EventOptions, json: bool) -> 
         "status",
         "progress",
         "notification",
+        "agent_status",
         "message",
         "hook_failed",
         "activity",

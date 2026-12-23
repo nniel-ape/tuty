@@ -585,6 +585,11 @@ impl WorkspaceView {
             self.sync_extension_preferences(window, cx);
             self.sync_contributions(cx);
             let current = self.origin();
+            if current.session != previous_origin.session
+                && let Some(id) = current.session
+            {
+                self.clear_agent(id, settings::agents::Clear::Visit, cx);
+            }
             self.reconcile_switcher(window, cx);
             if previous_origin.workspace != current.workspace || previous_origin.tab != current.tab
             {
@@ -699,6 +704,7 @@ impl WorkspaceView {
                     }
                 }
                 PaneEvent::Activated => {}
+                PaneEvent::Typed => view.clear_agent(session, settings::agents::Clear::Typing, cx),
                 PaneEvent::StateChanged => cx.notify(),
             },
         );

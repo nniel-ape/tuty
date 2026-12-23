@@ -1,5 +1,6 @@
 //! User-wide presentation settings and their dialog.
 use crate::terminal::colors::TerminalColors;
+pub(crate) mod agents;
 mod dock_icon;
 pub(crate) mod extension_bar;
 pub(crate) mod projects;
@@ -46,6 +47,7 @@ pub(crate) enum ColorMode {
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Appearance {
+    pub agents: agents::Agents,
     pub general: General,
     pub appearance: Style,
     pub terminal: Terminal,
@@ -576,7 +578,7 @@ pub(super) fn show_page(
         let height = (window.viewport_size().height - px(100.)).clamp(px(140.), px(680.));
         dialog
             .title("Settings")
-            .width(px(640.))
+            .width(px(720.))
             .margin_top(px(24.))
             .overlay_closable(false)
             .entrance(gpui_kit::component::dialog::DialogEntrance::None)
@@ -598,7 +600,10 @@ pub(super) fn show_page(
 type FontSelect = SelectState<SearchableVec<SharedString>>;
 
 struct Panel {
-    pages: [FocusHandle; 10],
+    pages: [FocusHandle; 11],
+    installation: agents::Installation,
+    agent_busy: bool,
+    agent_error: Option<String>,
     workspace: Option<WeakEntity<crate::workspace::WorkspaceView>>,
     recording_shortcut: Option<crate::workspace::Builtin>,
     shortcut_error: Option<String>,
@@ -899,6 +904,9 @@ impl Panel {
             select
         });
         Self {
+            installation: Default::default(),
+            agent_busy: false,
+            agent_error: None,
             pages: std::array::from_fn(|_| cx.focus_handle()),
             workspace: None,
             project_root: None,
@@ -1461,6 +1469,18 @@ impl Render for Panel {
                 setting("Current Workspace", "Start Dashboard with the current workspace selected."),
                 |a| &mut a.dashboard.current_workspace,
             ))),
+            10 => body
+                .child(group("Agent status").child(toggle(
+                    setting("Show status indicators", "Display each agent’s state in the sidebar."),
+                    |a| &mut a.agents.show,
+                )))
+                .child(group("Integrations").child(self.integration(cx)))
+                .child(group("Status colors and behavior")
+                    .child(self.agent_options(cx))
+                    .child(toggle(
+                        setting("Focus agent waiting for input", "Select the waiting pane when opening a split from the sidebar."),
+                        |a| &mut a.agents.focus,
+                    ))),
             8 => body.child(group("Workspace shortcuts").child(self.keybinding_settings(cx))),
             _ => body.child(group("Automation").child(div().text_sm().child(
                 "Automation commands and hooks are configured in the user config.toml. Project settings describe the workspace interface.",
@@ -1486,6 +1506,9 @@ impl Render for Panel {
                         "right" => (i + 1) % len,
                         _ => return,
                     };
+                    if panel.page == 10 {
+                        panel.check_agents(agents::HookAction::Check, cx)
+                    }
                     panel.pages[panel.page].focus(w, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -1520,6 +1543,7 @@ impl Render for Panel {
                             ("Terminal", IconName::SquareTerminal),
                             ("Keybindings", IconName::Command),
                             ("Automation", IconName::Terminal),
+                            ("Agents", IconName::Command),
                         ]
                         .into_iter()
                         .enumerate()
@@ -1536,6 +1560,9 @@ impl Render for Panel {
                                     .aria_selected(self.page == i)
                                     .on_click(cx.listener(move |panel, _, w, cx| {
                                         panel.page = i;
+                                        if i == 10 {
+                                            panel.check_agents(agents::HookAction::Check, cx)
+                                        }
                                         panel.pages[i].focus(w, cx);
                                         cx.notify();
                                     })),

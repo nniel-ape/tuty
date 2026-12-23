@@ -14,7 +14,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use tuty_protocol::{Activity, Tab, Workspace, WorkspaceId};
+use tuty_protocol::{Activity, AgentState, Tab, Workspace, WorkspaceId};
 
 impl WorkspaceView {
     pub(super) fn sidebar_allowed(&self, window: &Window) -> bool {
@@ -397,6 +397,124 @@ impl WorkspaceView {
         layout.activity.get(&layout.surface(surface)?.session?)
     }
 
+    pub(crate) fn codex_connected(&self) -> bool {
+        self.layout.as_ref().is_some_and(|l| {
+            l.activity.values().any(|a| {
+                a.agent
+                    .as_ref()
+                    .is_some_and(|s| s.name.as_deref() == Some("Codex"))
+            })
+        })
+    }
+
+    pub(super) fn clear_agent(
+        &mut self,
+        id: tuty_protocol::SessionId,
+        mode: settings::agents::Clear,
+        cx: &mut Context<Self>,
+    ) {
+        if mode != settings::agents::Clear::Manual && settings::current(cx).agents.clear != mode {
+            return;
+        }
+        if let Some(old) = self
+            .layout
+            .as_ref()
+            .and_then(|l| l.activity.get(&id))
+            .and_then(|a| a.agent.clone())
+            && old.state == AgentState::Completed
+        {
+            let mut agent = old.clone();
+            agent.state = AgentState::Idle;
+            self.request(
+                Request::Activity {
+                    id,
+                    update: tuty_protocol::ActivityUpdate::AgentStatus {
+                        agent,
+                        expected: Some(old),
+                    },
+                },
+                cx,
+            )
+        }
+    }
+
+    fn agent_dots(&self, tab: &Tab, cx: &Context<Self>) -> Option<Div> {
+        let prefs = &settings::current(cx).agents;
+        if !prefs.show
+            || !tab.surfaces().any(|s| {
+                self.activity(s)
+                    .and_then(|a| a.agent.as_ref())
+                    .is_some_and(|a| a.state != AgentState::Idle)
+            })
+        {
+            return None;
+        }
+        let stacked = tab.right.is_some() && tab.split_axis == tuty_protocol::SplitAxis::Horizontal;
+        Some(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .when(stacked, |d| d.flex_col())
+                .children(tab.surfaces().map(|surface| {
+                    let slot = div()
+                        .w(px(15.))
+                        .h(px(if stacked { 10. } else { 18. }))
+                        .flex()
+                        .items_center()
+                        .justify_center();
+                    let Some(agent) = self.activity(surface).and_then(|a| a.agent.as_ref()) else {
+                        return slot;
+                    };
+                    let (index, label) = match agent.state {
+                        AgentState::Idle => return slot,
+                        AgentState::Working => (0, "Working"),
+                        AgentState::Waiting => (1, "Waiting for input"),
+                        AgentState::Completed => (2, "Completed"),
+                        AgentState::Failed => (3, "Failed"),
+                    };
+                    let hint = format!(
+                        "{}{} · {label}",
+                        pane_label(tab, surface),
+                        agent.name.as_deref().unwrap_or("Agent")
+                    );
+                    let session = self
+                        .layout
+                        .as_ref()
+                        .and_then(|l| l.surface(surface)?.session);
+                    slot.child(
+                        self.hint(format!("agent-{surface}"), hint.clone())
+                            .test_support()
+                            .role(Role::Button)
+                            .aria_label(hint)
+                            .cursor_pointer()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .bg(rgb(prefs.colors[index])),
+                            )
+                            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                cx.stop_propagation();
+                                if let Some(id) = session {
+                                    v.clear_agent(id, settings::agents::Clear::Manual, cx);
+                                    v.navigate(
+                                        Request::Layout(LayoutAction::Focus { surface }),
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                })),
+        )
+    }
+
     fn tab_activity(&self, tab: &Tab, cx: &Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme();
         let prefs = settings::current(cx);
@@ -614,6 +732,7 @@ impl WorkspaceView {
                                     }
                                 })),
                         )
+                        .children(self.agent_dots(tab, cx))
                         .child(
                             self.hint(format!("hint-close-{id}"), action)
                                 .invisible()
@@ -660,6 +779,31 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prefs = &settings::current(cx).agents;
+        if prefs.show
+            && prefs.focus
+            && let Some(tab) = self
+                .layout
+                .as_ref()
+                .and_then(|l| l.tree.workspace(source.workspace))
+                .and_then(|w| w.tabs.iter().find(|t| t.id == source.tab))
+            && tab.right.is_some()
+        {
+            let waiting = |s| {
+                self.activity(s)
+                    .and_then(|a| a.agent.as_ref())
+                    .is_some_and(|a| a.state == AgentState::Waiting)
+            };
+            if let Some(surface) = tab
+                .right
+                .map(|right| if tab.focus == right { tab.left } else { right })
+                && !waiting(tab.focus)
+                && waiting(surface)
+            {
+                self.navigate(Request::Layout(LayoutAction::Focus { surface }), window, cx);
+                return;
+            }
+        }
         if self.origin().source() == Some(source) {
             self.restore_focus(window, cx);
             return;
@@ -678,6 +822,12 @@ impl WorkspaceView {
 fn pane_label(tab: &Tab, surface: tuty_protocol::SurfaceId) -> &'static str {
     if tab.right.is_none() {
         ""
+    } else if tab.split_axis == tuty_protocol::SplitAxis::Horizontal {
+        if surface == tab.left {
+            "Top · "
+        } else {
+            "Bottom · "
+        }
     } else if surface == tab.left {
         "Left · "
     } else {

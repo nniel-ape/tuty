@@ -1,8 +1,29 @@
 use crate::{ErrorCode, MessageId, SessionId, Status, SurfaceId, TabId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    #[default]
+    Idle,
+    Working,
+    Waiting,
+    Completed,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AgentStatus {
+    pub state: AgentState,
+    pub name: Option<String>,
+    pub owner: Option<String>,
+    pub turn: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Activity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentStatus>,
     pub status: Option<String>,
     pub progress: Option<u8>,
     pub notification: Option<String>,
@@ -10,9 +31,27 @@ pub struct Activity {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActivityUpdate {
-    Status { text: Option<String> },
-    Progress { percent: Option<u8> },
-    Notification { text: Option<String> },
+    /// Lifecycle reports are resolved against the current owner before publication.
+    AgentReport {
+        name: String,
+        owner: String,
+        turn: Option<String>,
+        event: AgentEvent,
+    },
+    AgentStatus {
+        agent: AgentStatus,
+        #[serde(default)]
+        expected: Option<AgentStatus>,
+    },
+    Status {
+        text: Option<String>,
+    },
+    Progress {
+        percent: Option<u8>,
+    },
+    Notification {
+        text: Option<String>,
+    },
 }
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct EventTarget {
@@ -75,6 +114,9 @@ impl EventKind {
             Self::HookFailed { .. } => "hook_failed",
             Self::Message { .. } => "message",
             Self::Activity { update } => match update {
+                ActivityUpdate::AgentReport { .. } | ActivityUpdate::AgentStatus { .. } => {
+                    "agent_status"
+                }
                 ActivityUpdate::Status { .. } => "status",
                 ActivityUpdate::Progress { .. } => "progress",
                 ActivityUpdate::Notification { .. } => "notification",
@@ -171,4 +213,15 @@ impl std::fmt::Debug for MessageBatch {
             .field("remaining", &self.remaining)
             .finish()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentEvent {
+    Start,
+    Prompt,
+    Tool,
+    Stop,
+    Interrupt,
+    End,
 }

@@ -552,7 +552,8 @@ impl Server {
         tokio::pin!(shutdown);
         let mut clients = JoinSet::new();
         let (stop_clients, _) = tokio::sync::watch::channel(false);
-        let (stop_hooks, hooks) = automation::spawn_hooks(self.registry.clone());
+        let (stop_hooks, hooks) =
+            automation::spawn_hooks(self.workspaces.clone(), self.registry.clone());
         let (stop_checkpoint, checkpoint_signal) = tokio::sync::oneshot::channel();
         let checkpoint = tokio::spawn(
             self.workspaces

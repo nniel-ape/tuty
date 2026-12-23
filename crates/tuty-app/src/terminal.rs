@@ -30,6 +30,7 @@ use tuty_protocol::{
 use tuty_session::Frame as Screen;
 pub(super) enum PaneEvent {
     Activated,
+    Typed,
     Open(tuty_extension::FileLocation),
     StateChanged,
 }
@@ -380,6 +381,9 @@ impl TerminalView {
         }
         if let Some(id) = self.bound.or_else(|| self.active.as_ref().map(|s| s.id)) {
             if reset_scroll {
+                if self.embedded {
+                    cx.emit(PaneEvent::Typed);
+                }
                 self.clear_selection();
                 if self.scroll_offset != 0 {
                     self.scroll_offset = 0;

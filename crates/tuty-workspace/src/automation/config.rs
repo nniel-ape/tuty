@@ -51,6 +51,7 @@ pub(crate) enum Trigger {
     Status,
     Progress,
     Notification,
+    AgentStatus,
     Message,
 }
 impl Trigger {
@@ -64,6 +65,7 @@ impl Trigger {
             Self::Layout => "layout",
             Self::Status => "status",
             Self::Progress => "progress",
+            Self::AgentStatus => "agent_status",
             Self::Notification => "notification",
             Self::Message => "message",
         }

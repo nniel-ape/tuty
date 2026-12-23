@@ -284,6 +284,12 @@ pub(super) enum SessionOperation {
         #[arg(long, conflicts_with = "enter")]
         paste: bool,
     },
+    AgentStatus {
+        #[arg(value_parser=["idle","working","waiting","completed","failed"])]
+        state: String,
+        #[arg(long)]
+        id: Option<SessionId>,
+    },
     Status {
         text: Option<String>,
         #[arg(long)]
@@ -745,6 +751,19 @@ pub(super) fn run(client: &mut Client, action: SessionOperation, json: bool) -> 
                 Input::Text(text)
             };
             client.request(Request::SessionInput { id, input })?;
+        }
+        SessionOperation::AgentStatus { state, id } => {
+            let state = serde_json::from_value(serde_json::Value::String(state))?;
+            client.request(Request::Activity {
+                id: session_id(id)?,
+                update: ActivityUpdate::AgentStatus {
+                    agent: tuty_protocol::AgentStatus {
+                        state,
+                        ..Default::default()
+                    },
+                    expected: None,
+                },
+            })?;
         }
         SessionOperation::Status { text, id } => {
             client.request(Request::Activity {
