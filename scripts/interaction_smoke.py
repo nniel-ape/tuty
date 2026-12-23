@@ -207,7 +207,7 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="tuty-interactions-", dir="/tmp"))
     print(f"Interaction artifacts: {root}", flush=True)
     server = AppProcess(root / "control.sock",
-                              env=dict(os.environ, SHELL="/bin/sh"))
+                              env=dict(os.environ, SHELL="/bin/sh", CODEX_HOME=str(root / "codex")))
     wire = ui = None
     checks = []
     try:
@@ -369,6 +369,58 @@ def main():
         ui.choose("Split Right")
         right = until(lambda: first()["right"])
         until(lambda: ui.ready(right))
+        ui.command("key cmd-,")
+        until(lambda: ui.by_id("Agents"))
+        ui.click("Agents")
+        until(lambda: ui.by_id("codex-Install"))
+        ui.shot("agents")
+        ui.click("codex-Install")
+        until(lambda: ui.by_id("codex-Remove"))
+        hooks = json.loads((root / "codex/hooks.json").read_text())["hooks"]
+        ui.escape()
+        until(lambda: ui.ready(right))
+
+        def report(surface, event, turn="1"):
+            command = hooks[event][0]["hooks"][0]["command"]
+            subprocess.run(["/bin/sh", "-c", command], check=True, text=True, timeout=5,
+                           input=json.dumps(dict(session_id=surface, turn_id=turn, hook_event_name=event)),
+                           env=dict(os.environ,TUTY_SOCKET=str(root/"control.sock"),TUTY_SESSION_ID=session(surface)))
+
+        report(left, "UserPromptSubmit")
+        report(right, "UserPromptSubmit")
+        report(right, "Stop")
+        report(left, "Stop", "obsolete")
+        until(lambda: ui.by_id("agent-"+right) and "Completed" in ui.by_id("agent-"+right)[0]["label"] and ui.by_id("agent-"+left))
+        assert "Working" in ui.by_id("agent-"+left)[0]["label"]
+        assert "Completed" in ui.by_id("agent-"+right)[0]["label"]
+        ui.shot("agent-split")
+        ui.click("agent-"+left)
+        until(lambda: ui.ready(left))
+        ui.click("agent-"+right)
+        until(lambda: ui.ready(right) and not ui.by_id("agent-"+right))
+        def cli(*args):
+            subprocess.run([BIN / "tuty", "--socket", root / "control.sock", *args],
+                           stdout=subprocess.DEVNULL, check=True, timeout=5)
+
+        cli("session", "agent-status", "failed", "--id", session(right))
+        cli("session", "split", "visibility", "on", "--target", session(left), "--axis", "horizontal")
+        until(lambda: ui.by_id("agent-"+right) and "Bottom" in ui.by_id("agent-"+right)[0]["label"])
+        ui.shot("agents-stacked")
+        cli("session", "split", "visibility", "off", "--target", session(left))
+        ui.click("tab-"+second)
+        until(lambda: ui.ready(other))
+        cli("session", "type", "echo; echo 'Press enter to confirm'", "--id", session(left), "--enter")
+        until(lambda: "Waiting for input" in ui.by_id("agent-"+left)[0]["label"])
+        ui.click("tab-"+build)
+        until(lambda: ui.ready(left))
+        assert first()["split_hidden"]
+        cli("session", "split", "visibility", "on", "--target", session(left), "--axis", "vertical")
+        cli("session", "agent-status", "idle", "--id", session(right))
+        cli("session", "focus", "right", "--target", session(left))
+        until(lambda: ui.ready(right))
+        report(left, "Interrupt")
+        until(lambda: not ui.by_id("agent-"+left))
+        checks.append("Codex hooks, independent split indicators, stale turn rejection and pane focus")
         ui.hover("switch-pane", "Switch to Left Pane")
         ui.shot("split")
         ui.command("click 290 160 right")
