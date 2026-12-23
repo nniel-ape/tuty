@@ -1851,7 +1851,6 @@ impl Render for WorkspaceView {
             .map(|root| self.bind_commands(root, cx))
             .flex_col()
             .child(self.workspace_toolbar(sidebar, window, cx))
-            .children(self.bar_editor(cx))
             .children(self.extension_bar(BarPosition::Top, None, window, cx))
             .child(
                 div()
@@ -1893,6 +1892,7 @@ impl Render for WorkspaceView {
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_drag))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_drag))
             }))
+            .children(self.bar_editor(window, cx))
             .children(self.floating_rename(window, cx))
             .children(self.palette_element(window, cx))
             .children(self.switcher_element(window, cx))

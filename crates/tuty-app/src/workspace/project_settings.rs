@@ -21,6 +21,9 @@ impl WorkspaceView {
 
     pub(super) fn effective_bar(&self, cx: &App) -> ExtensionBar {
         let appearance = settings::current(cx);
+        if self.bar_is_editing() && !self.project_bar_edit() {
+            return appearance.extension_bar.clone();
+        }
         let Some(workspace) = self.active() else {
             return appearance.extension_bar.clone();
         };

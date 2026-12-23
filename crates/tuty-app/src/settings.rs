@@ -200,7 +200,16 @@ pub(crate) fn edit_project_bar(
     let store = cx.global::<Settings>().0.clone();
     store.update(cx, |store, cx| {
         store.change(window, cx, |appearance| {
-            appearance.projects.overrides.entry(root).or_default().panel = Some(panel.into());
+            let project = appearance.projects.overrides.entry(root).or_default();
+            let density = panel.density;
+            let previous = project.panel.as_ref().and_then(|p| p.density);
+            let mut next = projects::PersonalPanel::from(panel);
+            next.density = if density == previous.unwrap_or(appearance.extension_bar.density) {
+                previous
+            } else {
+                Some(density)
+            };
+            project.panel = Some(next);
         })
     });
 }
@@ -221,6 +230,24 @@ pub(crate) fn set_project_bar_position(
                 .or_default()
                 .position = Some(position);
         })
+    });
+}
+
+pub(crate) fn reset_bar(window: &mut Window, cx: &mut App, root: Option<String>) {
+    let store = cx.global::<Settings>().0.clone();
+    store.update(cx, |store, cx| {
+        if let Some(root) = root {
+            store.change(window, cx, |a| {
+                if let Some(p) = a.projects.overrides.get_mut(&root) {
+                    p.panel = None;
+                    p.position = None;
+                }
+            })
+        } else {
+            store.edit(window, cx, Some(Reset::ExtensionBar), |a| {
+                a.extension_bar = extension_bar::ExtensionBar::default()
+            })
+        }
     });
 }
 
@@ -1450,7 +1477,8 @@ impl Render for Panel {
                     ));
                 body.child(titlebar).child(sidebar)
             }
-            3 => body.child(extension_bar::controls(appearance, group, cx)),
+            3 if self.workspace.is_none() => body.child(group("Extension Bar").child("Open Settings in the workspace window to customize the extension bar.")),
+            3 => body.child(extension_bar::controls(group, cx)),
             4 => body.child(group("Personal project settings").child(projects::project_controls(appearance, self.project_root.as_deref(), cx))),
             5 => body.child(group("Built-in extensions").children(crate::workspace::registered_extensions().map(|(id, title)| {
                 let enabled = appearance.extensions.0.get(id).copied().unwrap_or(true);

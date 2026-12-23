@@ -1,7 +1,7 @@
 //! Optional project preferences. Only declarative values cross this boundary.
 use super::extension_bar::{
-    BarPosition, ExtensionBar, ExtensionItem, ItemDisplay, ItemLocation, ItemPreference,
-    ItemVisibility,
+    BarDensity, BarPosition, ExtensionBar, ExtensionItem, ItemDisplay, ItemLocation,
+    ItemPreference, ItemVisibility, Slot,
 };
 use super::{Appearance, Panel, ScratchScope, setting};
 use gpui_kit::{
@@ -113,7 +113,8 @@ pub(crate) struct ScratchConfig {
 #[serde(default)]
 pub(crate) struct PersonalPanel {
     pub preferences: BTreeMap<ExtensionItem, ItemPreference>,
-    pub order: Vec<ExtensionItem>,
+    pub order: Vec<Slot>,
+    pub density: Option<BarDensity>,
 }
 
 impl From<ExtensionBar> for PersonalPanel {
@@ -121,6 +122,7 @@ impl From<ExtensionBar> for PersonalPanel {
         Self {
             preferences: bar.preferences,
             order: bar.order,
+            density: Some(bar.density),
         }
     }
 }
@@ -192,7 +194,7 @@ pub(crate) fn bar(
         for (location, items) in config.extension_bar.groups() {
             for &item in items {
                 bar.item_mut(item).location = location;
-                order.push(item);
+                order.push(Slot::Item(item));
             }
         }
         let remaining: Vec<_> = bar
@@ -220,6 +222,9 @@ pub(crate) fn bar(
         if let Some(panel) = &personal.panel {
             bar.preferences.clone_from(&panel.preferences);
             bar.order.clone_from(&panel.order);
+            if let Some(d) = panel.density {
+                bar.density = d;
+            }
         }
         if let Some(position) = personal.position {
             bar.position = position;

@@ -111,7 +111,7 @@ commands! {
     ToggleSidebar => PanelLeft, "Toggle sidebar", "cmd-ctrl-s", "⌃⌘S";
     ExpandWorkspaces => ChevronDown, "Expand Workspaces";
     CollapseWorkspaces => ChevronUp, "Collapse Workspaces";
-    EditExtensionBar => Settings, "Edit Extension Bar…";
+    EditExtensionBar => Settings, "Customize Extension Bar…";
     Settings => Settings, "Settings", "cmd-,", "⌘,";
     OpenProject => FolderPlus, "Open Workspace", "cmd-o", "⌘O";
     OpenEditor => FileCode, "Open editor", "cmd-alt-e", "⌥⌘E";

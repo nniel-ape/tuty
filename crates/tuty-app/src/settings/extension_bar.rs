@@ -1,11 +1,7 @@
 //! Host-owned layout and presentation preferences for native extension items.
-use super::{Appearance, Panel, setting};
+use super::Panel;
 use gpui_kit::{
-    base::Selectable,
-    component::{
-        ActiveTheme, Disableable, Sizable,
-        button::{Button, ButtonVariants},
-    },
+    component::{Sizable, WindowExt, button::Button},
     *,
 };
 use serde::{Deserialize, Serialize};
@@ -172,13 +168,46 @@ pub(crate) struct ItemPreference {
     pub visibility: ItemVisibility,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Space {
+    Fixed,
+    Flexible,
+    Separator,
+}
+
+impl Space {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fixed => "Space",
+            Self::Flexible => "Flexible Space",
+            Self::Separator => "Separator",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum Slot {
+    Item(ExtensionItem),
+    Space { id: u64, kind: Space },
+}
+impl Slot {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Item(i) => i.label(),
+            Self::Space { kind, .. } => kind.label(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct ExtensionBar {
     pub position: BarPosition,
     pub density: BarDensity,
     pub preferences: std::collections::BTreeMap<ExtensionItem, ItemPreference>,
-    pub order: Vec<ExtensionItem>,
+    pub order: Vec<Slot>,
 }
 
 impl Default for ExtensionBar {
@@ -189,7 +218,13 @@ impl Default for ExtensionBar {
             preferences: ExtensionItem::all()
                 .map(|item| (item, item.preference()))
                 .collect(),
-            order: ExtensionItem::all().collect(),
+            order: ExtensionItem::all()
+                .map(Slot::Item)
+                .chain([Slot::Space {
+                    id: 1,
+                    kind: Space::Flexible,
+                }])
+                .collect(),
         }
     }
 }
@@ -217,39 +252,97 @@ impl ExtensionBar {
         let mut seen = std::collections::HashSet::new();
         self.order
             .iter()
-            .copied()
+            .filter_map(|s| match s {
+                Slot::Item(i) => Some(*i),
+                _ => None,
+            })
             .chain(ExtensionItem::all())
-            .filter(move |&item| self.item(item).location == location && seen.insert(item))
+            .filter(move |&i| self.item(i).location == location && seen.insert(i))
     }
 
-    pub fn arrange(
-        &mut self,
-        item: ExtensionItem,
-        location: ItemLocation,
-        before: Option<ExtensionItem>,
-    ) {
-        let current = self.item(item).location;
-        if before == Some(item)
-            || (current == location
-                && self
-                    .items(location)
-                    .skip_while(|&candidate| candidate != item)
-                    .nth(1)
-                    == before)
+    pub fn strip(&self) -> Vec<Slot> {
+        let mut slots = Vec::new();
+        for slot in self
+            .order
+            .iter()
+            .copied()
+            .chain(ExtensionItem::all().map(Slot::Item))
+        {
+            if let Slot::Item(i) = slot
+                && (self.item(i).location != ItemLocation::Leading || slots.contains(&slot))
+            {
+                continue;
+            }
+            slots.push(slot);
+        }
+        let trailing: Vec<_> = self.items(ItemLocation::Trailing).map(Slot::Item).collect();
+        if !trailing.is_empty()
+            && !slots.iter().any(|s| {
+                matches!(
+                    s,
+                    Slot::Space {
+                        kind: Space::Flexible,
+                        ..
+                    }
+                )
+            })
+        {
+            // Shared project files can pin a trailing group without defining a spacer.
+            // Reserve zero for this boundary so new palette items have distinct IDs.
+            slots.push(Slot::Space {
+                id: 0,
+                kind: Space::Flexible,
+            });
+        }
+        slots.extend(trailing);
+        slots
+    }
+
+    pub fn new_space(&self, kind: Space) -> Slot {
+        let id = self
+            .order
+            .iter()
+            .filter_map(|s| match s {
+                Slot::Space { id, .. } => Some(*id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        Slot::Space { id, kind }
+    }
+
+    pub fn place(&mut self, slot: Slot, location: ItemLocation, before: Option<Slot>) {
+        if before == Some(slot) {
+            return;
+        }
+        if matches!(slot, Slot::Space { .. })
+            && !matches!(location, ItemLocation::Leading | ItemLocation::Hidden)
         {
             return;
         }
-        self.item_mut(item).location = location;
-        for registered in ExtensionItem::all() {
-            if !self.order.contains(&registered) {
-                self.order.push(registered);
+        let mut order = self.strip();
+        for loc in [ItemLocation::TitleBar, ItemLocation::Hidden] {
+            order.extend(self.items(loc).map(Slot::Item));
+        }
+        for item in ExtensionItem::all() {
+            if self.item(item).location == ItemLocation::Trailing {
+                self.item_mut(item).location = ItemLocation::Leading;
             }
         }
-        self.order.retain(|candidate| *candidate != item);
+        if let Slot::Item(i) = slot {
+            self.item_mut(i).location = location;
+        }
+        order.retain(|s| *s != slot);
+        if location == ItemLocation::Hidden && matches!(slot, Slot::Space { .. }) {
+            self.order = order;
+            return;
+        }
         let index = before
-            .and_then(|before| self.order.iter().position(|candidate| *candidate == before))
-            .unwrap_or(self.order.len());
-        self.order.insert(index, item);
+            .and_then(|target| order.iter().position(|s| *s == target))
+            .unwrap_or(order.len());
+        order.insert(index, slot);
+        self.order = order;
     }
 }
 
@@ -259,13 +352,6 @@ pub(crate) const POSITIONS: [(BarPosition, &str); 5] = [
     (BarPosition::Left, "Left"),
     (BarPosition::Right, "Right"),
     (BarPosition::Hidden, "Hidden"),
-];
-
-pub(crate) const LOCATIONS: [(ItemLocation, &str); 4] = [
-    (ItemLocation::Leading, "Leading"),
-    (ItemLocation::Trailing, "Trailing"),
-    (ItemLocation::TitleBar, "Title Bar"),
-    (ItemLocation::Hidden, "Hidden"),
 ];
 
 pub(crate) const DISPLAYS: [(ItemDisplay, &str); 6] = [
@@ -285,213 +371,71 @@ const VISIBILITY: [(ItemVisibility, &str); 5] = [
     (ItemVisibility::Hidden, "Hidden"),
 ];
 
-fn choices<T: Copy + PartialEq + 'static>(
-    id: &'static str,
-    entries: &[(T, &'static str)],
-    selected: T,
-    change: impl Fn(&mut Appearance, T) + Copy + 'static,
-    cx: &Context<Panel>,
-) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .children(entries.iter().map(|&(value, label)| {
-            Button::new(format!("{id}-{label}"))
+pub(super) fn controls(group: impl Fn(&'static str) -> Div, cx: &Context<Panel>) -> Div {
+    group("Extension Bar")
+        .child("Arrange extensions, spaces and separators directly in the window.")
+        .child(
+            Button::new("customize-extension-bar")
                 .small()
                 .outline()
-                .label(label)
-                .selected(value == selected)
-                .aria_selected(value == selected)
-                .on_click(cx.listener(move |panel, _, window, cx| {
-                    panel.store.update(cx, |store, cx| {
-                        store.change(window, cx, |appearance| change(appearance, value))
-                    });
-                }))
-        }))
-}
-
-pub(super) fn controls(
-    appearance: &Appearance,
-    group: impl Fn(&'static str) -> Div,
-    cx: &Context<Panel>,
-) -> Div {
-    let bar = &appearance.extension_bar;
-    let preferences = group("Extension Bar")
-        .child(
-            setting("Position", "Choose where the extension bar appears.").row(choices(
-                "extension-bar-position",
-                &POSITIONS,
-                bar.position,
-                |a, position| a.extension_bar.position = position,
-                cx,
-            )),
-        )
-        .child(
-            setting("Density", "Choose the thickness of the extension bar.").row(choices(
-                "extension-bar-density",
-                &[
-                    (BarDensity::Compact, "Compact"),
-                    (BarDensity::Comfortable, "Comfortable"),
-                ],
-                bar.density,
-                |a, density| a.extension_bar.density = density,
-                cx,
-            )),
-        )
-        .child(
-            Button::new("reset-extension-bar")
-                .small()
-                .outline()
-                .label("Restore Extension Bar Defaults")
+                .label("Customize Extension Bar…")
                 .on_click(cx.listener(|panel, _, window, cx| {
-                    panel.store.update(cx, |store, cx| {
-                        store.edit(window, cx, Some(super::Reset::ExtensionBar), |appearance| {
-                            appearance.extension_bar = ExtensionBar::default()
-                        })
+                    let Some(owner) = panel.workspace.clone() else {
+                        return;
+                    };
+                    window.close_dialog(cx);
+                    window.defer(cx, move |w, cx| {
+                        let _ = owner.update(cx, |v, cx| v.start_bar_edit(w, cx));
                     });
                 })),
-        );
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(preferences)
-        .children(LOCATIONS.map(|(location, label)| {
-            group(label)
-                .id(format!("extension-group-{label}"))
-                .test_support()
-                .role(Role::Group)
-                .aria_label(label)
-                .drag_over::<ExtensionItem>(|style, _, _, cx| style.bg(cx.theme().list_active))
-                .on_drop(cx.listener(move |panel, item: &ExtensionItem, window, cx| {
-                    let item = *item;
-                    panel.store.update(cx, |store, cx| {
-                        store.change(window, cx, |appearance| {
-                            appearance.extension_bar.arrange(item, location, None)
-                        })
-                    });
-                }))
-                .children(bar.items(location).map(|item| item_controls(item, bar, cx)))
-        }))
-}
-
-fn item_controls(
-    item: ExtensionItem,
-    bar: &ExtensionBar,
-    cx: &Context<Panel>,
-) -> impl IntoElement + use<> {
-    let preference = bar.item(item);
-    let can_move_first = bar
-        .items(preference.location)
-        .next()
-        .is_some_and(|first| first != item);
-    div()
-        .id(format!("extension-settings-{}", item.key()))
-        .test_support()
-        .role(Role::Group)
-        .aria_label(item.label())
-        .flex()
-        .flex_col()
-        .gap_2()
-        .py_2()
-        .drag_over::<ExtensionItem>(|style, _, _, cx| {
-            style.border_t_2().border_color(cx.theme().primary)
-        })
-        .on_drop(
-            cx.listener(move |panel, moving: &ExtensionItem, window, cx| {
-                let moving = *moving;
-                if moving != item {
-                    cx.stop_propagation();
-                    panel.store.update(cx, |store, cx| {
-                        store.change(window, cx, |appearance| {
-                            appearance.extension_bar.arrange(
-                                moving,
-                                preference.location,
-                                Some(item),
-                            )
-                        })
-                    });
-                }
-            }),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .id(format!("drag-extension-{}", item.key()))
-                        .test_support()
-                        .role(Role::Group)
-                        .aria_label(format!("Move {}", item.label()))
-                        .cursor_grab()
-                        .child(format!("⠿ {}", item.label()))
-                        .on_drag(item, |item, _, _, cx| cx.new(|_| DragItem(item.label()))),
-                )
-                .child(
-                    Button::new(format!("move-first-{}", item.key()))
-                        .small()
-                        .ghost()
-                        .label("Move Earlier")
-                        .disabled(!can_move_first)
-                        .on_click(cx.listener(move |panel, _, window, cx| {
-                            panel.store.update(cx, |store, cx| {
-                                store.change(window, cx, |appearance| {
-                                    let other =
-                                        appearance.extension_bar.items(preference.location).next();
-                                    appearance.extension_bar.arrange(
-                                        item,
-                                        preference.location,
-                                        other,
-                                    );
-                                })
-                            });
-                        })),
-                ),
-        )
-        .child(choices(
-            item.key(),
-            &LOCATIONS,
-            preference.location,
-            move |a, location| {
-                a.extension_bar.arrange(item, location, None);
-            },
-            cx,
-        ))
-        .child(choices(
-            item.key(),
-            &item.displays(),
-            preference.display,
-            move |a, display| a.extension_bar.item_mut(item).display = display,
-            cx,
-        ))
-        .child(choices(
-            item.key(),
-            &item.visibilities(preference.display),
-            preference.visibility,
-            move |a, visibility| a.extension_bar.item_mut(item).visibility = visibility,
-            cx,
-        ))
-}
-
-struct DragItem(&'static str);
-
-impl Render for DragItem {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .shadow_md()
-            .bg(cx.theme().popover)
-            .child(self.0)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{ExtensionBar, ExtensionItem, ItemDisplay, ItemVisibility};
+
+    #[test]
+    fn repeated_spaces_move_and_round_trip_independently() {
+        use super::{ItemLocation, Slot, Space};
+        let mut bar = ExtensionBar::default();
+        let git = Slot::Item(ExtensionItem::Git);
+        let first = bar.new_space(Space::Flexible);
+        bar.place(first, ItemLocation::Leading, Some(git));
+        let second = bar.new_space(Space::Flexible);
+        bar.place(second, ItemLocation::Leading, Some(git));
+        assert_ne!(first, second);
+        bar.place(first, ItemLocation::Leading, None);
+        bar.place(second, ItemLocation::Hidden, None);
+        let encoded = toml::to_string(&bar).unwrap();
+        let decoded: ExtensionBar = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.strip().last(), Some(&first));
+        assert!(!decoded.strip().contains(&second));
+        assert_eq!(decoded.strip().iter().filter(|s| **s == git).count(), 1);
+    }
+
+    #[test]
+    fn adding_space_preserves_a_project_trailing_group() {
+        use super::{ItemLocation, Slot, Space};
+        let mut bar = ExtensionBar::default();
+        bar.order.retain(|s| matches!(s, Slot::Item(_)));
+        bar.item_mut(ExtensionItem::Git).location = ItemLocation::Trailing;
+        let gap = bar.new_space(Space::Fixed);
+        bar.place(
+            gap,
+            ItemLocation::Leading,
+            Some(Slot::Item(ExtensionItem::Git)),
+        );
+        let strip = bar.strip();
+        assert!(strip.ends_with(&[
+            Slot::Space {
+                id: 0,
+                kind: Space::Flexible
+            },
+            gap,
+            Slot::Item(ExtensionItem::Git)
+        ]));
+    }
 
     #[test]
     fn arranging_in_place_does_not_change_the_panel() {
@@ -503,8 +447,16 @@ mod tests {
             .items(location)
             .skip_while(|&candidate| candidate != item)
             .nth(1);
-        bar.arrange(item, location, Some(item));
-        bar.arrange(item, location, next);
+        bar.place(
+            super::Slot::Item(item),
+            location,
+            Some(super::Slot::Item(item)),
+        );
+        bar.place(
+            super::Slot::Item(item),
+            location,
+            next.map(super::Slot::Item),
+        );
         assert!(bar == original);
     }
 
