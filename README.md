@@ -36,6 +36,8 @@ See [automation](docs/automation.md) for headless workflows and [verification](d
 
 Run `make` from the repository root to list the targets. `make build` builds debug binaries in `target/debug/` with the default Cargo configuration. `make app` builds release binaries and packages them into the macOS app.
 
+Use `make up` to build the release app and restart the GUI for `TUTY_SOCKET` or the default profile. It starts the app if needed. The workspace API briefly disconnects while terminal sessions keep running. Resolve any unsaved editor prompts in Tuty. If you cancel quit, the command times out without forcing the app to close.
+
 Run `make fmt` to apply formatting or `make verify` to check formatting, compile all workspace targets, run tests and run Clippy with warnings denied. The individual checks are available as `make fmt-check`, `make check`, `make test` and `make lint`.
 
 ## Reading guide
