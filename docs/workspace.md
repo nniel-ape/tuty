@@ -46,6 +46,12 @@ Hover a preview or use Up and Down to highlight a pane. Page Up and Page Down mo
 
 Dashboard reads bounded samples of the current viewports while terminal sessions keep running. Keyboard input stays in Dashboard until a pane is selected. Resizing Dashboard leaves attached PTYs at their existing sizes until the workspace view returns.
 
+## Opening and closing workspaces
+
+Choose **Open Workspace…** (⌘O) to select a folder. Repeating the command while the folder picker is open leaves the existing picker in place.
+
+Right-click a workspace in the sidebar and choose **Close Workspace** to close its tabs and fullscreen tools, even when another workspace is active. Tuty checks unsaved edits and asks once about busy terminal sessions. Canceling keeps the workspace open. A change to the targeted tabs, tools or session bindings cancels the close. After the layout is saved, Tuty stops the closed tabs’ terminal sessions. Scratch sessions detach as described above. Closing the last workspace leaves the window open.
+
 ## Closing terminals
 
 | Action | Result |

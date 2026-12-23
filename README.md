@@ -15,7 +15,7 @@ make app
 open target/Tuty.app
 ```
 
-Open **Tuty.app** from Finder. On first launch, Tuty opens a shell in your home directory. Use **⌘T** to add a terminal tab, **⌘O** to open a project, **⌘D** to split the active tab, **⌃⌘S** to toggle the sidebar and **⇧⌘P** to find commands and tabs across projects.
+Open **Tuty.app** from Finder. On first launch, Tuty opens a shell in your home directory. Use **⌘T** to add a terminal tab, **⌘O** to open a workspace, **⌘D** to split the active tab, **⌃⌘S** to toggle the sidebar and **⇧⌘P** to find commands and tabs across projects.
 
 Use **⌥⌘E** to open the [editor](docs/extensions.md#editor), **⌘P** to find a file or **⇧⌘F** to search project text. Command-click a path such as `src/main.rs:18:4` in a workspace terminal to open that location. Open [Git](docs/extensions.md#git) with **⌥⌘G** to review staged and unstaged changes. Command-click a diff line to jump back into Editor. Invoke the active fullscreen tool again or use its return button to go back to the terminal.
 
