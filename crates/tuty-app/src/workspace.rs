@@ -407,6 +407,9 @@ impl WorkspaceView {
             Request::CloseTerminals {
                 confirmed: false,
                 ..
+            } | Request::CloseWorkspace {
+                confirmed: false,
+                ..
             }
         ) {
             // The server may be waiting for a shell prompt to finish repainting.
@@ -1144,7 +1147,7 @@ impl WorkspaceView {
             )
             .children((workspace.is_some()).then(|| {
                 Button::new("close-empty")
-                    .label("Close Empty Workspace")
+                    .label("Close Workspace")
                     .ghost()
                     .disabled(!self.available(Builtin::CloseProject, cx))
                     .on_click(cx.listener(|view, _, window, cx| {

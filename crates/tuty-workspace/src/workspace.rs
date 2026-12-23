@@ -274,6 +274,18 @@ impl Model {
         Ok(())
     }
 
+    pub fn check_workspace_close(&self, target: &tuty_protocol::WorkspaceClose) -> Result<()> {
+        let workspace = self.workspace(target.workspace)?;
+        ensure!(
+            workspace
+                .close_snapshot(|id| self.surfaces.get(&id).map(|s| s.session))
+                .as_ref()
+                == Some(target),
+            "The workspace changed. Check it before closing again."
+        );
+        Ok(())
+    }
+
     pub fn close_action(&self, target: &CloseTarget) -> Result<LayoutAction> {
         let workspace = self
             .tree

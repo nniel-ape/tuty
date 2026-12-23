@@ -654,6 +654,7 @@ enum LayoutEdit {
     Close { scope: CloseScope, confirmed: bool },
 }
 enum CloseScope {
+    Workspace(tuty_protocol::WorkspaceClose),
     Single {
         target: CloseTarget,
         split_only: bool,
@@ -755,10 +756,14 @@ impl Connection {
                     let targets = match &scope {
                         CloseScope::Single { target, .. } => std::slice::from_ref(target),
                         CloseScope::Tabs { targets, .. } => targets.as_slice(),
+                        CloseScope::Workspace(target) => {
+                            store.model.check_workspace_close(target).map_err(invalid)?;
+                            target.targets.as_slice()
+                        }
                     };
                     // A second client may have moved the tab or replaced a shell
                     // while the first client was showing the confirmation.
-                    let actions = targets
+                    let mut actions = targets
                         .iter()
                         .map(|target| {
                             let action = store.model.close_action(target)?;
@@ -800,6 +805,12 @@ impl Connection {
                                 CloseScope::Single { target, .. } => {
                                     Ok(EditResult::Done(Response::ConfirmClose { target, busy }))
                                 }
+                                CloseScope::Workspace(target) => {
+                                    Ok(EditResult::Done(Response::ConfirmWorkspaceClose {
+                                        target,
+                                        busy,
+                                    }))
+                                }
                                 CloseScope::Tabs { .. } => Err(failure(
                                     ErrorCode::Busy,
                                     "a tab has a busy terminal; use --force to stop its job",
@@ -809,6 +820,12 @@ impl Connection {
                     }
                     let (tabs, undoable) = match scope {
                         CloseScope::Single { .. } => (None, false),
+                        CloseScope::Workspace(target) => {
+                            actions.push(LayoutAction::CloseWorkspace {
+                                workspace: target.workspace,
+                            });
+                            (None, false)
+                        }
                         CloseScope::Tabs { targets, undoable } => (
                             Some(
                                 targets
@@ -1424,6 +1441,11 @@ impl Connection {
                     .map_err(internal)?
                 }
                 Request::Layout(action) => self.change_layout(LayoutEdit::Apply(action)).await?,
+                Request::CloseWorkspace { target, confirmed } => {
+                    self.change_layout(LayoutEdit::Close {
+                        scope: CloseScope::Workspace(target), confirmed,
+                    }).await?
+                }
                 Request::CloseTerminals { target, confirmed } => {
                     self.change_layout(LayoutEdit::Close {
                         scope: CloseScope::Single { target, split_only: false }, confirmed,

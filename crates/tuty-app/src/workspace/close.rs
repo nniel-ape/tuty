@@ -9,15 +9,43 @@ use gpui_kit::{
     },
     *,
 };
-use tuty_protocol::{CloseTarget, Request, SessionId, Tab};
+use tuty_protocol::{CloseTarget, Layout, Request, SessionId, SurfaceId, Tab, WorkspaceClose};
+
+#[derive(Clone)]
+pub(crate) enum PendingClose {
+    Single(CloseTarget),
+    Workspace(WorkspaceClose),
+}
+
+impl PendingClose {
+    pub(super) fn surfaces(&self) -> impl Iterator<Item = SurfaceId> + '_ {
+        let targets = match self {
+            Self::Single(t) => std::slice::from_ref(t),
+            Self::Workspace(t) => t.targets.as_slice(),
+        };
+        targets
+            .iter()
+            .flat_map(|t| t.bindings.iter().map(|(id, _)| *id))
+    }
+
+    pub(super) fn valid(&self, layout: &Layout) -> bool {
+        match self {
+            Self::Single(t) => layout.recheck_close(t),
+            Self::Workspace(t) => layout.close_workspace(t.workspace).as_ref() == Some(t),
+        }
+    }
+
+    pub(super) fn request(self, confirmed: bool) -> Request {
+        match self {
+            Self::Single(target) => Request::CloseTerminals { target, confirmed },
+            Self::Workspace(target) => Request::CloseWorkspace { target, confirmed },
+        }
+    }
+}
 
 impl WorkspaceView {
-    pub(super) fn closing_tab(&self, target: &CloseTarget) -> Option<&Tab> {
+    fn closing_tab(&self, target: &CloseTarget) -> Option<&Tab> {
         let layout = self.layout.as_ref()?;
-        let current = layout.close_target(target.workspace, target.tab?, target.pane)?;
-        if current != *target {
-            return None;
-        }
         layout
             .tree
             .workspace(target.workspace)?
@@ -27,59 +55,83 @@ impl WorkspaceView {
 
     pub(super) fn confirm_close(
         &mut self,
-        target: CloseTarget,
+        target: PendingClose,
         busy: &[SessionId],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self
-            .closing_tab(&target)
-            .filter(|_| !window.has_active_dialog(cx))
+        let Some(layout) = self
+            .layout
+            .as_ref()
+            .filter(|l| target.valid(l) && !window.has_active_dialog(cx))
         else {
-            self.message = "Close canceled. Check the tab and try again.".into();
+            self.message = "Close canceled. Check the workspace and try again.".into();
             cx.notify();
             return;
         };
-        let name = self.tab_title(tab, cx);
-        let (heading, label, detail) = if let Some(pane) = target.pane {
-            let side = if tab.right.is_none() {
-                "this pane"
-            } else if pane == tab.left {
-                "the left pane"
-            } else {
-                "the right pane"
-            };
-            (
-                "Close pane?",
-                "Close Pane",
-                format!("A process may still be running in {side}. Closing it stops its session."),
-            )
-        } else if tab.right.is_some() {
-            let activity = if busy.len() > 1 {
-                "Processes may still be running in both panes."
-            } else if target.bindings[0].1.is_some_and(|id| busy.contains(&id)) {
-                "A process may still be running in the left pane."
-            } else {
-                "A process may still be running in the right pane."
-            };
-            let sessions = if target.bindings.iter().all(|(_, id)| id.is_some()) {
-                "both sessions"
-            } else {
-                "the session"
-            };
-            (
-                "Close tab?",
-                "Close Tab",
-                format!("{activity} Closing this tab stops {sessions}."),
-            )
-        } else {
-            (
-                "Close tab?",
-                "Close Tab",
-                "A process may still be running. Closing this tab stops the session.".to_string(),
-            )
-        };
+        let (name, heading, label, detail) = match &target {
+            PendingClose::Workspace(t) => {
+                let Some(workspace) = layout.tree.workspace(t.workspace) else {
+                    return;
+                };
+                let detail = "Processes may still be running. Closing this workspace closes all its tabs and tools and stops their terminal sessions.";
+                (
+                    self.effective_workspace_name(workspace).to_owned(),
+                    "Close workspace?",
+                    "Close Workspace",
+                    detail.to_owned(),
+                )
+            }
+            PendingClose::Single(target) => {
+                let Some(tab) = self.closing_tab(target) else {
+                    return;
+                };
+                let name = self.tab_title(tab, cx);
+                let (heading, label, detail) = if let Some(pane) = target.pane {
+                    let side = if tab.right.is_none() {
+                        "this pane"
+                    } else if pane == tab.left {
+                        "the left pane"
+                    } else {
+                        "the right pane"
+                    };
+                    (
+                        "Close pane?",
+                        "Close Pane",
+                        format!(
+                            "A process may still be running in {side}. Closing it stops its session."
+                        ),
+                    )
+                } else if tab.right.is_some() {
+                    let activity = if busy.len() > 1 {
+                        "Processes may still be running in both panes."
+                    } else if target.bindings[0].1.is_some_and(|id| busy.contains(&id)) {
+                        "A process may still be running in the left pane."
+                    } else {
+                        "A process may still be running in the right pane."
+                    };
+                    let sessions = if target.bindings.iter().all(|(_, id)| id.is_some()) {
+                        "both sessions"
+                    } else {
+                        "the session"
+                    };
+                    (
+                        "Close tab?",
+                        "Close Tab",
+                        format!("{activity} Closing this tab stops {sessions}."),
+                    )
+                } else {
+                    (
+                        "Close tab?",
+                        "Close Tab",
+                        "A process may still be running. Closing this tab stops the session."
+                            .to_string(),
+                    )
+                };
 
+                (name, heading, label, detail)
+            }
+        };
         // Default to the safe action. Return must never confirm a close
         // just because the user was still typing into the terminal.
         let cancel = cx.focus_handle();
@@ -126,18 +178,14 @@ impl WorkspaceView {
                             move |_, window, cx| {
                                 window.close_dialog(cx);
                                 let _ = view.update(cx, |view, cx| {
-                                    if view.closing_tab(&target).is_some() && view.connected {
-                                        view.navigate(
-                                            Request::CloseTerminals {
-                                                target: target.clone(),
-                                                confirmed: true,
-                                            },
-                                            window,
-                                            cx,
-                                        );
+                                    if view.layout.as_ref().is_some_and(|l| target.valid(l))
+                                        && view.connected
+                                    {
+                                        view.navigate(target.clone().request(true), window, cx);
                                     } else {
                                         view.message =
-                                            "The tab or session changed. Close canceled.".into();
+                                            "The workspace or session changed. Close canceled."
+                                                .into();
                                         view.restore_focus(window, cx);
                                         cx.notify();
                                     }

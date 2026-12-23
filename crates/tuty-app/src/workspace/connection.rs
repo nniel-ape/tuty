@@ -1,4 +1,5 @@
 //! Layout IPC is independent of terminal rendering and never runs on the UI thread.
+use super::close::PendingClose;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -10,8 +11,7 @@ use std::{
 };
 use tuty_client::{Client, RemoteError};
 use tuty_protocol::{
-    CloseTarget, CommandList, Layout, LayoutAction, Request, Response, SessionId, SurfaceId,
-    WorkspaceId,
+    CommandList, Layout, LayoutAction, Request, Response, SessionId, SurfaceId, WorkspaceId,
 };
 
 pub(super) enum Command {
@@ -36,7 +36,7 @@ pub(super) struct Update {
     pub message: Option<String>,
     pub navigation: Option<u64>,
     pub commands: Option<CommandList>,
-    pub confirm_close: Option<(CloseTarget, Vec<SessionId>)>,
+    pub confirm_close: Option<(PendingClose, Vec<SessionId>)>,
     pub restores: Option<HashMap<SurfaceId, ShellRestore>>,
 }
 
@@ -186,6 +186,11 @@ impl Worker {
             _ => None,
         };
         let closed = match &request {
+            Request::CloseWorkspace { target, .. } => target
+                .targets
+                .iter()
+                .flat_map(|t| t.bindings.iter().map(|(id, _)| *id))
+                .collect(),
             Request::CloseTerminals { target, .. } => {
                 target.bindings.iter().map(|(id, _)| *id).collect()
             }
@@ -233,7 +238,13 @@ impl Worker {
                 self.update
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .confirm_close = Some((target, busy));
+                    .confirm_close = Some((PendingClose::Single(target), busy));
+            }
+            Response::ConfirmWorkspaceClose { target, busy } => {
+                self.update
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .confirm_close = Some((PendingClose::Workspace(target), busy));
             }
             Response::Commands(commands) => {
                 self.commands_revision = Some(commands.revision);

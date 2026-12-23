@@ -1,6 +1,6 @@
 //! Workspace commands are available through the same handlers in menus,
 //! shortcuts, toolbar controls and the command palette.
-use super::{Command, OpenPalette, TabDrag, WorkspaceView};
+use super::{Command, OpenPalette, TabDrag, WorkspaceView, close::PendingClose};
 use crate::{CloseWindow, Copy, Paste, Quit, SelectScreen, settings, terminal::TerminalView};
 use gpui_kit::{assets::IconName, *};
 use tuty_protocol::{
@@ -119,7 +119,7 @@ commands! {
     FindFile => FileSearch, "Find file", "cmd-p", "⌘P";
     SearchProject => Search, "Search project", "cmd-shift-f", "⇧⌘F";
     RenameWorkspace => Pencil, "Rename workspace";
-    CloseProject => X, "Close empty workspace";
+    CloseProject => X, "Close Workspace";
     Dashboard => LayoutGrid, "Dashboard", "cmd-alt-0", "⌥⌘0";
     QuickTerminal => SquareTerminal, "Quick Terminal";
     TerminateScratch => CircleStop, "Terminate Scratch Terminal";
@@ -193,7 +193,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::action("Close Tab", CloseTab),
                 Item::action("Reopen Closed Tab", ReopenClosedTab),
                 Item::action("Reopen Recent Item", ReopenRecent),
-                Item::action("Close Empty Workspace", CloseProject),
+                Item::action("Close Workspace", CloseProject),
                 Item::action("Close File or Window", CloseWindow),
                 Item::action("Close Workspace Window", crate::CloseWorkspaceWindow),
             ])
@@ -430,7 +430,7 @@ impl WorkspaceView {
                         .surface
                         .is_some_and(|id| self.extension_icon(id).is_some())
             }
-            CloseProject => workspace.tabs.is_empty() && workspace.fullscreen_tools.is_empty(),
+            CloseProject => !self.confirming,
             SplitRight => tab.is_some_and(|tab| tab.right.is_none()),
             DuplicateSession => self.duplicate_target(target).is_some(),
             ToggleSplit => tab.is_some_and(|tab| tab.right.is_some()),
@@ -628,7 +628,12 @@ impl WorkspaceView {
                 }
                 return;
             }
-            CloseProject => LayoutAction::CloseWorkspace { workspace: id },
+            CloseProject => {
+                if let Some(target) = self.layout.as_ref().and_then(|l| l.close_workspace(id)) {
+                    self.close_with_extensions(Some(PendingClose::Workspace(target)), window, cx);
+                }
+                return;
+            }
             NextWorkspace | PreviousWorkspace => {
                 let Some(layout) = &self.layout else { return };
                 let Some(workspace) = adjacent(
@@ -712,7 +717,7 @@ impl WorkspaceView {
                     .as_ref()
                     .and_then(|l| l.close_target(id, tab.id, pane))
                 {
-                    self.close_with_extensions(Some(target), window, cx);
+                    self.close_with_extensions(Some(PendingClose::Single(target)), window, cx);
                 }
                 return;
             }
@@ -745,4 +750,49 @@ fn adjacent<T>(items: &[T], current: impl Fn(&T) -> bool, backwards: bool) -> Op
     let i = items.iter().position(current)?;
     let delta = if backwards { items.len() - 1 } else { 1 };
     items.get((i + delta) % items.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Builtin, Command, LayoutAction, Request, WorkspaceView, settings};
+    use crate::workspace::connection::Connection;
+    use gpui_kit::base::Root;
+    use gpui_kit::{AppContext, TestAppContext};
+
+    #[gpui_kit::test]
+    fn only_one_workspace_picker_until_cancel_or_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (connection, requests) = Connection::for_test();
+        let mut host = None;
+        let window = cx.add_window(|w, cx| {
+            settings::Startup::for_test().install(w, cx);
+            let entity =
+                cx.new(|cx| WorkspaceView::with_connection(Default::default(), connection, w, cx));
+            host = Some(entity.clone());
+            Root::new(entity, w, cx)
+        });
+        let host = host.unwrap();
+        for selection in [None, Some(std::path::PathBuf::from("/tmp"))] {
+            cx.update_window(window.into(), |_, w, cx| {
+                host.update(cx, |v, cx| {
+                    v.connected = true;
+                    assert!(v.available(Builtin::OpenProject, cx));
+                    v.perform(Builtin::OpenProject, w, cx);
+                    v.perform(Builtin::OpenProject, w, cx);
+                    assert!(!v.available(Builtin::OpenProject, cx));
+                });
+            })
+            .unwrap();
+            assert!(cx.did_prompt_for_paths());
+            cx.simulate_path_prompt_response(|_| selection.clone().map(|p| vec![p]));
+            cx.run_until_parked();
+            assert!(!cx.did_prompt_for_paths());
+            if let Some(path) = selection {
+                assert!(
+                    matches!(requests.try_recv(), Ok(Command::Request { request: Request::Layout(LayoutAction::CreateWorkspace { root, .. }), .. }) if root == path)
+                );
+            }
+            assert!(requests.try_recv().is_err());
+        }
+    }
 }

@@ -1,5 +1,5 @@
 //! A surface ID names a live view. Placement and visibility never construct a second one.
-use super::{OpenPalette, WorkspaceView};
+use super::{OpenPalette, WorkspaceView, close::PendingClose};
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -12,9 +12,7 @@ use gpui_kit::{
 use std::path::PathBuf;
 use tuty_editor::Editor;
 use tuty_extension::{Command, Event, Extension, Intent};
-use tuty_protocol::{
-    CloseTarget, Launch, Layout, LayoutAction, Placement, Request, SurfaceId, WorkspaceId,
-};
+use tuty_protocol::{Launch, Layout, LayoutAction, Placement, Request, SurfaceId, WorkspaceId};
 
 struct Registration {
     key: &'static str,
@@ -855,7 +853,7 @@ impl WorkspaceView {
             .as_ref()
             .and_then(|layout| layout.close_tool(self.active()?.id, self.fullscreen_surface()?))
         {
-            self.close_with_extensions(Some(target), window, cx);
+            self.close_with_extensions(Some(PendingClose::Single(target)), window, cx);
         }
     }
 
@@ -1001,7 +999,7 @@ impl WorkspaceView {
     /// Check all affected native views before asking the server to stop any sibling shells.
     pub(crate) fn close_with_extensions(
         &mut self,
-        target: Option<CloseTarget>,
+        target: Option<PendingClose>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1017,7 +1015,7 @@ impl WorkspaceView {
             .filter(|(id, instance)| {
                 target
                     .as_ref()
-                    .is_none_or(|t| t.bindings.iter().any(|(s, _)| s == *id))
+                    .is_none_or(|t| t.surfaces().any(|s| s == **id))
                     && instance.content.needs_confirmation(cx)
             })
             .map(|(id, _)| *id)
@@ -1060,7 +1058,7 @@ impl WorkspaceView {
 
     fn finish_close(
         &mut self,
-        target: Option<CloseTarget>,
+        target: Option<PendingClose>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1076,16 +1074,9 @@ impl WorkspaceView {
             && self
                 .layout
                 .as_ref()
-                .is_some_and(|layout| layout.recheck_close(&target))
+                .is_some_and(|layout| target.valid(layout))
         {
-            self.navigate(
-                Request::CloseTerminals {
-                    target,
-                    confirmed: false,
-                },
-                window,
-                cx,
-            );
+            self.navigate(target.request(false), window, cx);
         } else {
             self.message = "The tab or session changed. Close canceled.".into();
             self.restore_focus(window, cx);

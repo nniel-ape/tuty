@@ -110,6 +110,38 @@ impl Workspace {
             .flat_map(Tab::surfaces)
             .chain(self.fullscreen_tools.iter().copied())
     }
+    /// Capture every tab and fullscreen tool. A missing surface aborts capture,
+    /// while an existing dormant pane has no bound session.
+    pub fn close_snapshot(
+        &self,
+        session: impl Fn(SurfaceId) -> Option<Option<SessionId>>,
+    ) -> Option<WorkspaceClose> {
+        let mut targets = Vec::new();
+        for tab in self.tabs() {
+            targets.push(CloseTarget {
+                workspace: self.id,
+                tab: Some(tab.id),
+                pane: None,
+                bindings: tab
+                    .surfaces()
+                    .map(|id| Some((id, session(id)?)))
+                    .collect::<Option<_>>()?,
+            });
+        }
+        for &id in &self.fullscreen_tools {
+            targets.push(CloseTarget {
+                workspace: self.id,
+                tab: None,
+                pane: Some(id),
+                bindings: vec![(id, None)],
+            });
+        }
+        Some(WorkspaceClose {
+            workspace: self.id,
+            targets,
+        })
+    }
+
     pub fn visible_tab(&self) -> Option<&Tab> {
         let id = self.active_tab?;
         self.tabs().find(|tab| tab.id == id)
@@ -199,6 +231,12 @@ impl Layout {
         self.surfaces.iter().find(|surface| surface.id == id)
     }
 
+    pub fn close_workspace(&self, id: WorkspaceId) -> Option<WorkspaceClose> {
+        self.tree
+            .workspace(id)?
+            .close_snapshot(|id| self.surface(id).map(|s| s.session))
+    }
+
     /// Capture every binding before a destructive command leaves the UI.
     /// A dormant pane has a surface but no live process to stop.
     pub fn close_target(
@@ -243,6 +281,12 @@ impl Layout {
         };
         current.as_ref() == Some(target)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct WorkspaceClose {
+    pub workspace: WorkspaceId,
+    pub targets: Vec<CloseTarget>,
 }
 
 /// A pending close is valid only for the same placement and process IDs.

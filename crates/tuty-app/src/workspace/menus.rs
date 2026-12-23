@@ -206,7 +206,7 @@ impl WorkspaceView {
                     location(menu)
                         .separator()
                         .item(fold)
-                        .item(item(Builtin::CloseProject, "Close Empty Workspace"))
+                        .item(item(Builtin::CloseProject, "Close Workspace"))
                 }
                 MenuFor::Tab => {
                     let Some(tab) = tab else { return menu };

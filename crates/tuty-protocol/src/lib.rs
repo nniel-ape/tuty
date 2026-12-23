@@ -51,7 +51,7 @@ pub use workspace::{
     AuxiliaryKey, AuxiliaryTerminal, CloseTarget, Extension, Launch, LaunchInfo, Layout,
     LayoutAction, Navigate, NewTab, NewTabPlacement, Order, Pane, Placement, RecentId, RecentItem,
     RecentKind, SidebarReveal, SplitAxis, SplitMode, SurfaceId, SurfaceInfo, SurfaceTarget, Tab,
-    TabControl, TabId, TabMove, Tree, UndoId, Workspace, WorkspaceId,
+    TabControl, TabId, TabMove, Tree, UndoId, Workspace, WorkspaceClose, WorkspaceId,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -432,6 +432,10 @@ pub enum Request {
         activity_revision: Option<u64>,
     },
     Layout(LayoutAction),
+    CloseWorkspace {
+        target: WorkspaceClose,
+        confirmed: bool,
+    },
     CloseTerminals {
         target: CloseTarget,
         confirmed: bool,
@@ -555,6 +559,10 @@ pub enum Response {
     },
     Created(SessionInfo),
     Layout(Layout),
+    ConfirmWorkspaceClose {
+        target: WorkspaceClose,
+        busy: Vec<SessionId>,
+    },
     ConfirmClose {
         target: CloseTarget,
         busy: Vec<SessionId>,
