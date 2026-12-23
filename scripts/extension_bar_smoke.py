@@ -82,8 +82,8 @@ def main():
 
         def begin_edit(target="id:extension-bar-editor"):
             command(f"click {target} right")
-            until(lambda: command('find role:menuitem label:"Edit Extension Bar…"')["elements"])
-            command('click role:menuitem label:"Edit Extension Bar…"')
+            until(lambda: command('find role:menuitem label:"Customize Extension Bar…"')["elements"])
+            command('click role:menuitem label:"Customize Extension Bar…"')
             first("finish-extension-bar-edit")
 
         def done_edit():
@@ -143,6 +143,7 @@ def main():
         begin_edit()
         command("click id:extension-bar-git")
         assert shown("finish-extension-bar-edit") and not shown("git") and not shown("git-bar-status")
+        command("click 500 100")
         done_edit()
         # Leave room for only the overflow trigger.
         command("resize 70 700")
@@ -212,33 +213,62 @@ def main():
 
         command("key cmd-,")
         command('click id:"Extension Bar"')
-        command('click id:"editor-When Active"')
-        command("key escape")
+        command("click id:customize-extension-bar")
+        first("finish-extension-bar-edit")
+        command("key tab")
+        until(lambda: first("bar-scope-false")["focused"])
+        columns = [first(id)["bounds"]["x"] for id in
+                   ("bar-scope-false", "extension-bar-position-Bottom", "extension-bar-density-Compact")]
+        assert max(columns) - min(columns) <= 1, columns
+        # Each grip is separate from the click target and aligned with its column.
+        for item, spacer in zip(("git", "editor", "usage-limits"), ("Fixed", "Flexible", "Separator")):
+            grip = first("palette-" + item)["bounds"]
+            action = first("properties-" + item)["bounds"]
+            gap = first("palette-" + spacer)["bounds"]
+            assert grip["x"] + grip["width"] <= action["x"]
+            assert abs(grip["x"] - gap["x"]) <= 1
+        command("drag id:palette-Fixed id:extension-bar-editor duration=320")
+        first("space-2")
+        command("drag id:palette-Separator id:extension-bar-editor duration=320")
+        first("space-3")
+        command("drag id:palette-Flexible id:extension-bar-editor duration=320")
+        first("space-4")
+        command("screenshot " + str(root / "customize.png"))
+        command("drag id:space-4 id:properties-editor duration=320")
+        until(lambda: not shown("space-4"))
+        assert shown("space-1")
+        command("click id:reset-extension-bar")
+        done_edit()
+        command("click id:extension-bar-editor right")
+        command('move role:menuitem label:"Visibility"')
+        until(lambda: command('find role:menuitem label:"When Active"')["elements"])
+        command('click role:menuitem label:"When Active"')
         until(lambda: not shown("extension-bar-editor"))
         command("key cmd-alt-e")
         first("extension-bar-editor")
         command("key cmd-alt-e")
         until(lambda: not shown("extension-bar-editor"))
 
-        command("key cmd-,")
-        command('click id:"Extension Bar"')
-        command('click id:"editor-Always"')
-        first("drag-extension-editor")
-        command('drag id:drag-extension-editor id:extension-settings-git duration=320')
+        begin_edit("id:extension-bar-git")
+        command("click id:properties-editor")
+        command('move role:menuitem label:"Visibility"')
+        until(lambda: command('find role:menuitem label:"Always"')["elements"])
+        command('click role:menuitem label:"Always"')
+        command("drag id:extension-bar-editor id:extension-bar-git duration=320")
 
         def editor_order():
             if settings.exists():
                 return tomllib.loads(settings.read_text()).get("extension_bar", {}).get("order")
 
-        until(lambda: editor_order() == ["editor", "git", "usage-limits"])
+        until(lambda: editor_order()[:3] == ["editor", "git", "usage-limits"])
         for side in ("Top", "Left", "Right"):
             command(f"click id:extension-bar-position-{side}")
             until(lambda: (bounds := first("extension-bar")["bounds"]) and
                   (bounds["y"] < 100 if side == "Top" else
                    bounds["width"] < 60 and (bounds["x"] < 10 if side == "Left" else bounds["x"] > 900)))
         command("click id:extension-bar-position-Bottom")
-        command('click id:"editor-Title Bar"')
-        command("key escape")
+        command("drag id:extension-bar-editor id:drop-title-bar duration=320")
+        done_edit()
         until(lambda: not shown("appearance-settings"))
         command("resize 420 450")
         command("click id:pinned-extension-overflow")
@@ -254,10 +284,12 @@ def main():
         command("resize 1000 700")
         command("key cmd-,")
         command('click id:"Extension Bar"')
+        command("click id:customize-extension-bar")
+        first("finish-extension-bar-edit")
         command("click id:extension-bar-position-Hidden")
         until(lambda: not shown("extension-bar"))
-        command('click id:"git-Title Bar"')
-        command("key escape")
+        command("drag id:palette-git id:drop-title-bar duration=320")
+        done_edit()
         until(lambda: not shown("appearance-settings"))
         assert first("extension-bar-editor")["bounds"]["y"] < 32
         assert not shown("extension-bar")
@@ -293,6 +325,8 @@ def main():
         settings.write_text((head + "[extension_bar.preferences.git]" +
                              git_storage.replace('display = "status"', 'display = "text"', 1))
                             .replace("padding = 8", "padding = 17", 1))
+        command("click id:customize-extension-bar")
+        first("finish-extension-bar-edit")
         command("click id:reset-extension-bar")
         until(lambda: tomllib.loads(settings.read_text())["extension_bar"]["position"] == "bottom")
         saved = tomllib.loads(settings.read_text())
@@ -304,6 +338,8 @@ def main():
 
         command("click id:open-settings")
         command('click id:"Extension Bar"')
+        command("click id:customize-extension-bar")
+        first("finish-extension-bar-edit")
         command("click id:extension-bar-density-Comfortable")
         command("key escape")
         check_bottom_row(32)
@@ -318,6 +354,7 @@ def main():
         bar_bounds = first("extension-bar")["bounds"]
         begin_edit(f'{round(bar_bounds["x"] + bar_bounds["width"] / 2)} '
                    f'{round(bar_bounds["y"] + bar_bounds["height"] / 2)}')
+        command("click id:bar-scope-true")
         command("drag id:extension-bar-editor id:extension-bar-editor duration=320")
         assert editor_placement() is None
         command("drag id:extension-bar-editor id:drop-title-bar duration=320")
@@ -326,21 +363,24 @@ def main():
         assert first("extension-bar-editor")["bounds"]["y"] < 50
         command("key cmd-,")
         command('click id:"Extension Bar"')
+        command("click id:customize-extension-bar")
+        first("finish-extension-bar-edit")
         command("click id:extension-bar-density-Compact")
         command("key escape")
         check_bottom_row(27)
         assert editor_placement() == "title_bar"
         begin_edit()
+        command("click id:bar-scope-true")
         command("drag id:extension-bar-editor id:drop-bar-trailing duration=320")
-        until(lambda: editor_placement() == "trailing")
+        until(lambda: editor_placement() == "leading")
         assert first("extension-bar-editor")["bounds"]["x"] > 900
         command("key cmd-alt-0")
         first("workspace-dashboard")
         command("down id:extension-bar-editor")
-        command("move id:drop-bar-leading")
+        command("move id:extension-bar-git")
         command("key escape")
-        command("up id:drop-bar-leading")
-        assert shown("workspace-dashboard") and editor_placement() == "trailing"
+        command("up id:extension-bar-git")
+        assert shown("workspace-dashboard") and editor_placement() == "leading"
         command("key escape")
         until(lambda: not shown("finish-extension-bar-edit"))
         assert shown("workspace-dashboard")
@@ -358,11 +398,14 @@ def main():
         command("key escape")
 
         begin_edit()
+        first("bar-choice-Position")
+        first("bar-choice-Density")
+        command("click id:bar-scope-true")
         command("drag id:extension-bar-editor id:drop-title-bar duration=320")
         until(lambda: editor_placement() == "title_bar")
         command("click id:pinned-extension-overflow")
         command("drag id:overflow-editor id:drop-bar-trailing duration=320")
-        until(lambda: editor_placement() == "trailing")
+        until(lambda: editor_placement() == "leading")
         done_edit()
         until(lambda: not shown("overflow-toggle-dashboard"))
         command("click id:pinned-extension-overflow")
@@ -376,6 +419,7 @@ def main():
         command("resize 1000 700")
 
         begin_edit()
+        command("click id:bar-scope-true")
         command("drag id:extension-bar-editor id:drop-title-bar duration=320")
         until(lambda: editor_placement() == "title_bar")
         command("click id:extension-bar-git right")
@@ -463,6 +507,13 @@ def main():
         until(lambda: any("Switched to topic" in element["label"] for element in shown("git-quick-result")))
         assert not shown("return-to-workspace")
 
+        # Global customization from a folder with a personal layout must start
+        # from the application layout, without copying its pinned Git item.
+        command("key escape")
+        begin_edit()
+        command("drag id:extension-bar-usage-limits id:drop-bar-trailing duration=320")
+        done_edit()
+        assert first("extension-bar-git")["bounds"]["y"] < 50
         linked = root / "Linked"
         git(project, "worktree", "add", "-b", "other", str(linked), "x")
         linked_workspace = wire.request("layout", {
@@ -471,15 +522,18 @@ def main():
         until(lambda: any("other" in element["label"] for element in shown("extension-bar-git")))
         command("click id:extension-bar-git")
         until(lambda: any(not element["disabled"] for element in shown("git-quick-branches")))
+        assert first("extension-bar-usage-limits")["bounds"]["x"] > 900
+        assert first("extension-bar-git")["bounds"]["y"] > 600
         assert git(linked, "branch", "--show-current") == "other"
         assert not shown("git-quick-result")
         command("key escape")
         # Hide every item locally, then recover only Git from the editor.
         global_before = tomllib.loads(settings.read_text())["extension_bar"]
         begin_edit()
+        command("click id:bar-scope-true")
         for item in ("editor", "git", "usage-limits"):
             command(f"click id:extension-bar-{item} right")
-            command('click role:menuitem label:"Move to Hidden"')
+            command('click role:menuitem label:"Hide from Bar"')
             until(lambda: not shown(f"extension-bar-{item}"))
         done_edit()
         assert not any(shown(f"extension-bar-{item}") for item in ("editor", "git", "usage-limits"))
@@ -487,23 +541,19 @@ def main():
         def edit_from_palette():
             command("key cmd-shift-p")
             until(lambda: command("find role:textinput within=command-palette")["elements"])
-            command("type Edit Extension Bar")
+            command("type Customize Extension Bar")
             command("key enter")
             first("finish-extension-bar-edit")
 
-        def menu_choice(section, label):
-            command("click id:edit-extension-items")
-            command(f'move role:menuitem label:"{section}"')
-            until(lambda: command(f'find role:menuitem label:"{label}"')["elements"])
-            command(f'click role:menuitem label:"{label}"')
+            command("click id:bar-scope-true")
 
         edit_from_palette()
-        menu_choice("Bar Position", "Hidden")
+        command("click id:extension-bar-position-Hidden")
         until(lambda: not shown("extension-bar"))
         done_edit()
         edit_from_palette()
-        menu_choice("Git", "Move to Leading")
-        menu_choice("Bar Position", "Bottom")
+        command("click id:extension-bar-position-Bottom")
+        command("drag id:palette-git id:drop-bar-trailing duration=320")
         first("extension-bar-git")
         done_edit()
         assert not shown("extension-bar-editor") and not shown("extension-bar-usage-limits")
@@ -512,13 +562,20 @@ def main():
         until(lambda: first("extension-bar-git")["bounds"]["y"] < 50)
         assert shown("extension-bar-editor") and shown("extension-bar-usage-limits")
         begin_edit()
+        command("click id:bar-scope-true")
         command("down id:extension-bar-editor")
-        command("move id:drop-bar-leading")
+        command("move id:extension-bar-git")
         # A queued mouse-up must never apply a drag to the workspace selected mid-gesture.
         wire.request("layout", {"action": "activate_workspace", "workspace": linked_workspace})
         until(lambda: not shown("finish-extension-bar-edit"))
         command("up id:extension-bar-git")
         assert not shown("extension-bar-editor")
+        begin_edit("id:extension-bar-git")
+        command("click id:bar-scope-true")
+        command("click id:reset-extension-bar")
+        done_edit()
+        assert shown("extension-bar-editor")
+        assert first("extension-bar-usage-limits")["bounds"]["x"] > 900
         wire.request("layout", {"action": "activate_workspace", "workspace": workspace})
         until(lambda: first("extension-bar-editor")["bounds"]["y"] < 50)
         assert editor_placement() == "title_bar"

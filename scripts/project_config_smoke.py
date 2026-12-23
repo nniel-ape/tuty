@@ -80,8 +80,9 @@ shortcut = "cmd-alt-8"
         assert shown("extension-bar")[0]["bounds"]["width"] < 60
         assert not shown("extension-bar-git")
         command("click id:extension-bar-editor right")
-        command('click role:menuitem label:"Edit Extension Bar…"')
+        command('click role:menuitem label:"Customize Extension Bar…"')
         until(lambda: shown("finish-extension-bar-edit") and shown("extension-bar-usage-limits"))
+        command("click id:bar-scope-true")
         command("drag id:extension-bar-editor id:extension-bar-usage-limits duration=320")
         command("click id:finish-extension-bar-edit")
         assert "panel" not in personal()
@@ -124,18 +125,16 @@ shortcut = "cmd-alt-8"
         assert 'enabled = ["editor"]' in shared.read_text()
 
         command("click id:extension-bar-editor right")
-        command('click role:menuitem label:"Edit Extension Bar…"')
+        command('click role:menuitem label:"Customize Extension Bar…"')
         until(lambda: shown("finish-extension-bar-edit"))
-        command("click id:edit-extension-items")
-        command('move role:menuitem label:"Bar Position"')
-        until(lambda: command('find role:menuitem label:"Top"')["elements"])
-        command('click role:menuitem label:"Top"')
+        command("click id:bar-scope-true")
+        command("click id:extension-bar-position-Top")
         until(lambda: personal().get("position") == "top")
         assert "panel" not in personal()
         command("click id:extension-bar-editor right")
-        command('click role:menuitem label:"Move to Trailing"')
+        command('click role:menuitem label:"Move to Title Bar"')
         until(lambda: personal().get("panel", {}).get("preferences", {})
-              .get("editor", {}).get("location") == "trailing")
+              .get("editor", {}).get("location") == "title_bar")
         command("click id:finish-extension-bar-edit")
         command("key cmd-,")
         command("click id:Workspaces")
@@ -144,7 +143,7 @@ shortcut = "cmd-alt-8"
         bar = until(lambda: shown("extension-bar") and shown("extension-bar")[0]["bounds"]["width"] < 60
                     and shown("extension-bar")[0]["bounds"])
         assert bar["x"] < 10
-        assert personal()["panel"]["preferences"]["editor"]["location"] == "trailing"
+        assert personal()["panel"]["preferences"]["editor"]["location"] == "title_bar"
         command("click id:reset-personal-panel")
         until(lambda: "panel" not in personal())
         command("click id:project-bar-Left")
@@ -215,6 +214,8 @@ position = "left"
                                        if item["id"] != original["id"]), None))
         command(f"target {dedicated['id']}")
         command("key cmd-,")
+        command('click id:"Extension Bar"')
+        assert not shown("customize-extension-bar")
         command("click id:Keybindings")
         until(lambda: shown("workspace-keybindings-required"))
         assert not shown("shortcut-OpenEditor")

@@ -88,9 +88,10 @@ for line in sys.stdin:
             assert count() == 0
             until(lambda: shown(button))
             command(f"click id:{button} right")
-            command('click role:menuitem label:"Edit Extension Bar…"')
+            command('click role:menuitem label:"Customize Extension Bar…"')
             until(lambda: shown("finish-extension-bar-edit"))
             command(f"click id:{button}")
+            command("click 500 100")
             command(f"down id:{button}")
             command("move id:drop-bar-trailing")
             command("key escape")
@@ -108,34 +109,31 @@ for line in sys.stdin:
             result(3)
             command("key escape")
 
-            command("key cmd-,")
-            command('click id:"Extension Bar"')
-            assert not shown("usage-limits-When Active")
-            assert not shown("usage-limits-On Attention")
-            command('click id:"usage-limits-Icon & Status"')
-            until(lambda: shown("usage-limits-On Attention"))
-            command("key escape")
+            command(f"click id:{button} right")
+            command('move role:menuitem label:"Display"')
+            until(lambda: command('find role:menuitem label:"Icon & Status"')["elements"])
+            command('click role:menuitem label:"Icon & Status"')
             until(lambda: any("5h 75% remaining" in element["label"] for element in shown(button)))
             assert count() == 3
 
-            command("key cmd-,")
-            command('click id:"Extension Bar"')
-            command("click id:usage-limits-Text")
-            command("key escape")
+            command(f"click id:{button} right")
+            command('move role:menuitem label:"Display"')
+            until(lambda: command('find role:menuitem label:"Text"')["elements"])
+            command('click role:menuitem label:"Text"')
             until(lambda: any("5h 75% remaining" in element["label"] for element in shown(button)))
             assert count() == 3
 
-            command("key cmd-,")
-            command('click id:"Extension Bar"')
-            command("click id:usage-limits-Indicator")
-            command("key escape")
+            command(f"click id:{button} right")
+            command('move role:menuitem label:"Display"')
+            until(lambda: command('find role:menuitem label:"Indicator"')["elements"])
+            command('click role:menuitem label:"Indicator"')
             until(lambda: shown("bar-progress-usage-limits"))
             assert count() == 3
 
-            command("key cmd-,")
-            command('click id:"Extension Bar"')
-            command('click id:"usage-limits-Icon & Badge"')
-            command("key escape")
+            command(f"click id:{button} right")
+            command('move role:menuitem label:"Display"')
+            until(lambda: command('find role:menuitem label:"Icon & Badge"')["elements"])
+            command('click role:menuitem label:"Icon & Badge"')
             until(lambda: not shown("bar-progress-usage-limits"))
             assert count() == 3
 
