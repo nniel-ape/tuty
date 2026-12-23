@@ -161,7 +161,7 @@ impl WorkspaceView {
                         menu.item(split())
                     }),
                 MenuFor::Window => menu
-                    .item(item(Builtin::OpenProject, "Open Project…"))
+                    .item(item(Builtin::OpenProject, "Open Workspace…"))
                     .item(new_tab())
                     .separator()
                     .item(item(

@@ -195,6 +195,7 @@ pub(super) struct WorkspaceView {
     tool_return_fade: Option<Instant>,
     pending_intent: Option<extensions::PendingIntent>,
     confirming: bool,
+    picking_directory: bool,
     restores: HashMap<SurfaceId, ShellRestore>,
     focus: FocusHandle,
     palette_input: Entity<InputState>,
@@ -343,6 +344,7 @@ impl WorkspaceView {
             tool_return_fade: None,
             pending_intent: None,
             confirming: false,
+            picking_directory: false,
             restores: HashMap::new(),
             focus,
             palette_input,
@@ -751,25 +753,35 @@ impl WorkspaceView {
     }
 
     fn pick_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picking_directory = true;
+        cx.notify();
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Open project folder".into()),
+            prompt: Some("Open Workspace".into()),
         });
         cx.spawn_in(window, async move |view, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            if let Some(root) = paths.into_iter().next() {
-                let _ = view.update_in(cx, |view, window, cx| {
-                    view.navigate(
-                        Request::Layout(LayoutAction::CreateWorkspace { root, name: None }),
-                        window,
-                        cx,
-                    )
-                });
-            }
+            let result = paths.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.picking_directory = false;
+                cx.notify();
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(root) = paths.into_iter().next() {
+                            view.navigate(
+                                Request::Layout(LayoutAction::CreateWorkspace { root, name: None }),
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => view.message = "Could not choose a workspace folder.".into(),
+                }
+                view.restore_focus(window, cx);
+            });
         })
         .detach();
     }
@@ -1091,9 +1103,9 @@ impl WorkspaceView {
             None => (
                 "open-first-project",
                 Builtin::OpenProject,
-                "Open Project…",
+                "Open Workspace…",
                 "Open a workspace",
-                "Choose a project folder to start a shell there.",
+                "Choose a folder to start a shell there.",
             ),
         };
         div()
@@ -1314,7 +1326,7 @@ impl WorkspaceView {
         let hint = if !enabled && !self.connected {
             "Reconnect to use this action".to_owned()
         } else if !enabled && self.active().is_none() {
-            "Open a project first".to_owned()
+            "Open a workspace first".to_owned()
         } else if !enabled && action == Builtin::SplitRight {
             "Open a terminal tab to split it".to_owned()
         } else if shortcut.is_empty() {

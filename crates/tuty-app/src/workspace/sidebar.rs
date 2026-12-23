@@ -180,7 +180,7 @@ impl WorkspaceView {
                 self.tool(
                     "open-project",
                     IconName::FolderPlus,
-                    "Open Project…",
+                    "Open Workspace…",
                     Builtin::OpenProject,
                     cx,
                 )

@@ -113,7 +113,7 @@ commands! {
     CollapseWorkspaces => ChevronUp, "Collapse Workspaces";
     EditExtensionBar => Settings, "Edit Extension Bar…";
     Settings => Settings, "Settings", "cmd-,", "⌘,";
-    OpenProject => FolderPlus, "Open project folder", "cmd-o", "⌘O";
+    OpenProject => FolderPlus, "Open Workspace", "cmd-o", "⌘O";
     OpenEditor => FileCode, "Open editor", "cmd-alt-e", "⌥⌘E";
     OpenGit => GitBranch, "Open Git", "cmd-alt-g", "⌥⌘G";
     FindFile => FileSearch, "Find file", "cmd-p", "⌘P";
@@ -175,7 +175,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
         } else {
             Menu::new("File").items([
                 Item::action("Open Workspace Window", crate::OpenWorkspace),
-                Item::action("Open Project…", OpenProject),
+                Item::action("Open Workspace…", OpenProject),
                 Item::action("Open Editor", OpenEditor),
                 Item::action("Open Git", OpenGit),
                 Item::action("Quick Terminal", QuickTerminal),
@@ -376,7 +376,7 @@ impl WorkspaceView {
             return false;
         }
         if command == OpenProject {
-            return true;
+            return !self.picking_directory;
         }
         if command == ToggleScratch {
             return self.scratch_available(cx);
@@ -487,6 +487,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         use Builtin::*;
+        if command == OpenProject && self.picking_directory {
+            return;
+        }
         // PopupMenu dismisses after invoking an item. Release its highlight
         // before an action can replace the trigger with an inline editor.
         if self.menu.take().is_some() {

@@ -1413,7 +1413,7 @@ impl Render for Panel {
                     .child(toggle(setting("Tool transitions", "Animate opening fullscreen tools and returning to the workspace."), |a| &mut a.interface.tool_animations));
                 let sidebar = group("Sidebar")
                     .child(toggle(
-                        setting("New workspace", "Show the button to open a project folder in the sidebar."),
+                        setting("New workspace", "Show the button to open a workspace in the sidebar."),
                         |a| &mut a.interface.new_workspace,
                     ))
                     .child(toggle(
