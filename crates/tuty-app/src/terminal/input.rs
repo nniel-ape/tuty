@@ -392,6 +392,27 @@ mod workflows {
         );
     }
 
+    #[gpui_kit::test]
+    fn terminal_command_backspace_sends_line_kill(cx: &mut TestAppContext) {
+        let (window, requests, id) = terminal(cx);
+        cx.simulate_keystrokes(window.into(), "backspace cmd-backspace cmd-shift-backspace");
+        let emulator = Terminal::new(Size::default());
+        let bytes: Vec<_> = requests
+            .try_iter()
+            .filter_map(|command| match command {
+                Command::Request(Request::Input {
+                    id: target,
+                    input: input @ Input::Key(_),
+                }) => {
+                    assert_eq!(target, id);
+                    Some(emulator.input(input))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bytes, [vec![0x7f], vec![0x15]]);
+    }
+
     fn next_text_input(requests: &Receiver<Command>) -> Result<Command, TryRecvError> {
         loop {
             let command = requests.try_recv()?;

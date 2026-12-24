@@ -483,6 +483,23 @@ impl TerminalView {
         }
         let k = &event.keystroke;
         if k.modifiers.platform {
+            if k.key == "backspace"
+                && !k.modifiers.shift
+                && !k.modifiers.alt
+                && !k.modifiers.control
+                && !k.modifiers.function
+            {
+                self.send_input(
+                    Input::Key(Key {
+                        name: "u".into(),
+                        control: true,
+                        alt: false,
+                        shift: false,
+                    }),
+                    cx,
+                );
+                cx.stop_propagation();
+            }
             return;
         }
         if k.modifiers.shift && matches!(k.key.as_str(), "pageup" | "pagedown") {
