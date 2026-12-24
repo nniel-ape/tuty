@@ -8,7 +8,7 @@ mod navigation;
 mod search;
 mod status;
 mod tabs;
-pub use link::Link;
+pub use link::{Link, resolve as resolve_link_path};
 pub use lsp::shutdown_language_servers;
 mod preview;
 mod project;

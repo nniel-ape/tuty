@@ -37,7 +37,7 @@ fn coordinates(text: &str) -> (&str, Option<(usize, usize)>) {
 
 impl Link {
     /// Support compiler output, GitHub line anchors and local file URLs.
-    /// Only web links are delegated to the operating system.
+    /// Accept HTTP(S) URLs and local file references.
     pub fn parse(token: &str) -> Option<Self> {
         if token.is_empty() || token.chars().any(char::is_control) {
             return None;
@@ -65,11 +65,8 @@ impl Link {
     }
 }
 
-pub(super) fn resolve(
-    path: &Path,
-    directory: Option<&Path>,
-    root: &Path,
-) -> std::io::Result<PathBuf> {
+/// Resolve a local link from its output directory, then from the project root.
+pub fn resolve(path: &Path, directory: Option<&Path>, root: &Path) -> std::io::Result<PathBuf> {
     if path.is_absolute() {
         return path.canonicalize();
     }

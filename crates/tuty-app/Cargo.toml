@@ -30,9 +30,10 @@ tuty-protocol.workspace = true
 tuty-workspace.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
 objc2.workspace = true
-objc2-app-kit = { workspace = true, features = ["std", "NSApplication", "NSImage", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
-objc2-foundation = { workspace = true, features = ["std", "NSData", "NSAppleEventManager", "NSAppleEventDescriptor"] }
+objc2-app-kit = { workspace = true, features = ["std", "block2", "NSApplication", "NSImage", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
+objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSData", "NSError", "NSURL", "NSAppleEventManager", "NSAppleEventDescriptor"] }
 
 [features]
 ui-driver = ["gpui-kit/driver"]

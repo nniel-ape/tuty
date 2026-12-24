@@ -1,5 +1,7 @@
 //! Native window projection of the server workspace tree.
 mod bar;
+#[cfg(target_os = "macos")]
+mod browser;
 mod close;
 mod commands;
 mod connection;
@@ -683,7 +685,7 @@ impl WorkspaceView {
                     view.action(LayoutAction::Focus { surface: id }, cx);
                 }
                 PaneEvent::Open(location) => {
-                    if let Some(workspace) = view.active().map(|workspace| workspace.id)
+                    if let Some(workspace) = view.active()
                         && (view.scratch.pane(id).is_some_and(|p| &p.view == pane)
                             || view
                                 .panes
@@ -695,8 +697,13 @@ impl WorkspaceView {
                         location
                             .directory
                             .get_or_insert_with(|| info.directory.clone());
+                        #[cfg(target_os = "macos")]
+                        if browser::is_preview(&location) {
+                            browser::open(location, workspace.root.clone(), window, cx);
+                            return;
+                        }
                         view.open_extension::<tuty_editor::Editor>(
-                            workspace,
+                            workspace.id,
                             Some(tuty_extension::Intent::Open(location)),
                             window,
                             cx,
