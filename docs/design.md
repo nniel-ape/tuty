@@ -25,6 +25,8 @@ Support keyboard navigation across workspaces, tabs and panes. Route ordinary ty
 
 While a terminal has focus, Tab and Shift-Tab go to the running program. Suppress inherited UI shortcuts and chord prefixes in the terminal context during startup, before registering Tuty actions. Keep Command shortcuts, explicit user bindings, the Control-Tab switchers, Shift-PageUp/PageDown for scrollback and Shift-F10 for the context menu. Normal focus traversal applies outside the terminal.
 
+Command-Backspace sends Control-U to the running program. In zsh's default Emacs keymap it clears the current input line.
+
 Review a crowded sidebar, long tab names, a narrow split, a dirty editor and a running agent together. Verify that focus remains obvious, inactive work stays quiet and dismissing a fullscreen tool returns keyboard input to the expected pane.
 
 ## Window and settings
