@@ -3,7 +3,7 @@
 ## Launch
 
 1. Use the helper's `list` output to locate the caller and siblings. It lists terminal panes in tabs, including hidden panes. For other sessions use `tuty session list --json`. A status indicator alone cannot identify a mail adapter.
-2. Start one worker per assigned scope. Use a background tab per worker by default. For a requested neighbor use `--split` from a single-pane tab. Only one secondary pane fits. Respect an occupied pane. The label names a new tab and identifies the launch result for a split.
+2. Start one worker per assigned scope. Use a background tab per worker by default. For a requested neighbor use `--split` from a single-pane tab. A split preserves the current selection even when the caller is in a background tab. Only one secondary pane fits. Respect an occupied pane. The label names a new tab and identifies the launch result for a split.
 3. Save the returned `name`, `session`, `surface` and `coordinator` together with the task and current round in conversation context. Each launch anchors after the caller, so tab order can differ from launch order. Never route by position.
 
 ```sh

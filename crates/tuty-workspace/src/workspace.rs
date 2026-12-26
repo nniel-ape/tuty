@@ -971,8 +971,10 @@ impl Model {
             program: None,
             args: Vec::new(),
         };
-        let (surface, _) = self.add(&launch, directory.to_path_buf(), false)?;
-        self.apply(LayoutAction::Focus { surface: left })?;
+        let (surface, tab) = self.add(&launch, directory.to_path_buf(), true)?;
+        // Split placement focuses the new pane. Keep the primary selected locally
+        // without activating the target tab or its workspace.
+        self.tab_mut(tab)?.focus = left;
         Ok(surface)
     }
 
@@ -1462,6 +1464,28 @@ fn remove(workspace: &mut Workspace, surface: SurfaceId) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adding_a_peer_preserves_the_current_tab_and_its_focused_pane() {
+        let root = tempfile::tempdir().unwrap();
+        let mut model = Model::default();
+        model.create(root.path().to_path_buf(), None).unwrap();
+        let workspace = model.tree.active.unwrap();
+        let (left, cwd) = model.ensure_main_tab(workspace).unwrap().unwrap();
+        let session = SessionId::new();
+        model.bind(left, session, cwd.clone()).unwrap();
+        let target = model.workspace(workspace).unwrap().active_tab.unwrap();
+
+        model.new_terminal_tab(workspace).unwrap();
+        let before = model.selection();
+        let peer = model.add_peer(session, &cwd).unwrap();
+        assert_eq!(model.selection(), before);
+        let tab = model.tab_mut(target).unwrap();
+        assert_eq!((tab.focus, tab.right), (left, Some(peer)));
+        assert!(model.add_peer(session, &cwd).is_err());
+        assert_eq!(model.selection(), before);
+        assert_eq!(model.tab_mut(target).unwrap().right, Some(peer));
+    }
 
     #[test]
     fn moving_a_tab_transfers_its_scratch_binding_without_selecting_an_inactive_tab() {

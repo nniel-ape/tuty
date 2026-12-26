@@ -11,6 +11,10 @@ Tuty is a terminal-first Rust application. The GUI can disappear while shells, a
 
 Write code, comments and project documentation in English. Keep unrelated edits out of the change.
 
+## Keep the Tuty skill current
+
+Implementers and reviewers must check every code or project instruction change for impact on [the Tuty skill](skills/tuty/SKILL.md). Consider agent behavior, launch, CLI and IPC semantics, session lifecycle, build and installation, permissions and examples. When behavior or guidance changes, update the affected files under `skills/tuty/` in the same change (`SKILL.md`, `references/*`, `scripts/tuty-agent`, `agents/openai.yaml`). Verify the guidance against the actual CLI and workflow and report what you checked. If unaffected, explain why and leave the skill unchanged.
+
 ## Version policy
 
 - Start new workspaces with the latest stable Rust toolchain and the newest edition it supports. Use the matching Cargo, rustfmt and Clippy. Prefer the latest stable releases of build, development and CI tools.
