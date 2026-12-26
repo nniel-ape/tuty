@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 pub const MAX_REQUEST_FRAME: usize = 16 * 1024 * 1024;
 // A 500 × 300 screen needs about 26 MB with JSON cell attributes.
 pub const MAX_RESPONSE_FRAME: usize = 32 * 1024 * 1024;
@@ -44,9 +44,9 @@ identifier!(MessageId);
 mod automation;
 mod workspace;
 pub use automation::{
-    Activity, ActivityUpdate, AgentEvent, AgentState, AgentStatus, CommandList, Event, EventBatch,
-    EventKind, EventTarget, HookInfo, HookList, HookRuntime, Message, MessageBatch,
-    MessageDelivery, MessageTarget, UserCommand,
+    Activity, ActivityUpdate, AgentEvent, AgentState, AgentStatus, ClearReason, CommandList, Event,
+    EventBatch, EventKind, EventTarget, HookInfo, HookList, HookRuntime, Message, MessageBatch,
+    MessageDelivery, MessageTarget, Progress, ProgressSnapshot, ProgressSource, UserCommand,
 };
 pub use workspace::{
     AuxiliaryKey, AuxiliaryTerminal, CloseTarget, Extension, Launch, LaunchInfo, Layout,

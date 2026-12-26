@@ -340,11 +340,14 @@ impl WorkspaceView {
                         let attention = activity.is_some_and(|entry| entry.notification.is_some());
                         let label = activity.and_then(|entry| {
                             entry.notification.clone().or_else(|| {
-                                match (&entry.status, entry.progress) {
+                                match (
+                                    &entry.status,
+                                    entry.progress.map(super::sidebar::progress_label),
+                                ) {
                                     (Some(status), Some(progress)) => {
-                                        Some(format!("{status} · {progress}%"))
+                                        Some(format!("{status} · {progress}"))
                                     }
-                                    (None, Some(progress)) => Some(format!("{progress}%")),
+                                    (None, Some(progress)) => Some(progress),
                                     (status, None) => status.clone(),
                                 }
                             })
@@ -869,15 +872,19 @@ impl WorkspaceView {
                             (false, 0) => "Left",
                             (false, _) => "Right",
                         };
+                        let mut pane_label = tile.title.clone();
+                        if split {
+                            pane_label.push_str(&format!(" · {side}"));
+                        }
+                        if let Some(activity) = &pane.activity {
+                            pane_label.push_str(" · ");
+                            pane_label.push_str(activity);
+                        }
                         div()
                             .id(format!("dashboard-pane-{surface}"))
                             .test_support()
                             .role(Role::Button)
-                            .aria_label(if split {
-                                format!("{} · {side}", tile.title)
-                            } else {
-                                tile.title.clone()
-                            })
+                            .aria_label(pane_label)
                             .aria_selected(active)
                             .relative()
                             .flex_1()

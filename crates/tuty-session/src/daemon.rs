@@ -101,6 +101,24 @@ pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
                     .screen(rev, 0)
                     .map(tuty_protocol::Preview::from_screen),
             ),
+            Operation::Progress(value) => {
+                let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.status != Status::Running {
+                    Reply::Error(ErrorCode::Exited)
+                } else if value
+                    .and_then(tuty_protocol::Progress::percent)
+                    .is_some_and(|p| p > 100)
+                {
+                    Reply::Error(ErrorCode::InvalidRequest)
+                } else {
+                    let (snapshot, changed) = state.terminal.set_progress(value);
+                    drop(state);
+                    if changed {
+                        session.changes.notify();
+                    }
+                    Reply::Progress(snapshot, changed)
+                }
+            }
             Operation::Info => Reply::Info(session.info()),
             Operation::Directory => session
                 .directory()

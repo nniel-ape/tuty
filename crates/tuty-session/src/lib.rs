@@ -44,6 +44,7 @@ enum Operation {
     Interactive(SessionId),
     Display(SessionId),
     Watch,
+    Progress(Option<tuty_protocol::Progress>),
     Preview(Option<u64>),
     Info,
     Directory,
@@ -63,6 +64,7 @@ enum Operation {
 enum Reply {
     Preview(Option<tuty_protocol::Preview>),
     Info(SessionInfo),
+    Progress(tuty_protocol::ProgressSnapshot, bool),
     Directory(PathBuf),
     CloseState(CloseState),
     Text(String),
@@ -604,6 +606,18 @@ impl Session {
             {
                 Err(ErrorCode::Exited)
             }
+            _ => Err(ErrorCode::SessionUnavailable),
+        }
+    }
+
+    /// The helper serializes CLI writes with OSC reports under the PTY state lock.
+    pub fn set_progress(
+        &self,
+        value: Option<tuty_protocol::Progress>,
+    ) -> Result<(tuty_protocol::ProgressSnapshot, bool), ErrorCode> {
+        match self.call(Operation::Progress(value)) {
+            Ok(Reply::Progress(snapshot, changed)) => Ok((snapshot, changed)),
+            Ok(Reply::Error(code)) => Err(code),
             _ => Err(ErrorCode::SessionUnavailable),
         }
     }

@@ -260,7 +260,7 @@ def main():
         for surface, update in [
             (left, dict(kind="notification", text="Changes ready for review")),
             (other, dict(kind="status", text="Running unit tests")),
-            (other, dict(kind="progress", percent=65)),
+            (other, dict(kind="progress", progress=dict(state="normal", percent=65))),
         ]:
             wire.request("activity", dict(id=session(surface), update=update))
         layout("focus", surface=left)
@@ -418,6 +418,22 @@ def main():
             subprocess.run([BIN / "tuty", "--socket", root / "control.sock", *args],
                            stdout=subprocess.DEVNULL, check=True, timeout=5)
 
+        def activity_contains(surface, text):
+            return any(text in item["label"] for item in ui.by_id("activity-"+surface))
+
+        cli("session", "type", r"printf '\033]9;4;1;38\007'", "--id", session(left), "--enter")
+        until(lambda: activity_contains(left, "38%"))
+        cli("session", "progress", "pause", "--id", session(left))
+        cli("session", "progress", "error", "72", "--id", session(right))
+        until(lambda: activity_contains(left, "Paused 38%") and activity_contains(right, "Error 72%"))
+        ui.shot("progress-split")
+        cli("session", "progress", "indeterminate", "--id", session(right))
+        until(lambda: activity_contains(right, "In progress"))
+        ui.shot("progress-indeterminate")
+        cli("session", "progress", "clear", "--id", session(right))
+        cli("session", "progress", "--id", session(left))
+        until(lambda: not ui.by_id("activity-"+right) and not activity_contains(left, "38%"))
+        checks.append("OSC and CLI progress, independent split states and explicit clear")
         cli("session", "agent-status", "failed", "--id", session(right))
         cli("session", "split", "visibility", "on", "--target", session(left), "--axis", "horizontal")
         until(lambda: ui.by_id("agent-"+right) and "Bottom" in ui.by_id("agent-"+right)[0]["label"])

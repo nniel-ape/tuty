@@ -1,6 +1,7 @@
 //! Alacritty adapter. Engine types never leave this crate.
 mod input;
 mod output;
+mod progress;
 use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     grid::Dimensions,
@@ -41,6 +42,7 @@ impl Dimensions for Geometry {
 pub struct Terminal {
     term: Term<Events>,
     parser: Processor,
+    progress: progress::Tracker,
     view_palette: Option<TerminalPalette>,
     events: Events,
     size: Size,
@@ -59,6 +61,7 @@ impl Terminal {
         Self {
             term,
             parser: Processor::new(),
+            progress: Default::default(),
             view_palette: None,
             events,
             size,
@@ -67,6 +70,21 @@ impl Terminal {
             title: "Terminal".into(),
         }
     }
+    /// Current helper metadata and the next deadline, even without PTY output.
+    pub fn progress(&mut self) -> (tuty_protocol::ProgressSnapshot, Option<std::time::Instant>) {
+        self.progress.snapshot()
+    }
+
+    /// Apply a control write in the same order as terminal output.
+    pub fn set_progress(
+        &mut self,
+        value: Option<tuty_protocol::Progress>,
+    ) -> (tuty_protocol::ProgressSnapshot, bool) {
+        let previous = self.progress.snapshot().0;
+        let snapshot = self.progress.set_cli(value);
+        (snapshot, previous != snapshot)
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -81,12 +99,14 @@ impl Terminal {
     /// private tag is never exposed to the client as a URI.
     pub fn advance_in(&mut self, bytes: &[u8], directory: &std::path::Path) -> Vec<u8> {
         let mut output = output::Output::new(&mut self.term, directory.to_str());
+        self.progress.feed(bytes);
         self.parser.advance(&mut output, bytes);
         self.finish_output()
     }
 
     /// Parse output and return replies which must be written even without a GUI.
     pub fn advance(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.progress.feed(bytes);
         self.parser.advance(&mut self.term, bytes);
         self.finish_output()
     }

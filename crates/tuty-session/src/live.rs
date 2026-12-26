@@ -159,12 +159,26 @@ pub(super) fn serve(
     let mut last_info = None;
     let mut last_sent = None::<Instant>;
     loop {
+        let mut timeout = None;
         if metadata {
-            let info = session.info();
+            let (snapshot, deadline) = session
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .terminal
+                .progress();
+            let info = (session.info(), snapshot);
             if last_info.as_ref() != Some(&info) {
                 write_message(&mut socket, &info)?;
                 last_info = Some(info);
+                // Only throttle this subscriber. PTY reads and input never wait
+                // for a workspace that is consuming a burst of progress reports.
+                if snapshot.progress.is_some() {
+                    std::thread::sleep(Duration::from_millis(16));
+                }
             }
+            timeout = deadline
+                .map(|end| (end.saturating_duration_since(Instant::now()).as_millis() + 1) as u16);
         } else {
             // Coalesce bursts at 120 Hz without delaying the first frame after idle.
             if let Some(last) = last_sent {
@@ -200,7 +214,7 @@ pub(super) fn serve(
             PollFd::new(rx.as_fd(), PollFlags::POLLIN),
             PollFd::new(socket.as_fd(), PollFlags::POLLIN),
         ];
-        poll(&mut fds, None::<u16>)?;
+        poll(&mut fds, timeout)?;
         if !fds[1].revents().unwrap_or(PollFlags::empty()).is_empty() {
             if metadata {
                 return Ok(());
@@ -229,7 +243,10 @@ pub(super) fn serve(
 impl Session {
     /// One metadata subscription per owner, shared by every window. EOF is
     /// reconciled against the lifetime lock and the final record.
-    pub fn watch(self: &Arc<Self>, changed: impl Fn(bool) + Send + 'static) -> std::io::Result<()> {
+    pub fn watch(
+        self: &Arc<Self>,
+        changed: impl Fn(bool, Option<tuty_protocol::ProgressSnapshot>) + Send + 'static,
+    ) -> std::io::Result<()> {
         let weak = Arc::downgrade(self);
         std::thread::Builder::new()
             .name("session metadata".into())
@@ -255,21 +272,22 @@ impl Session {
                             {
                                 continue;
                             }
-                            let info: SessionInfo = read_message(&mut socket)?;
+                            let (info, progress): (SessionInfo, tuty_protocol::ProgressSnapshot) =
+                                read_message(&mut socket)?;
                             anyhow::ensure!(info.id == session.id, "wrong session");
                             let mut cache =
                                 session.cached.lock().unwrap_or_else(|e| e.into_inner());
                             cache.info = info;
                             cache.cwd_confirmed = true;
                             drop(cache);
-                            changed(false);
+                            changed(false, Some(progress));
                         }
                     })();
                     if result.is_ok() {
                         break;
                     }
                     if let Ok(info) = session.try_info() {
-                        changed(info.status != Status::Running);
+                        changed(info.status != Status::Running, None);
                         if info.status != Status::Running {
                             break;
                         }

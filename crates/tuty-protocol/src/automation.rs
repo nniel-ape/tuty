@@ -25,7 +25,7 @@ pub struct Activity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentStatus>,
     pub status: Option<String>,
-    pub progress: Option<u8>,
+    pub progress: Option<Progress>,
     pub notification: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -47,7 +47,11 @@ pub enum ActivityUpdate {
         text: Option<String>,
     },
     Progress {
-        percent: Option<u8>,
+        progress: Option<Progress>,
+        #[serde(default)]
+        source: ProgressSource,
+        #[serde(default)]
+        reason: Option<ClearReason>,
     },
     Notification {
         text: Option<String>,
@@ -224,4 +228,49 @@ pub enum AgentEvent {
     Stop,
     Interrupt,
     End,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Progress {
+    Normal { percent: u8 },
+    Paused { percent: Option<u8> },
+    Error { percent: Option<u8> },
+    Indeterminate,
+}
+
+impl Progress {
+    pub fn percent(self) -> Option<u8> {
+        match self {
+            Self::Normal { percent } => Some(percent),
+            Self::Paused { percent } | Self::Error { percent } => percent,
+            Self::Indeterminate => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressSource {
+    #[default]
+    Cli,
+    Osc,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClearReason {
+    Explicit,
+    Expired,
+    Reset,
+    Exited,
+}
+
+/// Ordered helper metadata, independent of screen damage.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ProgressSnapshot {
+    pub revision: u64,
+    pub progress: Option<Progress>,
+    pub source: ProgressSource,
+    pub reason: Option<ClearReason>,
 }

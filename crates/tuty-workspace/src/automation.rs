@@ -19,6 +19,9 @@ const HISTORY: usize = 512;
 
 pub(super) struct Automation {
     sequence: u64,
+    // Helper revision and corresponding journal sequence. The metadata
+    // stream can arrive before the synchronous CLI acknowledgement.
+    progress: BTreeMap<SessionId, (u64, u64, tuty_protocol::ProgressSource)>,
     hooks: HookQueue,
     config: Config,
     pub config_path: Option<PathBuf>,
@@ -39,6 +42,7 @@ impl Automation {
         };
         Self {
             sequence: 0,
+            progress: BTreeMap::new(),
             hooks: HookQueue::new(&config.hooks),
             config,
             config_path,
@@ -137,7 +141,79 @@ impl Automation {
         }
     }
 
-    pub fn clear_activity(&mut self, id: SessionId) {
+    pub fn progress(
+        &mut self,
+        id: SessionId,
+        target: EventTarget,
+        snapshot: tuty_protocol::ProgressSnapshot,
+        cli_write: bool,
+    ) {
+        let (revision, sequence, _) = self.progress.get(&id).copied().unwrap_or_default();
+        if snapshot.revision == 0 || snapshot.revision < revision {
+            return;
+        }
+        let kind = EventKind::Activity {
+            update: ActivityUpdate::Progress {
+                progress: snapshot.progress,
+                source: snapshot.source,
+                reason: snapshot.reason,
+            },
+        };
+        let sequence = if revision < snapshot.revision {
+            if snapshot.progress.is_none()
+                && self.activity.get(&id).and_then(|a| a.progress).is_none()
+            {
+                self.progress
+                    .insert(id, (snapshot.revision, 0, snapshot.source));
+                return;
+            }
+            self.activity.entry(id).or_default().progress = snapshot.progress;
+            self.activity_revision += 1;
+            self.record(target, kind.clone());
+            self.progress
+                .insert(id, (snapshot.revision, self.sequence, snapshot.source));
+            self.sequence
+        } else {
+            sequence
+        };
+        // Only a successful explicit control request can enqueue a hook.
+        // Never trust the source field of a report replayed by Watch.
+        if cli_write
+            && sequence != 0
+            && self.hooks.enqueue(
+                &self.config.hooks,
+                &Event {
+                    sequence,
+                    target,
+                    kind,
+                },
+            )
+        {
+            self.record(
+                EventTarget::default(),
+                EventKind::HookFailed {
+                    hook: "queue".into(),
+                    message: "one event exceeded the hook queue".into(),
+                },
+            );
+        }
+    }
+
+    pub fn clear_activity(&mut self, id: SessionId, target: EventTarget) {
+        if let Some((_, _, source)) = self.progress.remove(&id)
+            && self.activity.get(&id).and_then(|a| a.progress).is_some()
+        {
+            self.record(
+                target,
+                EventKind::Activity {
+                    update: ActivityUpdate::Progress {
+                        progress: None,
+                        source,
+                        reason: Some(tuty_protocol::ClearReason::Exited),
+                    },
+                },
+            );
+        }
         if self.activity.remove(&id).is_some() {
             self.activity_revision += 1;
         }
@@ -230,11 +306,8 @@ impl Automation {
                     "activity text must fit in 512 bytes and be printable"
                 );
             }
-            ActivityUpdate::Progress { percent } => {
-                anyhow::ensure!(
-                    percent.is_none_or(|value| value <= 100),
-                    "progress must be 0–100"
-                );
+            ActivityUpdate::Progress { .. } => {
+                anyhow::bail!("progress must be set by the session owner")
             }
         }
         if matches!(update, ActivityUpdate::Notification { text: None })
@@ -250,7 +323,7 @@ impl Automation {
             ActivityUpdate::AgentReport { .. } => unreachable!("resolved report"),
             ActivityUpdate::AgentStatus { agent, .. } => activity.agent = Some(agent.clone()),
             ActivityUpdate::Status { text } => activity.status.clone_from(text),
-            ActivityUpdate::Progress { percent } => activity.progress = *percent,
+            ActivityUpdate::Progress { .. } => unreachable!("checked above"),
             ActivityUpdate::Notification { text } => activity.notification.clone_from(text),
         }
         self.activity_revision += 1;

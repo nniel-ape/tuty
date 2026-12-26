@@ -14,7 +14,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use tuty_protocol::{Activity, AgentState, Tab, Workspace, WorkspaceId};
+use tuty_protocol::{Activity, AgentState, Progress, Tab, Workspace, WorkspaceId};
 
 impl WorkspaceView {
     pub(super) fn sidebar_allowed(&self, window: &Window) -> bool {
@@ -523,12 +523,21 @@ impl WorkspaceView {
                 let activity = self.activity(surface)?;
                 let message = activity.notification.as_ref().or(activity.status.as_ref());
                 let alert = activity.notification.is_some();
-                let percent = activity.progress;
-                if message.is_none() && percent.is_none() {
+                let progress = activity.progress;
+                let percent = progress.and_then(Progress::percent);
+                let (color, icon) = match progress {
+                    Some(Progress::Paused { .. }) => (theme.warning, Some(IconName::Pause)),
+                    Some(Progress::Error { .. }) => (theme.danger, Some(IconName::TriangleAlert)),
+                    _ => (theme.primary, None),
+                };
+                if message.is_none() && progress.is_none() {
                     return None;
                 }
                 let side = pane_label(tab, surface);
-                let text = format!("{}{}", side, message.map_or("", String::as_str));
+                let text = message.map_or_else(
+                    || side.trim_end_matches(" · ").to_owned(),
+                    |message| format!("{side}{message}"),
+                );
                 let title = format!("{side}{}", activity_detail(activity));
                 Some(
                     self.hint(format!("activity-{surface}"), title.clone())
@@ -551,37 +560,31 @@ impl WorkspaceView {
                         } else {
                             theme.muted_foreground
                         })
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex()
-                                .gap_1()
-                                .items_center()
-                                .children(alert.then(|| {
-                                    Icon::new(IconName::BellDot)
-                                        .with_size(px(12.))
-                                        .flex_shrink_0()
-                                }))
-                                .child(div().truncate().min_w_0().flex_1().child(text))
-                                .children(
-                                    percent.map(|p| div().flex_shrink_0().child(format!("{p}%"))),
-                                ),
+                        .children(
+                            (!text.is_empty() || percent.is_some() || icon.is_some()).then(|| {
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .children(alert.then(|| {
+                                        Icon::new(IconName::BellDot)
+                                            .with_size(px(12.))
+                                            .flex_shrink_0()
+                                    }))
+                                    .child(div().truncate().min_w_0().flex_1().child(text))
+                                    .children(icon.map(|icon| {
+                                        Icon::new(icon).with_size(px(12.)).text_color(color)
+                                    }))
+                                    .children(
+                                        percent
+                                            .map(|p| div().flex_shrink_0().child(format!("{p}%"))),
+                                    )
+                            }),
                         )
-                        .children(percent.map(|p| {
-                            div()
-                                .mt_0p5()
-                                .w_full()
-                                .h(px(2.))
-                                .rounded_full()
-                                .bg(theme.border)
-                                .child(
-                                    div()
-                                        .w(relative(f32::from(p) / 100.))
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(theme.primary),
-                                )
-                        }))
+                        .children(
+                            progress.map(|progress| progress_bar(progress, color, theme.border)),
+                        )
                         .into_any_element(),
                 )
             })
@@ -839,10 +842,60 @@ fn activity_detail(activity: &Activity) -> String {
     [
         activity.notification.clone(),
         activity.status.clone(),
-        activity.progress.map(|p| format!("{p}%")),
+        activity.progress.map(progress_label),
     ]
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
     .join("\n")
+}
+
+pub(super) fn progress_label(progress: Progress) -> String {
+    let label = match progress {
+        Progress::Paused { .. } => "Paused",
+        Progress::Error { .. } => "Error",
+        Progress::Indeterminate => "In progress",
+        Progress::Normal { percent } => return format!("{percent}%"),
+    };
+    match progress.percent() {
+        Some(p) => format!("{label} {p}%"),
+        None => label.into(),
+    }
+}
+
+fn progress_bar(progress: Progress, color: Hsla, border: Hsla) -> Div {
+    let percent = progress.percent();
+    div()
+        .mt_0p5()
+        .w_full()
+        .h(px(2.))
+        .rounded_full()
+        .bg(border)
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |mut bounds, _, window, _| {
+                    if !window.content_mask().bounds.intersects(&bounds) {
+                        return;
+                    }
+                    if progress == Progress::Indeterminate {
+                        static START: std::sync::OnceLock<std::time::Instant> =
+                            std::sync::OnceLock::new();
+                        let t = START
+                            .get_or_init(std::time::Instant::now)
+                            .elapsed()
+                            .as_secs_f32();
+                        bounds.origin.x += bounds.size.width * (0.35 * (1. - (t * 3.).cos()));
+                        bounds.size.width *= 0.3;
+                        if window.is_visible() {
+                            window.request_animation_frame();
+                        }
+                    } else {
+                        bounds.size.width *= f32::from(percent.unwrap_or(100)) / 100.;
+                    }
+                    window.paint_quad(fill(bounds, color));
+                },
+            )
+            .size_full(),
+        )
 }

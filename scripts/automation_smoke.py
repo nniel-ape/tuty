@@ -743,6 +743,11 @@ on = "message"
 program = "/usr/bin/false"
 
 [[hooks]]
+id = "record-progress"
+on = "progress"
+program = "/usr/bin/true"
+
+[[hooks]]
 id = "keep-layout"
 on = "layout"
 program = "/usr/bin/true"
@@ -807,7 +812,23 @@ args = [{json.dumps(str(removed_hook_marker))}]
         # The child uses inherited socket and session targeting, without the caller's flags.
         cli("session", "type", shlex.quote(str(BIN / "tuty")) + " session status 'Running tests'", "--id", id, "--enter")
         until(lambda: cli("tree", json_result=True)["activity"].get(id, {}).get("status") == "Running tests")
+        def progress():
+            return cli("tree", json_result=True)["activity"][id]["progress"]
+
+        cursor = cli("events", "--once", json_result=True)["cursor"]
+        cli("session", "type", r"printf '\033]9;4;1;37\007'", "--id", id, "--enter")
+        until(lambda: progress() == {"state": "normal", "percent": 37})
+        cli("session", "progress", "pause", "--id", id)
+        assert progress() == {"state": "paused", "percent": 37}
+        cli("session", "type", r"printf '\033]9;4;0\033\\'", "--id", id, "--enter")
+        until(lambda: progress() is None)
+        updates = cli("events", "--once", "--kind", "progress", "--after", str(cursor), json_result=True)
+        assert [e["update"]["source"] for e in updates["events"]] == ["osc", "cli", "osc"], updates
+        assert updates["events"][-1]["update"]["reason"] == "explicit"
+        cli("session", "progress", "101", "--id", id, expect_error=True)
         cli("session", "progress", "43", "--id", id)
+        until(lambda: hook_state("record-progress")["completed"] >= 2)
+        assert hook_state("record-progress")["completed"] == 2
         cli("session", "notify", "Tests started", "--id", id)
         tabs = cli("tree", json_result=True)["tree"]["workspaces"][0]["tabs"]
         shell_tab = next(tab["id"] for tab in tabs if tab["left"] == other["surface"])
@@ -852,7 +873,7 @@ args = [{json.dumps(str(removed_hook_marker))}]
         cli("session", "type", "", "--id", id, "--enter")
         until(lambda: "CLI_PASTE_OK" in cli("session", "text", id))
         assert "HEADLESS_BUILD" in cli("session", "text", id)
-        assert tree["activity"][id]["progress"] == 43
+        assert tree["activity"][id]["progress"] == {"state": "normal", "percent": 43}
         assert tree["activity"][id]["notification"] == "Tests started"
         cli("session", "notify", "Peer notification", "--id", peer)
         before_seen = cli("tree", json_result=True)["tree"]
@@ -861,7 +882,7 @@ args = [{json.dumps(str(removed_hook_marker))}]
         cli("session", "seen", "--target", id)
         state = cli("tree", json_result=True)
         assert state["tree"] == before_seen
-        assert state["activity"][id] == {"status": "Running tests", "progress": 43, "notification": None}
+        assert state["activity"][id] == {"status": "Running tests", "progress": {"state": "normal", "percent": 43}, "notification": None}
         assert state["activity"][peer]["notification"] == "Peer notification"
         notices = cli("events", "--once", "--after", str(seen_cursor), "--kind",
                       "notification", json_result=True)["events"]
@@ -975,10 +996,14 @@ args = [{json.dumps(str(removed_hook_marker))}]
         cli("workspace", "close", remembered_project)
         remembered = cli("recent", "list", json_result=True)[0]
 
+        cli("session", "progress", "indeterminate", "--id", detached_id)
         # Crash only the workspace owner. The detached PTY is still running.
         server.kill()
         server.wait(timeout=8)
         server = AppProcess(socket, config=config, env=environment)
+        until(lambda: cli("tree", json_result=True)["activity"].get(detached_id, {}).get("progress")
+              == {"state": "indeterminate"})
+        assert hook_state("record-progress")["completed"] == 0
         assert remembered in cli("recent", "list", json_result=True)
         restored = cli("session", "undo", "--target", undo["undoID"], json_result=True)
         assert any(surface["session"] == reopen["id"] for surface in restored["surfaces"])

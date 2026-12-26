@@ -296,6 +296,8 @@ pub(super) enum SessionOperation {
         id: Option<SessionId>,
     },
     Progress {
+        /// Percentage, pause [PERCENT], error [PERCENT], indeterminate or clear. Omit to clear.
+        value: Option<String>,
         percent: Option<u8>,
         #[arg(long)]
         id: Option<SessionId>,
@@ -777,10 +779,33 @@ pub(super) fn run(client: &mut Client, action: SessionOperation, json: bool) -> 
                 update: ActivityUpdate::Notification { text },
             })?;
         }
-        SessionOperation::Progress { percent, id } => {
+        SessionOperation::Progress { value, percent, id } => {
+            use tuty_protocol::Progress;
+            let progress = match (value.as_deref(), percent) {
+                (Some("pause"), percent) => Some(Progress::Paused { percent }),
+                (Some("error"), percent) => Some(Progress::Error { percent }),
+                (Some("indeterminate"), None) => Some(Progress::Indeterminate),
+                (Some("clear") | None, None) => None,
+                (Some(n), None) => Some(Progress::Normal {
+                    percent: n
+                        .parse()
+                        .context("expected 0–100, pause, error, indeterminate or clear")?,
+                }),
+                _ => bail!("only pause and error take an optional percentage"),
+            };
+            if progress
+                .and_then(Progress::percent)
+                .is_some_and(|p| p > 100)
+            {
+                bail!("progress must be 0–100");
+            }
             client.request(Request::Activity {
                 id: session_id(id)?,
-                update: ActivityUpdate::Progress { percent },
+                update: ActivityUpdate::Progress {
+                    progress,
+                    source: tuty_protocol::ProgressSource::Cli,
+                    reason: None,
+                },
             })?;
         }
     }

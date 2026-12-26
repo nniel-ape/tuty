@@ -64,7 +64,7 @@ impl Registry {
         self.lifecycle.notify_one();
     }
 
-    fn subscribe_sessions(&mut self) {
+    fn subscribe_sessions(&mut self, registry: &Shared, store: &Arc<Mutex<Store>>) {
         for id in self
             .running
             .difference(&self.observing)
@@ -74,7 +74,22 @@ impl Registry {
             let changes = self.changes.clone();
             let lifecycle = self.lifecycle.clone();
             if let Some(session) = self.sessions.get(&id) {
-                match session.watch(move |exited| {
+                let registry = Arc::downgrade(registry);
+                let store = Arc::downgrade(store);
+                match session.watch(move |exited, progress| {
+                    if let Some(snapshot) = progress
+                        && snapshot.revision != 0
+                        && let (Some(store), Some(registry)) = (store.upgrade(), registry.upgrade())
+                    {
+                        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                        if registry.running.contains(&id)
+                            && let Some(session) = registry.sessions.get(&id)
+                        {
+                            let target = event_target(&store.model, session);
+                            registry.automation.progress(id, target, snapshot, false);
+                        }
+                    }
                     changes.send_replace(());
                     if exited {
                         lifecycle.notify_one();
@@ -104,7 +119,8 @@ impl Registry {
                     self.automation.activity_revision += 1;
                 }
                 self.mailbox_readers.remove(id);
-                self.automation.clear_activity(*id);
+                self.automation
+                    .clear_activity(*id, event_target(layout, session));
                 self.automation
                     .publish(event_target(layout, session), EventKind::Exited { status });
                 false
@@ -576,7 +592,7 @@ impl Server {
                     let registry = self.registry.clone();
                     let store = self.workspaces.store.clone();
                     refresh.spawn_blocking(move || {
-                        registry.lock().unwrap_or_else(|e| e.into_inner()).subscribe_sessions();
+                        registry.lock().unwrap_or_else(|e| e.into_inner()).subscribe_sessions(&registry,&store);
                         let store = store.lock().unwrap_or_else(|e| e.into_inner());
                         registry.lock().unwrap_or_else(|e| e.into_inner()).observe_exits(&store.model);
                     });
@@ -1613,6 +1629,21 @@ impl Connection {
                         .input(input)
                         .map_err(operation_error)?;
                     Response::Ok
+                }
+                Request::Activity { id, update: tuty_protocol::ActivityUpdate::Progress { progress, .. } } => {
+                    let session = self.session(id, false)?;
+                    let store = self.workspaces.store.clone();
+                    let registry = self.registry.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let (snapshot, changed) = session.set_progress(progress).map_err(operation_error)?;
+                        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                        if registry.running.contains(&id) {
+                            registry.automation.progress(id, event_target(&store.model, &session), snapshot, changed);
+                            if changed { registry.changes.send_replace(()); }
+                        }
+                        Ok(Response::Ok)
+                    }).await.map_err(internal)??
                 }
                 Request::Activity { id, update } => {
                     let session = self.session(id, false)?;

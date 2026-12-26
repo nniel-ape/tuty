@@ -64,10 +64,12 @@ def main():
         before = write(alpha / "size-before", session, "stty size > size-before")
         wire.request("activity", {"id": beta_shell["session"]["id"],
                                   "update": {"kind": "notification", "text": "Attention"}})
+        wire.request("session_input", {"id": session, "input": {"Text": "printf '\\033]9;4;4;61\\007'\r"}})
         command("click id:toggle-dashboard")
         until(lambda: shown("workspace-dashboard"))
         for shell in (left, right, beta_shell):
             until(lambda: shown("dashboard-pane-" + shell["surface"]))
+        until(lambda: any("Paused 61%" in e["label"] for e in shown("dashboard-pane-" + left["surface"])))
         thumbnail = "dashboard-thumbnail-" + left["surface"]
         until(lambda: shown(thumbnail))
         wire.request("session_input", {"id": session, "input": {"Text": "echo DASHBOARD-LIVE-PREVIEW\r"}})
