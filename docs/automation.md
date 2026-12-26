@@ -97,6 +97,8 @@ A trusted user command can start a launcher from the Command Palette. The launch
 
 The listener passes one JSON message on stdin, ending with a newline. The fields are `id`, `from`, `to` and `body`. The adapter inherits an absolute `TUTY_SOCKET` path and the recipient's `TUTY_SESSION_ID`. It can reply with `tuty msg send --to ID TEXT` using the message's `from` value when present. To accept a letter, have the adapter deliver it through the agent's own input API and exit zero. The listener then acknowledges that ID. A failed or timed-out adapter stops the listener and leaves the letter queued for retry. On timeout, interruption, or termination the listener stops the current adapter's process group. A stop signal also interrupts an outstanding IPC call. The service may already have applied an acknowledgement it received. Use `id` to deduplicate if a handoff succeeds and the acknowledgement is lost. `--once` accepts one letter and exits. `--handler-timeout` controls the per-letter deadline in seconds and defaults to 30. Only one listener can attach to a session at a time.
 
+Once connected, `msg listen` (including `--once`) waits through a workspace service restart and claims the same session on the same socket again. Retries back off from 100 ms to 2 seconds and can be interrupted. A successful handoff is never repeated by this listener after a lost acknowledgement. It checks the queue before acknowledging again on the same service instance. A new service starts with empty mailboxes. Initial connection failures, a conflicting listener, a missing or exited session, and incompatible protocols remain errors.
+
 #### Terminal progress
 
 Each terminal has one progress indicator. The most recent CLI or [OSC 9;4](https://learn.microsoft.com/windows/terminal/tutorials/progress-bar-sequences) report wins, even while the pane is hidden. From a Tuty shell, try these commands individually. Add `--id SESSION_ID` to target another terminal.
@@ -143,7 +145,7 @@ Start an adapter in a Tuty terminal. Use `--instructions TEXT` for private start
 - `tuty agent opencode` starts a password-protected loopback server and attaches to one new session. It submits mail to that session when idle and acknowledges after the asynchronous prompt endpoint accepts it. Extra arguments go to `opencode attach`. Configure the model through OpenCode settings.
 - `tuty agent pi` loads a temporary Pi extension with a `tuty_send` tool. Incoming messages use the follow-up queue during generation.
 
-The last three adapters use macOS `/usr/bin/python3`, accept `--executable PATH` and forward arguments after `--` to the interactive client. Install and sign in to each harness separately. Use an absolute executable path when the GUI does not inherit your shell PATH. Start a fresh terminal for another conversation. Closing the window preserves processes. After a workspace service restart, relaunch the adapter to restore mail delivery.
+The last three adapters use macOS `/usr/bin/python3`, accept `--executable PATH` and forward arguments after `--` to the interactive client. Install and sign in to each harness separately. Use an absolute executable path when the GUI does not inherit your shell PATH. Start a fresh terminal for another conversation. Closing the window preserves processes. Codex uses `msg listen` and resumes receiving new mail automatically after a workspace service restart. Relaunch the other adapters to restore mail delivery.
 
 #### Scripted layouts
 
