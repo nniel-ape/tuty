@@ -585,6 +585,7 @@ def main():
         until(lambda: any(e["focused"] for e in shown("confirm-reset")))
         window.command("key enter")
         until(lambda: not shown("confirm-reset") and shown("help-blink-cursor"))
+        until(lambda: any(e["focused"] for e in shown("settings-search")))
         until(lambda: appearance().get("theme") == "dark")
         window.command("screenshot " + str(root / "reset-confirmed.png"))
         window.command("resize 1000 700")
