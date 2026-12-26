@@ -273,7 +273,7 @@ impl Panel {
         })
         .detach();
     }
-    pub(super) fn integration(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn integration(&self, cx: &Context<Self>) -> Group {
         use Installation::*;
         let button = |action: HookAction, label: &'static str| {
             Button::new(if action == HookAction::Check {
@@ -293,19 +293,14 @@ impl Panel {
                 .text_color(cx.theme().muted_foreground)
                 .child(s)
         };
-        let title = |name: &'static str, mode: &'static str| {
-            div()
-                .flex()
-                .justify_between()
-                .child(name)
-                .child(note(mode.into()))
-        };
         let copy = |state: &'static str| {
             let command = format!("tuty session agent-status {state}");
             div()
                 .flex()
                 .items_center()
                 .justify_between()
+                .flex_wrap()
+                .gap_1()
                 .child(div().text_sm().child(command.clone()))
                 .child(
                     Button::new(format!("copy-agent-{state}"))
@@ -334,14 +329,11 @@ impl Panel {
             }));
         let mut section = div()
             .flex()
+            .w_full()
+            .min_w_0()
             .flex_col()
-            .gap_2()
-            .child(title("Codex", "Built-in"))
-            .child(note(
-                "Status updates arrive automatically via OSC 7501. No hooks required.".into(),
-            ))
-            .child(title("Session identification", "Experimental"))
-            .child(note(identification.into()));
+            .items_end()
+            .gap_2();
         if let Some(error) = &self.agent_error {
             section = section
                 .child(
@@ -359,11 +351,16 @@ impl Panel {
                     let path = hooks_path().unwrap_or_default();
                     section
                         .child("Legacy Codex hooks")
-                        .child(note(format!("{n} Tuty {noun} in {}", path.display())))
+                        .child(
+                            crate::hint("legacy-hooks-path", path.display().to_string())
+                                .child(note(format!("{n} Tuty {noun} in hooks.json"))),
+                        )
                         .child(
                             div()
                                 .flex()
                                 .gap_2()
+                                .flex_wrap()
+                                .justify_end()
                                 .child(button(HookAction::Check, "Check"))
                                 .child(button(HookAction::Remove, "Remove Tuty hooks")),
                         )
@@ -374,90 +371,122 @@ impl Panel {
                 Missing => section,
             };
         }
-        section
-            .child(title("Other agents", "Hooks"))
-            .child(note(
-                "Use lifecycle hooks to report activity from the agent’s terminal.".into(),
-            ))
-            .child(copy("working"))
-            .child(help)
-            .when(self.agent_help, |d| {
-                d.child(note(instructions.into()))
-                    .children(["waiting", "completed", "failed", "idle"].map(copy))
-            })
+        group("Integrations")
+            .child(
+                setting(
+                    "Codex",
+                    "Built-in status updates arrive automatically via OSC 7501. No hooks required.",
+                )
+                .row(section)
+                .keywords("Check Remove legacy Codex hooks Retry"),
+            )
+            .child(setting("Session identification (experimental)", identification).row(div()))
+            .child(
+                setting(
+                    "Other agents",
+                    "Use lifecycle hooks to report activity from the agent’s terminal.",
+                )
+                .row(help)
+                .append(div().flex().flex_col().gap_2().child(copy("working")).when(
+                    self.agent_help,
+                    |d| {
+                        d.child(note(instructions.into()))
+                            .children(["waiting", "completed", "failed", "idle"].map(copy))
+                    },
+                ))
+                .keywords(instructions)
+                .keywords("View setup instructions Copy tuty session agent-status"),
+            )
     }
 
-    pub(super) fn agent_options(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn agent_options(&self, cx: &Context<Self>) -> Group {
         let prefs = &self.store.read(cx).appearance.agents;
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
+        group("Status colors")
             .children(STATES.into_iter().enumerate().map(|(i, (state, name))| {
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        div()
-                            .size(px(16.))
-                            .border_1()
-                            .border_color(cx.theme().muted_foreground)
-                            .rounded(px(3.))
-                            .p(px(1.))
-                            .children(
-                                prefs
-                                    .indicator(state, cx.theme())
-                                    .map(|(_, color)| div().size_full().rounded(px(1.)).bg(color)),
-                            ),
-                    )
-                    .child(div().w(px(135.)).child(name))
-                    .children(
-                        [
-                            ("Hidden", DisplayMode::Hidden),
-                            ("Neutral", DisplayMode::Neutral),
-                            ("Colored", DisplayMode::Colored),
-                        ]
-                        .into_iter()
-                        .map(|(label, mode)| {
-                            let selected = prefs.modes[i] == mode;
-                            Button::new(format!("agent-{i}-{label}"))
-                                .small()
-                                .outline()
-                                .label(label)
-                                .selected(selected)
-                                .aria_selected(selected)
-                                .accessibility_label(format!("{name} {label}"))
-                                .on_click(cx.listener(move |p, _, w, cx| {
-                                    p.store.update(cx, |s, cx| {
-                                        s.change(w, cx, |a| a.agents.modes[i] = mode)
-                                    })
-                                }))
-                        }),
-                    )
-                    .children(
-                        PALETTE
+                setting(name, "Choose a hidden, neutral or colored indicator.").row(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            div()
+                                .size(px(16.))
+                                .border_1()
+                                .border_color(cx.theme().muted_foreground)
+                                .rounded(px(3.))
+                                .p(px(1.))
+                                .children(
+                                    prefs.indicator(state, cx.theme()).map(|(_, color)| {
+                                        div().size_full().rounded(px(1.)).bg(color)
+                                    }),
+                                ),
+                        )
+                        .children(
+                            [
+                                ("Hidden", DisplayMode::Hidden),
+                                ("Neutral", DisplayMode::Neutral),
+                                ("Colored", DisplayMode::Colored),
+                            ]
                             .into_iter()
-                            .filter(move |_| prefs.modes[i] == DisplayMode::Colored)
-                            .map(|color| {
-                                let selected = prefs.colors[i] == color;
-                                Button::new(format!("agent-{i}-{color}"))
-                                    .small()
-                                    .ghost()
-                                    .selected(selected)
-                                    .aria_selected(selected)
-                                    .accessibility_label(format!("{name} #{color:06X}"))
-                                    .child(div().size(px(12.)).rounded_full().bg(rgb(color)))
+                            .map(|(label, mode)| {
+                                let selected = prefs.modes[i] == mode;
+                                choice_button(format!("agent-{i}-{label}"), label, selected)
+                                    .accessibility_label(format!("{name} {label}"))
                                     .on_click(cx.listener(move |p, _, w, cx| {
                                         p.store.update(cx, |s, cx| {
-                                            s.change(w, cx, |a| a.agents.colors[i] = color)
+                                            s.change(w, cx, |a| a.agents.modes[i] = mode)
                                         })
                                     }))
                             }),
-                    )
+                        )
+                        .when(prefs.modes[i] == DisplayMode::Colored, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(PALETTE.into_iter().map(|color| {
+                                        let selected = prefs.colors[i] == color;
+                                        Button::new(format!("agent-{i}-{color}"))
+                                            .small()
+                                            .ghost()
+                                            .selected(selected)
+                                            .aria_selected(selected)
+                                            .accessibility_label(format!("{name} #{color:06X}"))
+                                            .child(
+                                                div()
+                                                    .size(px(18.))
+                                                    .rounded_full()
+                                                    .border_2()
+                                                    .border_color(if selected {
+                                                        cx.theme().foreground
+                                                    } else {
+                                                        transparent_black()
+                                                    })
+                                                    .p(px(1.))
+                                                    .child(
+                                                        div()
+                                                            .size_full()
+                                                            .rounded_full()
+                                                            .bg(rgb(color)),
+                                                    ),
+                                            )
+                                            .on_click(cx.listener(move |p, _, w, cx| {
+                                                p.store.update(cx, |s, cx| {
+                                                    s.change(w, cx, |a| a.agents.colors[i] = color)
+                                                })
+                                            }))
+                                    })),
+                            )
+                        }),
+                )
             }))
-            .child(
+            .child(Row::note(
+                "Restore default indicators",
                 Button::new("agent-defaults")
                     .small()
                     .outline()
@@ -471,28 +500,30 @@ impl Panel {
                             })
                         })
                     })),
-            )
-            .child(div().text_sm().child("Clear completed status"))
+            ))
             .child(
-                div().flex().flex_wrap().gap_1().children(
-                    [
-                        ("On typing", Clear::Typing),
-                        ("On visit", Clear::Visit),
-                        ("Manually", Clear::Manual),
-                    ]
-                    .map(|(label, mode)| {
-                        Button::new(format!("clear-{label}"))
-                            .small()
-                            .outline()
-                            .label(label)
-                            .selected(prefs.clear == mode)
-                            .aria_selected(prefs.clear == mode)
-                            .on_click(cx.listener(move |p, _, w, cx| {
-                                p.store
-                                    .update(cx, |s, cx| s.change(w, cx, |a| a.agents.clear = mode))
-                            }))
-                    }),
-                ),
+                setting(
+                    "Clear completed status",
+                    "Choose when a completed agent returns to idle.",
+                )
+                .row(
+                    div().flex().justify_end().flex_wrap().gap_1().children(
+                        [
+                            ("On typing", Clear::Typing),
+                            ("On visit", Clear::Visit),
+                            ("Manually", Clear::Manual),
+                        ]
+                        .map(|(label, mode)| {
+                            choice_button(format!("clear-{label}"), label, prefs.clear == mode)
+                                .on_click(cx.listener(move |p, _, w, cx| {
+                                    p.store.update(cx, |s, cx| {
+                                        s.change(w, cx, |a| a.agents.clear = mode)
+                                    })
+                                }))
+                        }),
+                    ),
+                )
+                .keywords("On typing On visit Manually"),
             )
     }
 }

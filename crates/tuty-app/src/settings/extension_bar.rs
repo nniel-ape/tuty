@@ -1,7 +1,7 @@
 //! Host-owned layout and presentation preferences for native extension items.
-use super::Panel;
+use super::{Group, Panel, group, setting};
 use gpui_kit::{
-    component::{Sizable, WindowExt, button::Button},
+    component::{Disableable, Sizable, WindowExt, button::Button},
     *,
 };
 use serde::{Deserialize, Serialize};
@@ -371,14 +371,22 @@ const VISIBILITY: [(ItemVisibility, &str); 5] = [
     (ItemVisibility::Hidden, "Hidden"),
 ];
 
-pub(super) fn controls(group: impl Fn(&'static str) -> Div, cx: &Context<Panel>) -> Div {
-    group("Extension Bar")
-        .child("Arrange extensions, spaces and separators directly in the window.")
-        .child(
+pub(super) fn controls(cx: &Context<Panel>, available: bool) -> Group {
+    group("Layout").child(
+        setting(
+            "Customize Extension Bar",
+            if available {
+                "Arrange extensions, spaces and separators directly in the window."
+            } else {
+                "Open Settings in a workspace window to customize the extension bar."
+            },
+        )
+        .row(
             Button::new("customize-extension-bar")
                 .small()
                 .outline()
-                .label("Customize Extension Bar…")
+                .label("Customize…")
+                .disabled(!available)
                 .on_click(cx.listener(|panel, _, window, cx| {
                     let Some(owner) = panel.workspace.clone() else {
                         return;
@@ -388,7 +396,8 @@ pub(super) fn controls(group: impl Fn(&'static str) -> Div, cx: &Context<Panel>)
                         let _ = owner.update(cx, |v, cx| v.start_bar_edit(w, cx));
                     });
                 })),
-        )
+        ),
+    )
 }
 
 #[cfg(test)]

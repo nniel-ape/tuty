@@ -215,7 +215,7 @@ position = "left"
         command(f"target {dedicated['id']}")
         command("key cmd-,")
         command('click id:"Extension Bar"')
-        assert not shown("customize-extension-bar")
+        assert shown("customize-extension-bar")[0]["disabled"]
         command("click id:Keybindings")
         until(lambda: shown("workspace-keybindings-required"))
         assert not shown("shortcut-OpenEditor")

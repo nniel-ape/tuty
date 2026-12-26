@@ -388,6 +388,7 @@ def main():
         assert first("toggle-dashboard")["bounds"]["x"] < first("toggle-scratch")["bounds"]["x"]
         command("key cmd-,")
         command("click id:Interface")
+        command('click id:"section-Action order"')
         command('click id:"title-action-Scratch Terminal-Earlier"')
         command("key escape")
         assert first("toggle-scratch")["bounds"]["x"] < first("toggle-dashboard")["bounds"]["x"]

@@ -3,10 +3,9 @@ use super::extension_bar::{
     BarDensity, BarPosition, ExtensionBar, ExtensionItem, ItemDisplay, ItemLocation,
     ItemPreference, ItemVisibility, Slot,
 };
-use super::{Appearance, Panel, ScratchScope, setting};
+use super::{Appearance, Group, Panel, Row, ScratchScope, choice_button, group, setting};
 use gpui_kit::{
     assets::IconName,
-    base::Selectable,
     component::{Sizable, button::Button},
     *,
 };
@@ -358,9 +357,11 @@ pub(super) fn project_controls(
     appearance: &Appearance,
     root: Option<&Path>,
     cx: &Context<Panel>,
-) -> Div {
+) -> Group {
+    let group = group("Personal project settings");
     let Some(root) = root.and_then(Path::to_str) else {
-        return div().child("Open a workspace to edit personal project settings.");
+        let help = "Open a workspace to edit personal project settings.";
+        return group.child(Row::note(help, help));
     };
     let personal = appearance
         .projects
@@ -379,31 +380,36 @@ pub(super) fn project_controls(
         ]
         .map(|(label, value_to_set)| {
             let root = root.clone();
-            Button::new(format!("project-{}-{label}", id))
-                .small()
-                .outline()
-                .label(label)
-                .selected(value == value_to_set)
-                .aria_selected(value == value_to_set)
-                .on_click(cx.listener(move |panel, _, window, cx| {
-                    panel.store.update(cx, |store, cx| {
-                        store.change(window, cx, |appearance| {
-                            let entry = appearance
-                                .projects
-                                .overrides
-                                .entry(root.clone())
-                                .or_default();
-                            if let Some(value) = value_to_set {
-                                entry.enabled.insert(id.into(), value);
-                            } else {
-                                entry.enabled.remove(id);
-                            }
-                        })
-                    });
-                }))
+            choice_button(
+                format!("project-{}-{label}", id),
+                label,
+                value == value_to_set,
+            )
+            .on_click(cx.listener(move |panel, _, window, cx| {
+                panel.store.update(cx, |store, cx| {
+                    store.change(window, cx, |appearance| {
+                        let entry = appearance
+                            .projects
+                            .overrides
+                            .entry(root.clone())
+                            .or_default();
+                        if let Some(value) = value_to_set {
+                            entry.enabled.insert(id.into(), value);
+                        } else {
+                            entry.enabled.remove(id);
+                        }
+                    })
+                });
+            }))
         });
-        setting(title, "Set this project's extension availability.")
-            .row(div().flex().flex_wrap().children(controls))
+        setting(title, "Set this project's extension availability.").row(
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap_1()
+                .children(controls),
+        )
     });
     let roots = root.clone();
     let bar = [
@@ -416,24 +422,23 @@ pub(super) fn project_controls(
     ]
     .map(|(label, position)| {
         let root = roots.clone();
-        Button::new(format!("project-bar-{label}"))
-            .small()
-            .outline()
-            .label(label)
-            .selected(personal.position == position)
-            .aria_selected(personal.position == position)
-            .on_click(cx.listener(move |panel, _, window, cx| {
-                panel.store.update(cx, |store, cx| {
-                    store.change(window, cx, |appearance| {
-                        appearance
-                            .projects
-                            .overrides
-                            .entry(root.clone())
-                            .or_default()
-                            .position = position;
-                    })
-                });
-            }))
+        choice_button(
+            format!("project-bar-{label}"),
+            label,
+            personal.position == position,
+        )
+        .on_click(cx.listener(move |panel, _, window, cx| {
+            panel.store.update(cx, |store, cx| {
+                store.change(window, cx, |appearance| {
+                    appearance
+                        .projects
+                        .overrides
+                        .entry(root.clone())
+                        .or_default()
+                        .position = position;
+                })
+            });
+        }))
     });
     let scratch = [
         ("Inherit", None),
@@ -443,62 +448,71 @@ pub(super) fn project_controls(
     ]
     .map(|(label, scope)| {
         let root = root.clone();
-        Button::new(format!("project-scratch-{label}"))
-            .small()
-            .outline()
-            .label(label)
-            .selected(personal.scratch_scope == scope)
-            .aria_selected(personal.scratch_scope == scope)
-            .on_click(cx.listener(move |panel, _, window, cx| {
-                panel.store.update(cx, |store, cx| {
-                    store.change(window, cx, |appearance| {
-                        appearance
-                            .projects
-                            .overrides
-                            .entry(root.clone())
-                            .or_default()
-                            .scratch_scope = scope;
-                    })
-                });
-            }))
+        choice_button(
+            format!("project-scratch-{label}"),
+            label,
+            personal.scratch_scope == scope,
+        )
+        .on_click(cx.listener(move |panel, _, window, cx| {
+            panel.store.update(cx, |store, cx| {
+                store.change(window, cx, |appearance| {
+                    appearance
+                        .projects
+                        .overrides
+                        .entry(root.clone())
+                        .or_default()
+                        .scratch_scope = scope;
+                })
+            });
+        }))
     });
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(div().truncate().child(root.clone()))
+    group
+        .child(Row::note(
+            "Project folder",
+            div().truncate().child(root.clone()),
+        ))
         .children(editors)
         .child(
             setting(
                 "Extension Bar",
                 "Override the panel position in this project.",
             )
-            .row(div().flex().flex_wrap().children(bar)),
+            .row(div().flex().flex_wrap().justify_end().gap_1().children(bar)),
         )
         .children(personal.panel.is_some().then(|| {
-            Button::new("reset-personal-panel")
-                .small()
-                .outline()
-                .label("Use Inherited Panel Layout")
-                .on_click(cx.listener(move |panel, _, window, cx| {
-                    panel.store.update(cx, |store, cx| {
-                        store.change(window, cx, |appearance| {
-                            appearance
-                                .projects
-                                .overrides
-                                .entry(root.clone())
-                                .or_default()
-                                .panel = None;
-                        })
-                    });
-                }))
+            Row::note(
+                "Use Inherited Panel Layout",
+                Button::new("reset-personal-panel")
+                    .small()
+                    .outline()
+                    .label("Use Inherited Panel Layout")
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.store.update(cx, |store, cx| {
+                            store.change(window, cx, |appearance| {
+                                appearance
+                                    .projects
+                                    .overrides
+                                    .entry(root.clone())
+                                    .or_default()
+                                    .panel = None;
+                            })
+                        });
+                    })),
+            )
         }))
         .child(
             setting(
                 "Scratch Terminal",
                 "Override the Scratch scope in this project.",
             )
-            .row(div().flex().flex_wrap().children(scratch)),
+            .row(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_1()
+                    .children(scratch),
+            ),
         )
 }
 
