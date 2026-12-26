@@ -351,9 +351,11 @@ struct Workspaces {
 impl Workspaces {
     async fn save_directories(&self, registry: &Shared, refresh: bool) -> Result<()> {
         let store = self.store.clone();
+        let mutation = self.mutation.clone();
         let registry = registry.clone();
         tokio::task::spawn_blocking(move || {
             let (sessions, pending): (Vec<_>, Vec<_>) = {
+                let _guard = mutation.blocking_lock();
                 let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
                 store.expire_undoable_closes()?;
                 let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -391,6 +393,7 @@ impl Workspaces {
                         .map(|directory| (*surface, session.id, directory))
                 })
                 .collect();
+            let _guard = mutation.blocking_lock();
             let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
             store.finish_close(&completed)?;
             let exited_detached: Vec<_> = {
@@ -760,6 +763,15 @@ enum EditResult {
         sessions: Vec<Arc<Session>>,
     },
 }
+async fn helper_call<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T, ErrorCode> + Send + 'static,
+) -> Result<T, Failure> {
+    tokio::task::spawn_blocking(call)
+        .await
+        .map_err(internal)?
+        .map_err(operation_error)
+}
+
 impl Connection {
     fn session(&self, id: SessionId, attached: bool) -> Result<Arc<Session>, Failure> {
         let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -889,6 +901,8 @@ impl Connection {
                         }
                     }
                     if !confirmed {
+                        // The mutation guard keeps the validated bindings stable.
+                        drop(store);
                         let mut busy = Vec::new();
                         let mut recheck = false;
                         for session in &stop {
@@ -925,6 +939,7 @@ impl Connection {
                                 )),
                             };
                         }
+                        store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
                     }
                     let (tabs, undoable) = match scope {
                         CloseScope::Single {
@@ -986,12 +1001,14 @@ impl Connection {
                 next.remember_detached_targets(&store.model);
                 store.commit(next).map_err(internal)?;
                 // Never terminate a process before its exact binding was committed.
-                if closed_tabs.is_none() && undo_id.is_none() {
+                if closed_tabs.is_none() && undo_id.is_none() && !stop.is_empty() {
+                    drop(store);
                     let completed: Vec<_> = stop
                         .iter()
                         .filter(|session| session.discard() == Ok(true))
                         .map(|session| session.id)
                         .collect();
+                    store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
                     store.finish_close(&completed).map_err(internal)?;
                     if completed.len() < stop.len() {
                         workspaces.close_requested.notify_one();
@@ -1361,7 +1378,10 @@ impl Connection {
             next.bind(surface, id, create.cwd.clone())
                 .map_err(internal)?;
             next.remember_detached_targets(&previous);
-            store.commit(next).map_err(internal)?;
+            // Keep the previous tree visible until the owner can be registered.
+            let pending = store.protected_close_sessions();
+            let next = store.persist(next).map_err(internal)?;
+            drop(store);
             let session = match Session::spawn(
                 id,
                 create,
@@ -1372,10 +1392,14 @@ impl Connection {
             ) {
                 Ok(session) => Arc::new(session),
                 Err(error) => {
-                    let recovered = Session::discover(&socket, &store.protected_close_sessions())
+                    let discovered = Session::discover(&socket, &pending);
+                    let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
+                    // Preserve the durable binding if discovery itself fails.
+                    store.model = next;
+                    let recovered = discovered
                         .map_err(internal)?
                         .into_iter()
-                        .find(|session| session.id == id);
+                        .find(|s| s.id == id);
                     if let Some(session) = recovered {
                         registry
                             .lock()
@@ -1388,9 +1412,8 @@ impl Connection {
                     return Err(invalid(error));
                 }
             };
-            // The binding must be durable before spawn, even if a failed launch
-            // leaves a recoverable helper. Only persist disclosure after success,
-            // still under the same mutation and store locks as selection.
+            let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.model = next;
             let disclosure = expand
                 .map(|workspace| store.expand_workspace(workspace))
                 .transpose();
@@ -1487,9 +1510,8 @@ impl Connection {
                     Response::Ok
                 }
                 Request::Input { id, input } => {
-                    self.session(id, true)?
-                        .input(input)
-                        .map_err(operation_error)?;
+                    let session = self.session(id, true)?;
+                    helper_call(move || session.input(input)).await?;
                     Response::Ok
                 }
                 Request::Resize { id, size } => {
@@ -1517,10 +1539,7 @@ impl Connection {
                         } else {
                             None
                         };
-                    match session
-                        .screen(revision, scroll_offset)
-                        .map_err(operation_error)?
-                    {
+                    match helper_call(move || session.screen(revision, scroll_offset)).await? {
                         Some(screen) => {
                             self.last_view = Some((screen.revision, scroll_offset));
                             Response::Screen(screen)
@@ -1756,9 +1775,8 @@ impl Connection {
                             "expected text, paste or key input",
                         ));
                     }
-                    self.session(id, false)?
-                        .input(input)
-                        .map_err(operation_error)?;
+                    let session = self.session(id, false)?;
+                    helper_call(move || session.input(input)).await?;
                     Response::Ok
                 }
                 Request::Activity { id, update: tuty_protocol::ActivityUpdate::Progress { progress, .. } } => {

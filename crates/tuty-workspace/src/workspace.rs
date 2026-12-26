@@ -126,7 +126,14 @@ impl Store {
         Ok(())
     }
 
-    pub fn commit(&mut self, mut next: Model) -> Result<()> {
+    pub fn commit(&mut self, next: Model) -> Result<()> {
+        self.model = self.persist(next)?;
+        Ok(())
+    }
+
+    /// During launch the binding must survive a crash before readers can use it.
+    /// Hold the workspace mutation guard through publication or rollback.
+    pub fn persist(&self, mut next: Model) -> Result<Model> {
         next.tree.revision = self.model.tree.revision + 1;
         let mut file = tempfile::NamedTempFile::new_in(
             self.path.parent().context("missing layout directory")?,
@@ -134,8 +141,7 @@ impl Store {
         serde_json::to_writer(file.as_file_mut(), &next)?;
         file.as_file().sync_all()?;
         file.persist(&self.path).context("save workspace layout")?;
-        self.model = next;
-        Ok(())
+        Ok(next)
     }
 }
 
