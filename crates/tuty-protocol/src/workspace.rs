@@ -172,7 +172,7 @@ pub enum SplitMode {
 pub struct Tab {
     pub id: TabId,
     pub name: String,
-    /// Follow the focused surface's title, falling back to the stored name.
+    /// Follow surface titles in layout order, falling back to the stored name.
     #[serde(default)]
     pub automatic_title: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

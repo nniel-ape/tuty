@@ -1298,44 +1298,6 @@ impl WorkspaceView {
             .into_any_element()
     }
 
-    fn tab_title(&self, tab: &Tab, cx: &App) -> String {
-        if tab.automatic_title
-            && let Some(instance) = self.extensions.get(&tab.focus)
-        {
-            return instance.title(cx);
-        }
-        let display = |title: &str| {
-            let agent = self.activity(tab.focus).and_then(|a| a.agent.as_ref());
-            settings::current(cx)
-                .agents
-                .display_title(title, agent)
-                .to_owned()
-        };
-        if tab.automatic_title
-            && self.panes.get(&tab.focus).is_none_or(|p| !p.visible)
-            && let Some(id) = self
-                .layout
-                .as_ref()
-                .and_then(|l| l.surface(tab.focus))
-                .and_then(|s| s.session)
-            && let Some(title) = self.titles.get(&id)
-        {
-            return if title.is_empty() {
-                tab.name.clone()
-            } else {
-                display(title)
-            };
-        }
-        if tab.automatic_title
-            && let Some(title) = self
-                .panes
-                .get(&tab.focus)
-                .and_then(|pane| pane.view.read(cx).title())
-        {
-            return display(title);
-        }
-        tab.name.clone()
-    }
     fn hint(&self, id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
         // A pending hover on a row must not cover the menu that replaced it.
         if self.menu.is_some()
@@ -1436,7 +1398,7 @@ impl WorkspaceView {
             .join("  /  ");
         let title = if !full.is_empty() {
             let hint = match tab {
-                Some(tab) => self.tab_hint(&full, tab, false),
+                Some(tab) => self.tab_hint(&full, tab, None),
                 None => active.map_or(full, |w| w.root.display().to_string()),
             };
             self.hint("title-drag", hint)
@@ -1506,6 +1468,10 @@ impl WorkspaceView {
             .children(both.then(|| div().flex_shrink_0().child("/")))
             .children(session.map(|s| {
                 div()
+                    .id("title-session")
+                    .test_support()
+                    .role(Role::Group)
+                    .aria_label(s.clone())
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
@@ -1903,7 +1869,7 @@ impl Render for WorkspaceView {
                     .when(!zoomed, |el| {
                         el.children(self.extension_bar(BarPosition::Left, None, window, cx))
                     })
-                    .children(sidebar.map(|width| self.sidebar(width, !bottom_bar, cx)))
+                    .children(sidebar.map(|width| self.sidebar(width, !bottom_bar, window, cx)))
                     .child(area)
                     .when(!zoomed, |el| {
                         el.children(self.extension_bar(BarPosition::Right, None, window, cx))

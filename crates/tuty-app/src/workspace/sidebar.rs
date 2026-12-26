@@ -14,9 +14,76 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use tuty_protocol::{Activity, AgentState, Progress, Tab, Workspace, WorkspaceId};
+use tuty_protocol::{Activity, AgentState, Progress, SurfaceId, Tab, Workspace, WorkspaceId};
+
+const LIST_PADDING: f32 = 8.;
+const TAB_INDENT: f32 = 19.;
+const TAB_LEFT: f32 = 8.;
+const TAB_RIGHT: f32 = 4.;
+const ICON_SIZE: f32 = 16.;
+const GAP: f32 = 5.;
+
+enum TabTitle {
+    Single(String),
+    Pair([(SurfaceId, String); 2]),
+}
+
+impl TabTitle {
+    fn resolve(tab: &Tab, title: impl Fn(SurfaceId) -> String) -> Self {
+        if !tab.automatic_title {
+            return Self::Single(tab.name.clone());
+        }
+        let first = title(tab.left);
+        if let Some(right) = tab.right {
+            let second = title(right);
+            if first != second {
+                return Self::Pair([(tab.left, first), (right, second)]);
+            }
+        }
+        Self::Single(first)
+    }
+
+    fn compact(&self) -> String {
+        match self {
+            Self::Single(name) => name.clone(),
+            Self::Pair([(_, a), (_, b)]) => format!("{a} │ {b}"),
+        }
+    }
+}
 
 impl WorkspaceView {
+    fn titles_for_tab(&self, tab: &Tab, cx: &App) -> TabTitle {
+        TabTitle::resolve(tab, |surface| {
+            if let Some(instance) = self.extensions.get(&surface) {
+                return instance.title(cx);
+            }
+            let info = self.layout.as_ref().and_then(|l| l.surface(surface));
+            if let Some(extension) = info.and_then(|s| s.extension.as_ref()) {
+                return extension.title.clone();
+            }
+            // Metadata follows hidden terminals too. Keep using it while the
+            // display stream reconnects, including explicit title resets.
+            let title = info
+                .and_then(|s| s.session)
+                .and_then(|id| self.titles.get(&id))
+                .map(String::as_str)
+                .or_else(|| self.panes.get(&surface)?.view.read(cx).title())
+                .filter(|title| !title.is_empty());
+            let Some(title) = title else {
+                return tab.name.clone();
+            };
+            let agent = self.activity(surface).and_then(|a| a.agent.as_ref());
+            settings::current(cx)
+                .agents
+                .display_title(title, agent)
+                .to_owned()
+        })
+    }
+
+    pub(super) fn tab_title(&self, tab: &Tab, cx: &App) -> String {
+        self.titles_for_tab(tab, cx).compact()
+    }
+
     pub(super) fn sidebar_allowed(&self, window: &Window) -> bool {
         window.viewport_size().width >= px(350.)
     }
@@ -81,7 +148,13 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn sidebar(&self, width: Pixels, show_actions: bool, cx: &Context<Self>) -> Div {
+    pub(super) fn sidebar(
+        &self,
+        width: Pixels,
+        show_actions: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let theme = cx.theme();
         let mut rows = Vec::new();
         if let Some(layout) = &self.layout {
@@ -95,7 +168,14 @@ impl WorkspaceView {
                             tab: tab.id,
                         };
                         let selected = active && workspace.active_tab == Some(tab.id);
-                        rows.push(self.tab_row(source, tab, selected, cx));
+                        rows.push(self.tab_row(
+                            source,
+                            tab,
+                            selected,
+                            width - px(1. + 2. * LIST_PADDING),
+                            window,
+                            cx,
+                        ));
                     }
                 }
             }
@@ -122,7 +202,7 @@ impl WorkspaceView {
                     .flex_1()
                     .overflow_y_scroll()
                     .track_scroll(&self.sidebar_scroll)
-                    .px(px(8.))
+                    .px(px(LIST_PADDING))
                     .py_1()
                     .children(rows)
                     .vertical_scrollbar(&self.sidebar_scroll)
@@ -437,7 +517,7 @@ impl WorkspaceView {
             return None;
         }
         let frame = div()
-            .size(px(16.))
+            .size(px(ICON_SIZE))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -663,23 +743,32 @@ impl WorkspaceView {
             .collect()
     }
 
-    pub(super) fn tab_hint(&self, title: &str, tab: &Tab, activity: bool) -> String {
-        let mut hint = title.to_owned();
+    pub(super) fn tab_hint(
+        &self,
+        title: &str,
+        tab: &Tab,
+        pair: Option<&[(SurfaceId, String); 2]>,
+    ) -> String {
+        let mut lines = Vec::new();
+        if let Some(pair) = pair {
+            for (surface, name) in pair {
+                lines.push(format!("{}{name}", pane_label(tab, *surface)));
+            }
+        } else {
+            lines.push(title.to_owned());
+        }
         if let Some(layout) = &self.layout {
             for surface in tab.surfaces() {
                 if let Some(info) = layout.surface(surface) {
-                    hint.push_str(&format!(
-                        "\n{}{}",
+                    lines.push(format!(
+                        "{}{}",
                         pane_label(tab, surface),
                         info.directory.display()
                     ));
                 }
-                if activity && let Some(a) = self.activity(surface) {
-                    hint.push_str(&format!("\n{}", activity_detail(a)));
-                }
             }
         }
-        hint
+        lines.join("\n")
     }
 
     fn tab_row(
@@ -687,6 +776,8 @@ impl WorkspaceView {
         source: TabDrag,
         tab: &Tab,
         selected: bool,
+        width: Pixels,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -694,7 +785,7 @@ impl WorkspaceView {
         let style = &prefs.appearance;
         let target = self.tab_origin(source, tab.focus);
         let id = tab.id;
-        let title = self.tab_title(tab, cx);
+        let titles = self.titles_for_tab(tab, cx);
         let height = px(f32::from(style.row_height.max(style.sidebar_size + 6)));
         if self
             .rename
@@ -703,7 +794,7 @@ impl WorkspaceView {
         {
             return div()
                 .min_w_0()
-                .ml(px(19.))
+                .ml(px(TAB_INDENT))
                 .my_0p5()
                 .child(
                     div()
@@ -718,12 +809,21 @@ impl WorkspaceView {
                 .into_any_element();
         }
         let group = format!("tab-row-{id}");
-        let hint = self.tab_hint(&title, tab, false);
+        let title = titles.compact();
+        let hint = self.tab_hint(
+            &title,
+            tab,
+            match &titles {
+                TabTitle::Pair(pair) => Some(pair),
+                _ => None,
+            },
+        );
         let menu = self.menu_row().is_some_and(|target| target.tab == Some(id));
-        let exited = self
-            .panes
-            .get(&tab.focus)
-            .is_some_and(|pane| pane.view.read(cx).exited());
+        let exited = tab.surfaces().any(|surface| {
+            self.panes
+                .get(&surface)
+                .is_some_and(|pane| pane.view.read(cx).exited())
+        });
         let action = if tab.surfaces().any(|s| self.extension_icon(s).is_some()) {
             "Close tab"
         } else if tab.right.is_some() {
@@ -734,9 +834,28 @@ impl WorkspaceView {
             "Close tab and stop the session"
         };
         let icon = self.tab_icon(tab, exited, selected, cx);
+        let size = px(f32::from(style.sidebar_size));
+        let (label, height) = match titles {
+            TabTitle::Single(name) => (
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(size)
+                    .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+                    .child(name),
+                height,
+            ),
+            TabTitle::Pair(pair) => {
+                let available = width
+                    - px(TAB_INDENT + TAB_LEFT + TAB_RIGHT + super::ICON_BUTTON_SIZE)
+                    - px(if icon.is_some() { ICON_SIZE + GAP } else { 0. });
+                let (label, minimum) = split_label(pair, target, available, size, window, cx);
+                (label, height.max(minimum))
+            }
+        };
         let row =
             self.tab_drag_source(source, title.clone(), cx)
-                .ml(px(19.))
+                .ml(px(TAB_INDENT))
                 .my_0p5()
                 .group(group.clone())
                 .rounded_md()
@@ -758,8 +877,8 @@ impl WorkspaceView {
                         .min_w_0()
                         .items_center()
                         .h(height)
-                        .pl(px(8.))
-                        .pr(px(4.))
+                        .pl(px(TAB_LEFT))
+                        .pr(px(TAB_RIGHT))
                         .child(
                             self.hint(format!("tab-{id}"), hint)
                                 .test_support()
@@ -770,18 +889,11 @@ impl WorkspaceView {
                                 .min_w_0()
                                 .h_full()
                                 .flex()
-                                .gap(px(5.))
+                                .gap(px(GAP))
                                 .children(icon)
                                 .items_center()
                                 .flex_1()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(f32::from(style.sidebar_size)))
-                                        .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
-                                        .child(title),
-                                )
+                                .child(label)
                                 .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                                 .on_click(cx.listener(move |view, e: &ClickEvent, window, cx| {
                                     if e.click_count() == 2 {
@@ -877,6 +989,83 @@ impl WorkspaceView {
     }
 }
 
+fn split_label(
+    pair: [(SurfaceId, String); 2],
+    target: Origin,
+    available: Pixels,
+    size: Pixels,
+    window: &Window,
+    cx: &Context<WorkspaceView>,
+) -> (Div, Pixels) {
+    let theme = cx.theme();
+    // Shape with the inherited interface font. Focus only changes the color,
+    // so both hit areas keep their exact widths when switching panes.
+    let widths = pair.each_ref().map(|(_, text)| {
+        window
+            .text_system()
+            .shape_line(
+                text.clone().into(),
+                size,
+                &[TextRun {
+                    len: text.len(),
+                    font: window.text_style().font(),
+                    color: theme.sidebar_foreground,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                None,
+            )
+            .width
+            .ceil()
+    });
+    let stacked = widths[0] + widths[1] + px(2. * GAP + 1.) > available;
+    let line = size + px(4.);
+    let mut label = div()
+        .flex()
+        .min_w_0()
+        .flex_1()
+        .text_size(size)
+        .line_height(line)
+        .when(stacked, |d| d.flex_col())
+        .when(!stacked, |d| d.items_center().gap(px(GAP)));
+    for (i, (surface, name)) in pair.into_iter().enumerate() {
+        if i == 1 && !stacked {
+            label = label.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(1.))
+                    .h(size)
+                    .bg(theme.muted_foreground.opacity(0.55)),
+            );
+        }
+        let focused = Some(surface) == target.surface;
+        label = label.child(
+            div()
+                .id(format!("pane-title-{surface}"))
+                .test_support()
+                .role(Role::Button)
+                .aria_label(name.clone())
+                .min_w_0()
+                .truncate()
+                .h(line)
+                .when(stacked, |d| d.w_full())
+                .when(!stacked, |d| d.w(widths[i]).flex_shrink_0())
+                .when(!focused, |d| d.text_color(theme.muted_foreground))
+                .child(name)
+                .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count() == 2 {
+                        view.start_rename(target, window, cx);
+                    } else {
+                        view.navigate(Request::Layout(LayoutAction::Focus { surface }), window, cx);
+                    }
+                })),
+        );
+    }
+    (label, if stacked { line * 2. + px(4.) } else { line })
+}
+
 fn pane_label(tab: &Tab, surface: tuty_protocol::SurfaceId) -> &'static str {
     if tab.right.is_none() {
         ""
@@ -953,4 +1142,55 @@ fn progress_bar(progress: Progress, color: Hsla, border: Hsla) -> Div {
             )
             .size_full(),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SurfaceId, Tab, TabTitle};
+    use tuty_protocol::{SplitAxis, TabId};
+
+    #[test]
+    fn tab_title_uses_layout_order_and_only_distinct_automatic_names() {
+        let left = SurfaceId::new();
+        let right = SurfaceId::new();
+        let mut tab = Tab {
+            id: TabId::new(),
+            name: "Custom".into(),
+            automatic_title: true,
+            context: None,
+            left,
+            right: Some(right),
+            split_axis: SplitAxis::Vertical,
+            split_hidden: false,
+            focus: right,
+            ratio: 500,
+        };
+        let name = |id| {
+            if id == left {
+                "Build".into()
+            } else {
+                "Tests".into()
+            }
+        };
+        for axis in [SplitAxis::Vertical, SplitAxis::Horizontal] {
+            tab.split_axis = axis;
+            for hidden in [false, true] {
+                tab.split_hidden = hidden;
+                for focus in [left, right] {
+                    tab.focus = focus;
+                    assert_eq!(TabTitle::resolve(&tab, name).compact(), "Build │ Tests");
+                }
+            }
+        }
+        assert_eq!(TabTitle::resolve(&tab, |_| "Same".into()).compact(), "Same");
+        tab.automatic_title = false;
+        assert_eq!(
+            TabTitle::resolve(&tab, |_| unreachable!()).compact(),
+            "Custom"
+        );
+        tab.automatic_title = true;
+        tab.right = None;
+        tab.focus = left;
+        assert_eq!(TabTitle::resolve(&tab, name).compact(), "Build");
+    }
 }
