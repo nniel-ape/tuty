@@ -39,8 +39,10 @@ def main():
         beta, owner, surface = launch("Beta")
         tree = layout("activate_workspace", workspace=beta)
         tab = next(w["active_tab"] for w in tree["workspaces"] if w["id"] == beta)
-        other = wire.request("launch", dict(workspace=beta, placement={"placement": "right", "tab": tab},
-                                             name="Build", program="/bin/sh", args=[]))["value"]["session"]["id"]
+        right = wire.request("launch", dict(workspace=beta, placement={"placement": "right", "tab": tab},
+                                             name="Build", program="/bin/sh", args=[]))["value"]
+        other = right["session"]["id"]
+        layout("use_terminal_title", tab=tab)
         layout("focus", surface=surface)
         window = Window(root, None)
         command = window.command
@@ -85,33 +87,37 @@ def main():
         until(lambda: not shown("scratch-terminal") and terminal_ready()
               and any(e.get("selected") for e in shown("tab-" + tab)))
 
-        badge = f"tab-mail-{tab}"
+        # Stacked titles fill the available width, exposing any space reserved for mail.
+        window.type(r"printf '\033]0;Build and package the application\007'")
+        names = ["tab-" + tab, "pane-title-" + surface, "pane-title-" + right["surface"]]
+        until(lambda: all(shown(name) for name in names))
+
+        def sidebar():
+            command("frame 3")
+            assert not shown("tab-mail-" + tab)
+            return [(item["label"], item["bounds"]) for name in names for item in shown(name)]
+
+        before = sidebar()
+        assert before[1][1]["y"] < before[2][1]["y"], before
+        command("screenshot " + str(root / "empty.png"))
         open_mail("Send Message")
         until(lambda: shown("mail-to-" + sender) and shown("mail-to-" + other))
         draft("Dismiss this draft")
         assert shown("mail-send")[0].get("disabled")
         close_mail()
         assert not read(sender) and not read(other)
-        message = send(sender)
         sibling = send(sender, other)
-        until(lambda: [e["label"] for e in shown(badge)] == ["2 pending messages"])
-        command("move id:" + badge)
-        until(lambda: any(e["label"] == "2 pending messages" for e in shown("hint-content")))
-        wire.request("acknowledge_messages", {"id": other, "messages": [sibling]})
-        until(lambda: [e["label"] for e in shown(badge)] == ["1 pending message"])
-        # Keep the pointer stationary through the old hint's delay.
-        for step in ("frame 3", "wait 650"):
-            command(step)
-            hints = [e["label"] for e in shown("hint-content")]
-            assert not hints or hints == ["1 pending message"], hints
-        command("move 500 350")
-        command("move id:" + badge)
-        until(lambda: any(e["label"] == "1 pending message" for e in shown("hint-content")))
+        assert [m["id"] for m in read(other)] == [sibling]
+        assert sidebar() == before
+        message = send(sender)
         assert [m["id"] for m in read(owner)] == [message]
-        command("move 500 350")
+        assert sidebar() == before
         command("screenshot " + str(root / "pending.png"))
+        wire.request("acknowledge_messages", {"id": other, "messages": [sibling]})
+        assert not read(other)
         open_mail()
         row = until(lambda: shown("mail-message-" + message))[0]
+        assert sidebar() == before
         batch = wire.request("read_messages", {"id": owner})["value"]
         assert time.strftime("%H:%M:%S UTC", time.gmtime(batch["queued_at"][message])) in row["label"]
         assert sender[:8] in row["label"] and "Alpha" in row["label"]
@@ -142,14 +148,14 @@ def main():
         until(lambda: shown("mail-message-" + message))
         subprocess.run([BIN / "tuty", "--socket", control, "msg", "listen", "--as", owner,
                         "--once", "--", "/usr/bin/true"], check=True, timeout=8)
-        until(lambda: not shown(badge) and not shown("mail-message-" + message))
+        until(lambda: not shown("mail-message-" + message))
         assert not read(owner)
         command("screenshot " + str(root / "consumed.png"))
         anonymous = send(None)
         until(lambda: shown("mail-message-" + anonymous))
         assert not shown("mail-reply-" + anonymous) and not shown("mail-jump-" + anonymous)
         command("click id:mail-ack-" + anonymous)
-        until(lambda: not shown(badge) and not read(owner))
+        until(lambda: not shown("mail-message-" + anonymous) and not read(owner))
         stale = send(sender)
         until(lambda: shown("mail-reply-" + stale))
         command("click id:mail-reply-" + stale)
@@ -167,7 +173,7 @@ def main():
         until(lambda: shown("mail-message-" + stale))
         assert not shown("mail-reply-" + stale) and not shown("mail-jump-" + stale)
         command("screenshot " + str(root / "gone.png"))
-        print("Passed pending, hover, reply, jump, listener, external and unavailable sender checks")
+        print("Passed split sidebar stability, reply, jump, listener, external and unavailable sender checks")
     except Exception:
         if window and server.poll() is None:
             window.command("screenshot " + str(root / "failed.png"))
