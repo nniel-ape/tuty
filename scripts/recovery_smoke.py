@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check late startup and terminal owner loss using a private hidden app."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -134,6 +135,34 @@ exec '{BIN}/tuty-session' "$@"
         restart_service()
         assert {s["id"] for s in sessions()} == {target} and not pending()
         print("Failed delayed exec emitted no start and closed across restart.", flush=True)
+
+        # A slow owner must not delay cancellation of a later tab in the batch.
+        slow = [cli(*new, "--", "/bin/sleep", "60")["session"] for _ in range(4)]
+        marker = root / "unexpected-batch-launch"
+        delay.touch()
+        cli(*new, "--", "/usr/bin/touch", str(marker), error=True)
+        held, = [s["id"] for s in sessions() if s["pid"] == 0]
+        batch = [s["id"] for s in slow] + [held]
+        with ExitStack() as resume:
+            for session in slow:
+                owner = session_helper_pid(session)
+                resume.callback(os.kill, owner, signal.SIGCONT)
+                os.kill(owner, signal.SIGSTOP)
+            targets = [arg for sid in batch for arg in ("--target", sid)]
+            result = subprocess.run([BIN / "tuty", "--socket", socket, "--json",
+                                     "session", "close", "--force", *targets],
+                                    env=env, capture_output=True, timeout=9)
+            delay.unlink()
+            assert result.returncode and json.loads(result.stdout)["pending"] == batch
+            assert all((bad.parent / (sid.replace("-", "") + ".discard")).exists() for sid in batch)
+            until(lambda: info(held)["status"]["state"] != "running")
+        until(lambda: not pending())
+        until(lambda: all(not process_exists(s["pid"]) for s in slow))
+        assert not marker.exists(), "closed batch started its delayed command"
+        assert not any(e["kind"] == "started" for e in events(held))
+        restart_service()
+        assert {s["id"] for s in sessions()} == {target}
+        print("Batch cancelled the delayed command before waiting for slow owners.", flush=True)
 
         marker = root / "unexpected-launch"
         delay.touch()

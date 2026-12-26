@@ -571,14 +571,22 @@ impl Session {
         }
     }
 
+    /// Cancel a delayed launch without waiting for its owner. Only call after
+    /// the binding has been committed for permanent removal.
+    pub fn request_discard(&self) -> Result<()> {
+        let marker = self.record.with_extension("discard");
+        if !marker.try_exists()? {
+            save(&marker, &())?;
+        }
+        Ok(())
+    }
+
     /// Request termination and report whether it has already been confirmed.
     pub fn discard(&self) -> Result<bool, ErrorCode> {
         if self.discard_complete() {
             return Ok(true);
         }
-        if !self.discard_requested() {
-            save(&self.record.with_extension("discard"), &()).map_err(|_| ErrorCode::Internal)?;
-        }
+        self.request_discard().map_err(|_| ErrorCode::Internal)?;
         remove_if_present(&self.record.with_extension("exit")).map_err(|_| ErrorCode::Internal)?;
         if !self.discard_complete() && self.is_owned().map_err(|_| ErrorCode::Internal)? {
             self.terminate()?;

@@ -327,6 +327,47 @@ impl Drop for PendingLaunch<'_> {
     }
 }
 
+fn pending_sessions(
+    store: &Store,
+    sessions: &HashMap<SessionId, Arc<Session>>,
+) -> Vec<Arc<Session>> {
+    store
+        .pending_close()
+        .iter()
+        .filter_map(|id| sessions.get(id).cloned())
+        .collect()
+}
+
+// Publish the entire committed batch before any owner RPC. A slow or broken
+// owner must not let a later helper start its command after the close reply.
+fn request_discards(sessions: &[Arc<Session>]) -> Result<()> {
+    let mut result = Ok(());
+    for session in sessions {
+        if let Err(error) = session.request_discard() {
+            result = Err(error.context(format!(
+                "close committed but could not mark session {} for discard",
+                session.id
+            )));
+        }
+    }
+    result
+}
+
+fn retry_discards(sessions: &[Arc<Session>]) -> Vec<SessionId> {
+    if let Err(error) = request_discards(sessions) {
+        eprintln!("{error:#}");
+    }
+    finish_discards(sessions)
+}
+
+fn finish_discards(sessions: &[Arc<Session>]) -> Vec<SessionId> {
+    sessions
+        .iter()
+        .filter(|session| session.discard() == Ok(true))
+        .map(|session| session.id)
+        .collect()
+}
+
 #[derive(Clone)]
 struct Workspaces {
     navigation: tokio::sync::watch::Sender<Option<ProjectNavigation>>,
@@ -360,22 +401,10 @@ impl Workspaces {
                         Some((surface, registry.sessions.get(&id)?.clone()))
                     })
                     .collect();
-                let pending = store
-                    .pending_close()
-                    .iter()
-                    .map(|&id| (id, registry.sessions.get(&id).cloned()))
-                    .collect();
+                let pending = pending_sessions(&store, &registry.sessions);
                 (sessions, pending)
             };
-            let completed: Vec<_> = pending
-                .into_iter()
-                .filter(|(_, session)| {
-                    session
-                        .as_ref()
-                        .is_some_and(|session| session.discard() == Ok(true))
-                })
-                .map(|(id, _)| id)
-                .collect();
+            let completed = retry_discards(&pending);
             let directories: Vec<_> = sessions
                 .iter()
                 .filter_map(|(surface, session)| {
@@ -571,16 +600,8 @@ impl Server {
                 .collect();
         let lifecycle = Lifecycle::from_discovered(&sessions);
         store.reconcile(|id| sessions.contains_key(&id))?;
-        let completed: Vec<_> = store
-            .pending_close()
-            .iter()
-            .copied()
-            .filter(|id| {
-                sessions
-                    .get(id)
-                    .is_some_and(|session| session.discard() == Ok(true))
-            })
-            .collect();
+        let pending = pending_sessions(&store, &sessions);
+        let completed = retry_discards(&pending);
         store.finish_close(&completed)?;
         let workspaces = Workspaces {
             navigation: tokio::sync::watch::channel(None).0,
@@ -1006,20 +1027,19 @@ impl Connection {
                     changed.push(target);
                 }
             }
+            let mut discard_result = Ok(());
             if !changed.is_empty() {
                 if undo_id.is_none() {
                     next.queue_close(stop.iter().map(|session| session.id));
                 }
                 next.remember_detached_targets(&store.model);
                 store.commit(next).map_err(internal)?;
-                // Never terminate a process before its exact binding was committed.
+                if undo_id.is_none() {
+                    discard_result = request_discards(&stop);
+                }
                 if closed_tabs.is_none() && undo_id.is_none() && !stop.is_empty() {
                     drop(store);
-                    let completed: Vec<_> = stop
-                        .iter()
-                        .filter(|session| session.discard() == Ok(true))
-                        .map(|session| session.id)
-                        .collect();
+                    let completed = finish_discards(&stop);
                     store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
                     store.finish_close(&completed).map_err(internal)?;
                     if completed.len() < stop.len() {
@@ -1047,6 +1067,11 @@ impl Connection {
                 );
             }
             registry.publish_selection(previous_selection, store.model.selection());
+            // Report the committed edit even if a marker write needs a retry.
+            if let Err(error) = discard_result {
+                workspaces.close_requested.notify_one();
+                return Err(internal(error));
+            }
             if let Some(tabs) = closed_tabs {
                 if let Some(id) = undo_id {
                     return Ok(EditResult::Done(Response::DeferredClose {
@@ -1082,6 +1107,14 @@ impl Connection {
             let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(reopen, ReopenTarget::Recent(_)) {
                 store.expire_undoable_closes().map_err(internal)?;
+                let pending = {
+                    let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                    pending_sessions(&store, &registry.sessions)
+                };
+                if let Err(error) = request_discards(&pending) {
+                    eprintln!("{error:#}");
+                    workspaces.close_requested.notify_one();
+                }
             }
             let mut next = store.model.clone();
             let previous = next.selection();
