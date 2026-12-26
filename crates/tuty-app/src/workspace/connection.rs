@@ -101,7 +101,7 @@ struct Worker {
 impl Worker {
     fn run(&mut self, rx: Receiver<Command>) {
         let initial = self.connect(true);
-        self.report(initial);
+        self.report(initial, None);
         loop {
             let result = match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Command::Reconnect) => self.connect(false),
@@ -118,13 +118,8 @@ impl Worker {
                     navigation,
                 }) => {
                     let result = self.send(request);
-                    if navigation.is_some() {
-                        self.update
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .navigation = navigation;
-                    }
-                    result
+                    self.report(result, navigation);
+                    continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout)
@@ -143,7 +138,7 @@ impl Worker {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
             };
-            self.report(result);
+            self.report(result, None);
         }
     }
 
@@ -386,12 +381,19 @@ impl Worker {
         Ok(false)
     }
 
-    fn report(&mut self, result: anyhow::Result<()>) {
+    fn report(&mut self, result: anyhow::Result<()>, navigation: Option<u64>) {
+        if result.is_ok() && navigation.is_none() {
+            return;
+        }
+        let mut update = self
+            .update
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // The window must see a failed navigation and its error in the same drain.
+        if navigation.is_some() {
+            update.navigation = navigation;
+        }
         if let Err(error) = result {
-            let mut update = self
-                .update
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
             if error.downcast_ref::<RemoteError>().is_none() || self.client.is_none() {
                 self.client = None;
                 update.connected = Some(false);
@@ -408,5 +410,44 @@ fn read_tree(client: &mut Client) -> anyhow::Result<Layout> {
     })? {
         Response::Layout(layout) => Ok(layout),
         _ => anyhow::bail!("unexpected workspace response"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tuty_protocol::ErrorCode;
+
+    #[test]
+    fn rejected_navigation_publishes_its_id_and_error_in_one_update() {
+        let (connection, _) = Connection::for_test();
+        let mut worker = Worker {
+            present_project: false,
+            socket: PathBuf::new(),
+            cwd: PathBuf::new(),
+            client: None,
+            revision: None,
+            activity_revision: None,
+            commands_revision: None,
+            next_commands_poll: Instant::now(),
+            workspace: None,
+            restores: HashMap::new(),
+            bindings: HashMap::new(),
+            update: connection.update.clone(),
+        };
+        let error = RemoteError {
+            code: ErrorCode::InvalidRequest,
+            message: "surface limit reached".into(),
+        };
+
+        worker.report(Err(error.into()), Some(1));
+
+        let update = std::mem::take(&mut *connection.update.lock().unwrap());
+        assert_eq!(update.navigation, Some(1));
+        assert_eq!(
+            update.message.as_deref(),
+            Some("InvalidRequest: surface limit reached")
+        );
+        assert!(update.layout.is_none());
     }
 }
