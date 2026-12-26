@@ -58,7 +58,10 @@ unsafe_op_in_unsafe_fn = "deny"
 dbg_macro = "deny"
 
 [profile.dev]
-debug = "limited"
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.dev.package.gpui]
 opt-level = 2
