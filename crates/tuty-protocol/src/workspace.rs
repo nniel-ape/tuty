@@ -325,6 +325,7 @@ pub enum Placement {
     Fullscreen,
     Left { tab: TabId },
     Right { tab: TabId },
+    Bottom { tab: TabId },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
@@ -469,6 +470,10 @@ pub enum LayoutAction {
     Resize {
         tab: TabId,
         ratio: u16,
+    },
+    SetSplitAxis {
+        tab: TabId,
+        axis: SplitAxis,
     },
     ToggleSplit {
         tab: TabId,

@@ -212,6 +212,7 @@ impl Model {
                     .and_then(|surface| surface.session),
             },
             LayoutAction::Resize { tab, .. }
+            | LayoutAction::SetSplitAxis { tab, .. }
             | LayoutAction::ToggleSplit { tab }
             | LayoutAction::UseTerminalTitle { tab }
             | LayoutAction::RenameTab { tab, .. } => EventTarget {
@@ -520,14 +521,18 @@ impl Model {
                         .tabs()
                         .find(|tab| tab.id == source)
                         .context("unknown source tab")?;
-                    if let Placement::Left { tab } | Placement::Right { tab } = placement
+                    if let Placement::Left { tab }
+                    | Placement::Right { tab }
+                    | Placement::Bottom { tab } = placement
                         && tab == source
                     {
                         let tab = self.tab_mut(source)?;
                         if let Some(right) = tab.right
                             && ((matches!(placement, Placement::Left { .. }) && right == surface)
-                                || (matches!(placement, Placement::Right { .. })
-                                    && tab.left == surface))
+                                || (matches!(
+                                    placement,
+                                    Placement::Right { .. } | Placement::Bottom { .. }
+                                ) && tab.left == surface))
                         {
                             swap_split(tab, right);
                             return Ok(true);
@@ -683,6 +688,13 @@ impl Model {
                 ensure!(tab.right.is_some(), "tab has no split");
                 let changed = tab.ratio != ratio;
                 tab.ratio = ratio;
+                return Ok(changed);
+            }
+            LayoutAction::SetSplitAxis { tab, axis } => {
+                let tab = self.tab_mut(tab)?;
+                ensure!(tab.right.is_some(), "tab has no split");
+                let changed = tab.split_axis != axis;
+                tab.split_axis = axis;
                 return Ok(changed);
             }
             LayoutAction::ToggleSplit { tab } => {
@@ -1364,7 +1376,7 @@ fn place(
             });
             Ok(id)
         }
-        Placement::Left { tab } | Placement::Right { tab } => {
+        Placement::Left { tab } | Placement::Right { tab } | Placement::Bottom { tab } => {
             let target = workspace
                 .tabs
                 .iter_mut()
@@ -1378,7 +1390,11 @@ fn place(
                 target.right = Some(surface);
             }
             target.focus = surface;
-            target.split_axis = SplitAxis::default();
+            target.split_axis = if matches!(placement, Placement::Bottom { .. }) {
+                SplitAxis::Horizontal
+            } else {
+                SplitAxis::Vertical
+            };
             target.ratio = 500;
             Ok(tab)
         }
@@ -1472,6 +1488,62 @@ mod tests {
         assert_eq!(model.tree.auxiliary(new_key), Some(scratch));
         assert_eq!(model.restore(scratch).unwrap().1, Some(scratch_id));
         assert_eq!(model.restore(surface).unwrap().1, Some(session));
+    }
+
+    #[test]
+    fn bottom_launch_and_axis_changes_preserve_hidden_pane_bindings() {
+        let root = tempfile::tempdir().unwrap();
+        let mut model = Model::default();
+        model.create(root.path().to_path_buf(), None).unwrap();
+        let workspace = model.tree.active.unwrap();
+        let (top, cwd) = model.ensure_main_tab(workspace).unwrap().unwrap();
+        let first = SessionId::new();
+        model.bind(top, first, cwd.clone()).unwrap();
+        let tab = model.workspace(workspace).unwrap().active_tab.unwrap();
+        assert!(
+            model
+                .apply(LayoutAction::SetSplitAxis {
+                    tab,
+                    axis: SplitAxis::Horizontal
+                })
+                .is_err()
+        );
+        let launch = Launch {
+            workspace,
+            placement: Placement::Bottom { tab },
+            cwd: None,
+            name: None,
+            program: None,
+            args: vec![],
+        };
+        let (bottom, target) = model.add(&launch, cwd.clone(), false).unwrap();
+        assert_eq!(tab, target);
+        let second = SessionId::new();
+        model.bind(bottom, second, cwd).unwrap();
+        assert_eq!(
+            model.tab_mut(tab).unwrap().split_axis,
+            SplitAxis::Horizontal
+        );
+        model
+            .apply(LayoutAction::Resize { tab, ratio: 375 })
+            .unwrap();
+        model.apply(LayoutAction::ToggleSplit { tab }).unwrap();
+        for axis in [SplitAxis::Vertical, SplitAxis::Horizontal] {
+            assert!(
+                model
+                    .apply(LayoutAction::SetSplitAxis { tab, axis })
+                    .unwrap()
+            );
+            let item = model.tab_mut(tab).unwrap();
+            assert_eq!(item.split_axis, axis);
+            assert_eq!((item.left, item.right), (top, Some(bottom)));
+            assert_eq!(
+                (item.focus, item.ratio, item.split_hidden),
+                (bottom, 375, true)
+            );
+            assert_eq!(model.restore(top).unwrap().1, Some(first));
+            assert_eq!(model.restore(bottom).unwrap().1, Some(second));
+        }
     }
 
     #[test]

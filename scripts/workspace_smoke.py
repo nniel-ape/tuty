@@ -272,7 +272,7 @@ def main():
         until(lambda: pane(surface) and not pane(split["right"]) and not shown("split-divider"))
         window.command("key cmd-shift-p")
         until(palette)
-        window.command("type Toggle split visibility")
+        window.command("type Show Split")
         window.command("key enter")
         until(lambda: pane(split["right"]) and shown("split-divider"))
 

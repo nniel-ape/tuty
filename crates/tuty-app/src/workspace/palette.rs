@@ -120,6 +120,7 @@ impl WorkspaceView {
                 });
             }
         };
+        let tab = self.tab_at(palette.origin);
         for &builtin in Builtin::ALL {
             let mailbox = matches!(builtin, Builtin::SendMessage | Builtin::OpenInbox);
             if mailbox && let Some(session) = palette.mail_source.filter(|_| self.connected) {
@@ -150,7 +151,7 @@ impl WorkspaceView {
                 {
                     "Reopen Tab with New Shell".to_owned()
                 } else {
-                    builtin.title().to_owned()
+                    builtin.tab_title(tab, self.zoomed).to_owned()
                 };
                 add(
                     &title,
@@ -160,7 +161,7 @@ impl WorkspaceView {
                         format!("Command  ·  {keys}")
                     },
                     None,
-                    builtin.icon(),
+                    builtin.tab_icon(tab),
                     Target::Builtin(builtin),
                 );
             }
@@ -244,7 +245,7 @@ impl WorkspaceView {
                         ),
                         Some(&path),
                         if tab.right.is_some() {
-                            IconName::Columns2
+                            super::split::icon(tab)
                         } else {
                             self.extension_icon(tab.focus)
                                 .unwrap_or(IconName::SquareTerminal)

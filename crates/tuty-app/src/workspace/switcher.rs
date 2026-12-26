@@ -389,7 +389,7 @@ impl WorkspaceView {
                     Target::Tab(workspace, id) => {
                         let tab = target.tab(tree, switcher.origin)?;
                         let icon = if tab.right.is_some() {
-                            IconName::Columns2
+                            super::split::icon(tab)
                         } else {
                             IconName::SquareTerminal
                         };

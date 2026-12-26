@@ -105,10 +105,11 @@ impl WorkspaceView {
                 view.track_menu(kind, target, popup, window, cx)
             });
             let view = view.read(cx);
+            let tab = view.tab_at(target);
             let item = |command: Builtin, label: &'static str| {
                 let owner = owner.clone();
                 Item::new(label)
-                    .icon(command.icon())
+                    .icon(command.tab_icon(tab))
                     .disabled(!view.available_at(command, target, cx))
                     .when(target == view.origin(), |item| {
                         item.action(command.action())
@@ -119,7 +120,6 @@ impl WorkspaceView {
                     })
             };
             let workspace = view.workspace_at(target);
-            let tab = view.tab_at(target);
             let surface = target
                 .surface
                 .and_then(|id| view.layout.as_ref()?.surface(id));
@@ -152,14 +152,22 @@ impl WorkspaceView {
                     })
             };
             let new_tab = || item(Builtin::NewTab, "New Terminal Tab");
-            let split = || item(Builtin::SplitRight, "Split Right");
-            let balance = || item(Builtin::BalanceSplit, "Balance Panes");
+            let split_items = |mut menu: PopupMenu| {
+                for action in [
+                    Builtin::SplitRight,
+                    Builtin::SplitDown,
+                    Builtin::StackPanes,
+                    Builtin::SideBySide,
+                    Builtin::BalanceSplit,
+                ] {
+                    if view.available_at(action, target, cx) {
+                        menu = menu.item(item(action, action.tab_title(tab, view.zoomed)));
+                    }
+                }
+                menu
+            };
             match kind {
-                MenuFor::New => menu
-                    .item(new_tab())
-                    .when(view.available_at(Builtin::SplitRight, target, cx), |menu| {
-                        menu.item(split())
-                    }),
+                MenuFor::New => split_items(menu.item(new_tab())),
                 MenuFor::Window => menu
                     .item(item(Builtin::OpenProject, "Open Workspace…"))
                     .item(new_tab())
@@ -217,11 +225,7 @@ impl WorkspaceView {
                             menu.item(item(Builtin::UseTerminalTitle, "Use Terminal Title"))
                         })
                         .item(copy_name(view.tab_title(tab, cx)));
-                    let menu = location(menu)
-                        .separator()
-                        .when(tab.right.is_none(), |menu| menu.item(split()))
-                        .when(tab.right.is_some(), |menu| menu.item(balance()));
-                    let mut menu = menu;
+                    let mut menu = split_items(location(menu).separator());
                     for surface in tab.surfaces() {
                         let Some(layout) = &view.layout else { continue };
                         let Some(id) = layout.surface(surface).and_then(|s| s.session) else {
@@ -234,11 +238,9 @@ impl WorkspaceView {
                         {
                             let owner = owner.clone();
                             let label = if tab.right.is_none() {
-                                "Dismiss Notification"
-                            } else if surface == tab.left {
-                                "Dismiss Left Notification"
+                                "Dismiss Notification".to_owned()
                             } else {
-                                "Dismiss Right Notification"
+                                format!("Dismiss {} Notification", super::split::side(tab, surface))
                             };
                             menu = menu.item(Item::new(label).icon(IconName::BellOff).on_click(
                                 move |_, _, cx| {
@@ -262,20 +264,16 @@ impl WorkspaceView {
                         return menu;
                     };
                     let menu = TerminalView::edit_menu(menu, &pane.view, cx).separator();
-                    let mut menu = if let Some(tab) = tab.filter(|t| t.right.is_some()) {
-                        let label = if tab.focus == tab.left {
-                            "Switch to Right Pane"
-                        } else {
-                            "Switch to Left Pane"
-                        };
-                        menu.item(item(Builtin::NextPane, label)).item(balance())
-                    } else {
-                        menu.item(split())
-                    };
+                    let mut menu = split_items(menu);
+                    if let Some(tab) = tab.filter(|t| t.right.is_some()) {
+                        menu = menu.item(item(Builtin::NextPane, super::split::switch_label(tab)));
+                    }
                     for (cmd, label) in [
                         (Builtin::MoveToTab, "Move Terminal to New Tab"),
                         (Builtin::MoveLeft, "Move Terminal to Left Pane"),
                         (Builtin::MoveRight, "Move Terminal to Right Pane"),
+                        (Builtin::MoveTop, "Move Terminal to Top Pane"),
+                        (Builtin::MoveBottom, "Move Terminal to Bottom Pane"),
                     ] {
                         if view.available_at(cmd, target, cx) {
                             menu = menu.item(item(cmd, label));

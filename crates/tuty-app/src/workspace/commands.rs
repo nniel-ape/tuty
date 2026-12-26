@@ -4,7 +4,8 @@ use super::{Command, OpenPalette, TabDrag, WorkspaceView, close::PendingClose};
 use crate::{CloseWindow, Copy, Paste, Quit, SelectScreen, settings, terminal::TerminalView};
 use gpui_kit::{assets::IconName, *};
 use tuty_protocol::{
-    LayoutAction, Placement, Request, SessionId, SurfaceId, Tab, TabId, Workspace, WorkspaceId,
+    LayoutAction, Placement, Request, SessionId, SplitAxis, SurfaceId, Tab, TabId, Workspace,
+    WorkspaceId,
 };
 
 // A distinct GPUI action per command lets macOS disable individual menu items
@@ -141,7 +142,13 @@ commands! {
     BalanceSplit => Columns2, "Balance panes";
     SendMessage => Send, "Send Message";
     OpenInbox => Inbox, "Open Inbox";
-    ToggleSplit => Columns2, "Toggle split visibility";
+    SplitDown => Rows2, "Split Down";
+    StackPanes => Rows2, "Stack Panes";
+    SideBySide => Columns2, "Arrange Panes Side by Side";
+    FocusTop => ArrowUp, "Focus top pane", "cmd-alt-up", "⌥⌘↑";
+    FocusBottom => ArrowDown, "Focus bottom pane", "cmd-alt-down", "⌥⌘↓";
+    MoveTop => ArrowUp, "Move terminal to top pane";
+    MoveBottom => ArrowDown, "Move terminal to bottom pane";
     NextWorkspace => ArrowDown, "Next workspace", "cmd-ctrl-down", "⌃⌘↓";
     PreviousWorkspace => ArrowUp, "Previous workspace", "cmd-ctrl-up", "⌃⌘↑";
     GoBack => ArrowLeft,"Go back","cmd-[","⌘[";
@@ -272,13 +279,17 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::action("Collapse Workspaces", CollapseWorkspaces),
                 Item::separator(),
                 Item::action("Split Right or Toggle Split", SplitRight),
+                Item::action("Split Down", SplitDown),
                 Item::action("Balance Panes", BalanceSplit),
-                Item::action("Toggle Split Visibility", ToggleSplit),
+                Item::action("Stack Panes", StackPanes),
+                Item::action("Arrange Panes Side by Side", SideBySide),
                 Item::separator(),
                 Item::submenu(Menu::new("Move Pane").items([
                     Item::action("New Tab", MoveToTab),
                     Item::action("Left Pane", MoveLeft),
                     Item::action("Right Pane", MoveRight),
+                    Item::action("Top Pane", MoveTop),
+                    Item::action("Bottom Pane", MoveBottom),
                 ])),
             ]),
             Menu::new("Navigate").items([
@@ -292,6 +303,8 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::action("Switch Split Pane", NextPane),
                 Item::action("Focus Left Pane", FocusLeft),
                 Item::action("Focus Right Pane", FocusRight),
+                Item::action("Focus Top Pane", FocusTop),
+                Item::action("Focus Bottom Pane", FocusBottom),
                 Item::action("Toggle Pane Zoom", ZoomPane),
             ]),
         ]);
@@ -494,6 +507,16 @@ impl WorkspaceView {
             && matches!(
                 command,
                 SplitRight
+                    | SplitDown
+                    | StackPanes
+                    | SideBySide
+                    | FocusLeft
+                    | FocusRight
+                    | FocusTop
+                    | FocusBottom
+                    | ZoomPane
+                    | MoveTop
+                    | MoveBottom
                     | DuplicateSession
                     | NextPane
                     | BalanceSplit
@@ -531,28 +554,30 @@ impl WorkspaceView {
             }
             CloseProject => !self.confirming,
             SplitRight => tab.is_some(),
-            FocusLeft | FocusRight | ZoomPane => {
-                !fullscreen
-                    && self.scratch.surface().is_none()
-                    && tab.is_some_and(|t| t.right.is_some())
+            SplitDown => tab.is_some_and(|t| t.right.is_none()),
+            StackPanes | FocusLeft | FocusRight => {
+                tab.is_some_and(|t| t.right.is_some() && t.split_axis == SplitAxis::Vertical)
+            }
+            SideBySide | FocusTop | FocusBottom => {
+                tab.is_some_and(|t| t.right.is_some() && t.split_axis == SplitAxis::Horizontal)
             }
             item if item.tab_index().is_some() => {
                 item.tab_index().is_some_and(|i| i < workspace.tabs.len())
             }
             DuplicateSession => self.duplicate_target(target).is_some(),
-            ToggleSplit => tab.is_some_and(|tab| tab.right.is_some()),
             PreviousWorkspace | NextWorkspace => self
                 .layout
                 .as_ref()
                 .is_some_and(|layout| layout.tree.workspaces.len() > 1),
             PreviousTab | NextTab => workspace.tabs.len() > 1,
-            NextPane | BalanceSplit | ClosePane | MoveToTab => {
+            ZoomPane | NextPane | BalanceSplit | ClosePane | MoveToTab => {
                 tab.is_some_and(|tab| tab.right.is_some())
             }
-            MoveLeft | MoveRight => tab.is_some_and(|tab| {
-                tab.right.is_some()
+            MoveLeft | MoveRight | MoveTop | MoveBottom => tab.is_some_and(|tab| {
+                (matches!(command, MoveLeft | MoveRight) == (tab.split_axis == SplitAxis::Vertical))
+                    && tab.right.is_some()
                     && target.surface
-                        != if command == MoveLeft {
+                        != if matches!(command, MoveLeft | MoveTop) {
                             Some(tab.left)
                         } else {
                             tab.right
@@ -738,19 +763,15 @@ impl WorkspaceView {
                 cx.notify();
                 return;
             }
-            FocusLeft | FocusRight => {
+            FocusLeft | FocusRight | FocusTop | FocusBottom => {
                 let Some(tab) = tab else { return };
                 LayoutAction::Focus {
-                    surface: if command == FocusLeft {
+                    surface: if matches!(command, FocusLeft | FocusTop) {
                         tab.left
                     } else {
                         tab.right.unwrap_or(tab.left)
                     },
                 }
-            }
-            SplitRight if tab.is_some_and(|t| t.right.is_some()) => {
-                let Some(tab) = tab else { return };
-                LayoutAction::ToggleSplit { tab: tab.id }
             }
             ReturnFromTool => return self.hide_fullscreen(window, cx),
             CloseTool => return self.close_fullscreen(window, cx),
@@ -792,11 +813,28 @@ impl WorkspaceView {
                 }
                 return;
             }
-            SplitRight => {
-                if let Some(tab) = tab {
-                    self.launch_in(id, Placement::Right { tab: tab.id }, window, cx);
+            SplitRight | SplitDown => {
+                let Some(tab) = tab else { return };
+                let tab_id = tab.id;
+                if tab.right.is_none() {
+                    let placement = if command == SplitDown {
+                        Placement::Bottom { tab: tab_id }
+                    } else {
+                        Placement::Right { tab: tab_id }
+                    };
+                    self.launch_in(id, placement, window, cx);
+                    return;
                 }
-                return;
+                let hidden = tab.split_hidden;
+                if self.zoomed == Some(tab.focus) {
+                    self.zoomed = None;
+                    if !hidden {
+                        self.restore_focus(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                }
+                LayoutAction::ToggleSplit { tab: tab_id }
             }
             CloseProject => {
                 if let Some(target) = self.layout.as_ref().and_then(|l| l.close_workspace(id)) {
@@ -840,9 +878,16 @@ impl WorkspaceView {
                     },
                 }
             }
-            ToggleSplit => {
+            StackPanes | SideBySide => {
                 let Some(tab) = tab else { return };
-                LayoutAction::ToggleSplit { tab: tab.id }
+                LayoutAction::SetSplitAxis {
+                    tab: tab.id,
+                    axis: if command == StackPanes {
+                        SplitAxis::Horizontal
+                    } else {
+                        SplitAxis::Vertical
+                    },
+                }
             }
             BalanceSplit => {
                 if let Some(tab) = tab {
@@ -891,7 +936,7 @@ impl WorkspaceView {
                 }
                 return;
             }
-            MoveToTab | MoveLeft | MoveRight => {
+            MoveToTab | MoveLeft | MoveRight | MoveTop | MoveBottom => {
                 let Some(surface) = target.surface else {
                     return;
                 };
@@ -901,7 +946,7 @@ impl WorkspaceView {
                         let Some(tab) = target.tab else {
                             return;
                         };
-                        if command == MoveLeft {
+                        if matches!(command, MoveLeft | MoveTop) {
                             Placement::Left { tab }
                         } else {
                             Placement::Right { tab }

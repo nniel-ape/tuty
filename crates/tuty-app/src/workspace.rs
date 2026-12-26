@@ -19,6 +19,7 @@ mod project_settings;
 mod rename;
 mod scratch;
 mod sidebar;
+mod split;
 mod switcher;
 mod tab_drag;
 
@@ -1325,19 +1326,18 @@ impl WorkspaceView {
             "Reconnect to use this action".to_owned()
         } else if !enabled && self.active().is_none() {
             "Open a workspace first".to_owned()
-        } else if !enabled && action == Builtin::SplitRight {
+        } else if !enabled && matches!(action, Builtin::SplitRight | Builtin::SplitDown) {
             "Open a terminal tab to split it".to_owned()
         } else if shortcut.is_empty() {
             label.to_owned()
         } else {
             format!("{label}  {shortcut}")
         };
-        let split = action == Builtin::NextPane;
-        let left = self
+        let split = self
             .active()
             .and_then(Workspace::visible_tab)
-            .is_some_and(|t| t.focus == t.left);
-        self.hint(format!("hint-{id}"), hint)
+            .filter(|_| action == Builtin::NextPane);
+        self.hint(format!("hint-{id}-{label}"), hint)
             .relative()
             .flex_shrink_0()
             .child(
@@ -1347,16 +1347,23 @@ impl WorkspaceView {
                     .disabled(!enabled)
                     .on_click(cx.listener(move |v, _, w, cx| v.perform(action, w, cx))),
             )
-            .children(split.then(|| {
-                // Fill the focused half inside the Columns2 outline.
-                div()
-                    .absolute()
-                    .top(px(5.))
-                    .w(px(6.))
-                    .h(px(12.))
-                    .bg(cx.theme().foreground)
-                    .when(left, |d| d.left(px(5.)).rounded_l(px(1.)))
-                    .when(!left, |d| d.right(px(5.)).rounded_r(px(1.)))
+            .children(split.map(|tab| {
+                let first = tab.focus == tab.left;
+                let fill = div().absolute().bg(cx.theme().foreground);
+                match tab.split_axis {
+                    SplitAxis::Vertical => fill
+                        .top(px(5.))
+                        .w(px(6.))
+                        .h(px(12.))
+                        .when(first, |d| d.left(px(5.)).rounded_l(px(1.)))
+                        .when(!first, |d| d.right(px(5.)).rounded_r(px(1.))),
+                    SplitAxis::Horizontal => fill
+                        .left(px(5.))
+                        .w(px(12.))
+                        .h(px(6.))
+                        .when(first, |d| d.top(px(5.)).rounded_t(px(1.)))
+                        .when(!first, |d| d.bottom(px(5.)).rounded_b(px(1.))),
+                }
             }))
     }
 
@@ -1549,18 +1556,24 @@ impl WorkspaceView {
                 ),
                 TitleAction::Split if opts.split => {
                     if let Some(tab) = tab.filter(|_| split) {
-                        let label = if tab.focus == tab.left {
-                            "Switch to Right Pane"
-                        } else {
-                            "Switch to Left Pane"
-                        };
-                        add("switch-pane", label, IconName::Columns2, Builtin::NextPane);
+                        add(
+                            "switch-pane",
+                            split::switch_label(tab),
+                            split::icon(tab),
+                            Builtin::NextPane,
+                        );
                     } else {
                         add(
                             "split-right",
                             "Split Right",
                             IconName::Columns2,
                             Builtin::SplitRight,
+                        );
+                        add(
+                            "split-down",
+                            "Split Down",
+                            IconName::Rows2,
+                            Builtin::SplitDown,
                         );
                     }
                 }

@@ -89,11 +89,9 @@ impl WorkspaceView {
                 let name = self.tab_title(tab, cx);
                 let (heading, label, detail) = if let Some(pane) = target.pane {
                     let side = if tab.right.is_none() {
-                        "this pane"
-                    } else if pane == tab.left {
-                        "the left pane"
+                        "this pane".to_owned()
                     } else {
-                        "the right pane"
+                        format!("the {} pane", super::split::side(tab, pane).to_lowercase())
                     };
                     (
                         "Close pane?",
@@ -104,11 +102,16 @@ impl WorkspaceView {
                     )
                 } else if tab.right.is_some() {
                     let activity = if busy.len() > 1 {
-                        "Processes may still be running in both panes."
-                    } else if target.bindings[0].1.is_some_and(|id| busy.contains(&id)) {
-                        "A process may still be running in the left pane."
+                        "Processes may still be running in both panes.".to_owned()
+                    } else if let Some((surface, _)) = target
+                        .bindings
+                        .iter()
+                        .find(|(_, id)| id.is_some_and(|id| busy.contains(&id)))
+                    {
+                        let side = super::split::side(tab, *surface).to_lowercase();
+                        format!("A process may still be running in the {side} pane.")
                     } else {
-                        "A process may still be running in the right pane."
+                        "A process may still be running.".to_owned()
                     };
                     let sessions = if target.bindings.iter().all(|(_, id)| id.is_some()) {
                         "both sessions"

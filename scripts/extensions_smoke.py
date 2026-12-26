@@ -157,11 +157,11 @@ def main():
         def split_control(mode):
             wire.request("set_split", {"session": terminal_id, "mode": mode, "axis": None})
 
-        def toggle_split_from_palette():
+        def show_split_from_palette():
             command("key cmd-shift-p")
             until(lambda: command("find role:textinput within=command-palette")["elements"])
-            command("type delay=2 Toggle split visibility")
-            until(lambda: any("Toggle split visibility" in row["label"] for row in
+            command("type delay=2 Show Split")
+            until(lambda: any("Show Split" in row["label"] for row in
                               command("find role:listboxoption within=command-palette")["elements"]))
             command("key enter")
 
@@ -175,12 +175,12 @@ def main():
                                      "--target", terminal_id, *flags], capture_output=True, text=True, timeout=4)
             assert result.returncode and "expected a terminal" in result.stderr, result
         assert any(e["focused"] and "draft" in (e["value"] or "") for e in inputs())
-        toggle_split_from_palette()
+        show_split_from_palette()
         until(lambda: shown("split-divider"))
         layout("focus", surface=terminal["surface"])
         split_control("off")
         until(lambda: not shown("split-divider") and not shown("project-editor"))
-        toggle_split_from_palette()
+        show_split_from_palette()
         until(lambda: shown("split-divider") and shown("project-editor"))
         layout("focus", surface=editor)
         until(lambda: any(e["focused"] and "draft" in (e["value"] or "") for e in inputs()))
