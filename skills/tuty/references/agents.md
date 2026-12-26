@@ -18,7 +18,7 @@ Each launch runs a fresh interactive `tuty agent codex --peer "$coordinator"` wi
 
 Send each worker a separate assignment with a unique label and round, scope, permitted actions and expected evidence. Request a substantive reply via tuty_mail.send with the same label. Send all independent tasks before waiting. A worker launched by the helper has a fixed reply address, so it omits the recipient. The coordinator always supplies a destination, even when a split peer exists.
 
-- With the Tuty MCP tool use `tuty_mail.send` (also shown as `mcp__tuty_mail__send`) with `{"to":"SESSION_ID","text":"Tests/1 …"}`. Incoming mail arrives as queued turns on the initial thread. Finish the current turn after dispatch with a brief pending summary to let queued turns run. Do not start a parallel reader or acknowledge those messages manually.
+- With the Tuty MCP tool use `tuty_mail.send` (also shown as `mcp__tuty_mail__send`) with `{"to":"SESSION_ID","text":"Tests/1 …"}`. Stay on the initial thread. Replies can arrive as additional input during an active turn. Continue independent work or wait in bounded intervals and incorporate replies before finishing. Mail can also arrive as a queued turn when idle, waiting for approval or user input, behind earlier queued mail, or when steering is unavailable or at capacity. Do not start a parallel reader or acknowledge those messages manually.
 - From a plain Codex coordinator use CLI mail. Use the worker's session ID as `worker`. Check the send result's `queued` and `rejected` fields. Peek, process and acknowledge only accepted IDs in your own inbox.
 
 ```sh

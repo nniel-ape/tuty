@@ -55,7 +55,7 @@ async fn listen(
         rpc
     } else {
         let mut rpc = timeout(RPC_TIMEOUT, Rpc::connect(endpoint)).await??;
-        if rpc.first_thread().await? != thread {
+        if rpc.first_thread().await? != Some(thread) {
             return Ok(());
         }
         rpc
@@ -122,8 +122,12 @@ impl Registration {
         }
     }
 
+    pub(super) fn matches(&self, thread: Uuid) -> bool {
+        !self.ambiguous && self.thread.is_none_or(|id| id == thread)
+    }
+
     fn bind(self, thread: Uuid) -> Option<Monitor> {
-        (!self.ambiguous && self.thread.is_none_or(|id| id == thread)).then_some(self.phase)
+        self.matches(thread).then_some(self.phase)
     }
 }
 
@@ -218,6 +222,19 @@ mod tests {
         json!({"method":"thread/goal/updated","params":{
             "threadId":thread,"turnId":null,"goal":{"threadId":thread,"status":kind}
         }})
+    }
+
+    #[test]
+    fn registration_cannot_rebind_after_an_early_thread_change() {
+        let first = Uuid::new_v4();
+        let replacement = Uuid::new_v4();
+        let mut registration = Registration::default();
+        registration.record(&status(first, "active"));
+        assert!(registration.matches(first));
+        assert!(!registration.matches(replacement));
+        registration.record(&status(replacement, "idle"));
+        assert!(!registration.matches(first));
+        assert!(!registration.matches(replacement));
     }
 
     #[test]

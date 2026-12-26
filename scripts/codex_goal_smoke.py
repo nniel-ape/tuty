@@ -15,6 +15,22 @@ from codex_status_smoke import Model
 from smoke import AppProcess, BIN, Window, Wire, until
 
 
+class MailModel(Model):
+    def respond(self, raw):
+        # Hold one request beyond the RPC deadline, then capture the very
+        # next model input before allowing the same turn to finish.
+        if b"fixture second turn" in raw and not self.server.steered.is_set():
+            if not self.server.started.is_set():
+                self.server.started.set()
+                assert self.server.advance.wait(self.server.hold_seconds + 15)
+                plan = [dict(step="Wait for mail", status="in_progress")]
+                return dict(type="function_call", call_id="step",
+                            name="update_plan", arguments=json.dumps(dict(plan=plan)))
+            self.server.context = json.loads(raw)["input"]
+            self.server.steered.set()
+        return super().respond(raw)
+
+
 def run(root, model, artifacts):
     codex = shutil.which("codex")
     assert codex
@@ -37,6 +53,7 @@ base_url = "http://127.0.0.1:{model.server_port}/v1"
 wire_api = "responses"
 request_max_retries = 0
 stream_max_retries = 0
+stream_idle_timeout_ms = 370000
 ''')
     env = dict(PATH=os.environ["PATH"], HOME=str(root), CODEX_HOME=str(home),
                SHELL="/bin/zsh", LANG="en_US.UTF-8", GIT_ALLOW_PROTOCOL="file")
@@ -78,8 +95,14 @@ os.execv({codex!r}, [{codex!r}, *sys.argv[1:]])
                 raise AssertionError(f"expected {state}, got {agent().get('state')}") from None
 
         def mail(body):
-            subprocess.run([BIN / "tuty", "--socket", control, "msg", "send", "--to", sid, body],
-                           env=env, check=True, timeout=6, stdout=subprocess.DEVNULL)
+            return json.loads(subprocess.check_output(
+                [BIN / "tuty", "--socket", control, "--json", "msg", "send", "--to", sid, body],
+                env=env, timeout=6))["id"]
+
+        def inbox():
+            return json.loads(subprocess.check_output(
+                [BIN / "tuty", "--socket", control, "--json", "msg", "read", "--as", sid],
+                env=env, timeout=6))["messages"]
 
         # Queue before waiting for the TUI to initialize. The mailbox listener
         # must deliver this prompt even while the status observer starts up.
@@ -130,6 +153,39 @@ os.execv({codex!r}, [{codex!r}, *sys.argv[1:]])
             until(lambda: sidebar("Working"))
             capture("working")
             assert first < done < quiet < second
+            assert model.started.wait(5)
+
+            def current():
+                return call("thread/turns/list", threadId=thread, limit=1, itemsView="notLoaded")["data"][0]
+
+            active = current()["id"]
+            reports = [mail(f"fixture active mail {name}") for name in ("A", "B")]
+            assert not model.steered.wait(model.hold_seconds)
+            assert [letter["id"] for letter in inbox()] == reports
+            assert not call("thread/queue/list", threadId=thread)["data"]
+            model.advance.set()
+            assert model.steered.wait(8), "missing next model request"
+            turn = current()
+            assert turn["id"] == active and turn["status"] == "inProgress"
+            received = [x for x in model.context if x.get("role") == "user" and "fixture active mail" in str(x)]
+            assert len(received) == 2 and all(letter in str(item) for letter, item in zip(reports, received))
+            until(lambda: not inbox())
+            assert not call("thread/queue/list", threadId=thread)["data"]
+            print(f"Both reports arrived in order before completion after {model.hold_seconds}s hold",
+                  active, reports, flush=True)
+
+            # An earlier submission may remain queued after the thread
+            # becomes steerable again. Later mail must stay behind it.
+            earlier = call("thread/queue/add", threadId=thread, clientUserMessageId="earlier",
+                           input=[dict(type="text", text="fixture queued first")])["queuedSubmission"]
+            later = mail("fixture queued second")
+            until(lambda: not inbox())
+            queue = call("thread/queue/list", threadId=thread)["data"]
+            assert [item["clientUserMessageId"] for item in queue] == [earlier["clientUserMessageId"], later]
+            assert current()["id"] == active
+            for item in queue:
+                assert call("thread/queue/delete", threadId=thread, queuedSubmissionId=item["id"])["deleted"]
+            print("Later mail stayed behind the queued letter on the same active turn", flush=True)
             call("thread/goal/clear", threadId=thread)
             model.release.set()
             finished = expect("completed")
@@ -145,18 +201,22 @@ os.execv({codex!r}, [{codex!r}, *sys.argv[1:]])
             capture("waiting")
             assert agent()["reason"] == "permission"
             assert second < finished < quiet_again < third < waiting
+            blocked = mail("fixture blocked mail")
+            until(lambda: not inbox())
+            queued, = call("thread/queue/list", threadId=thread)["data"]
+            assert queued["clientUserMessageId"] == blocked
+            assert call("thread/queue/delete", threadId=thread, queuedSubmissionId=queued["id"])["deleted"]
             call("thread/goal/clear", threadId=thread)
             assert call("thread/loaded/list")["data"] == [thread]
             assert expect("waiting") == waiting
             call("turn/interrupt", threadId=thread, turnId=turn["turn"]["id"])
             assert expect("idle") > waiting
             assert call("thread/loaded/list")["data"] == [thread]
-            assert not json.loads(subprocess.check_output(
-                [BIN / "tuty", "--socket", control, "--json", "msg", "read", "--as", sid],
-                env=env, timeout=6))["messages"]
+            assert not inbox()
             print("Managed Codex queued mail, completion, goal active, working, approval and liveness passed")
     finally:
         model.release.set()
+        model.advance.set()
         if window:
             window.disconnect()
         if wire:
@@ -167,9 +227,14 @@ os.execv({codex!r}, [{codex!r}, *sys.argv[1:]])
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--artifacts", type=Path, help="Existing private directory for fixture screenshots")
+    parser.add_argument("--long-turn", action="store_true", help="Hold the model past five minutes")
     args = parser.parse_args()
-    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as model, tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+    with ThreadingHTTPServer(("127.0.0.1", 0), MailModel) as model, tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         model.release = threading.Event()
+        model.hold_seconds = 305 if args.long_turn else 11
+        model.started = threading.Event()
+        model.advance = threading.Event()
+        model.steered = threading.Event()
         threading.Thread(target=model.serve_forever, daemon=True).start()
         try:
             run(Path(tmp).resolve(), model, args.artifacts)

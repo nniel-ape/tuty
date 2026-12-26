@@ -100,7 +100,7 @@ pub(super) fn run(operation: Operation, socket: &Path) -> Result<()> {
             endpoint,
             thread,
             peer,
-        } => runtime.block_on(codex::deliver(&endpoint, thread, peer)),
+        } => codex::listen(socket, &endpoint, thread, peer),
         Operation::MailTool { session, peer } => mail_tool::serve(socket, session, peer),
         Operation::Claude(args) => external::run("claude", args, socket),
         Operation::Opencode(args) => external::run("opencode", args, socket),

@@ -1,4 +1,5 @@
 mod listener;
+pub(crate) use listener::run_native;
 
 use super::{environment_id, output_json, session_id};
 use anyhow::{Context, Result, bail};

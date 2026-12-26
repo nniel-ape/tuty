@@ -19,7 +19,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tuty_client::Client;
-use tuty_protocol::{Message, Request, Response, SessionId};
+use tuty_protocol::{Message, MessageId, Request, Response, SessionId};
 
 type Disconnect = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
 
@@ -67,6 +67,60 @@ pub(super) fn run(
     once: bool,
     timeout: Duration,
 ) -> Result<()> {
+    let (program, args) = handler
+        .split_first()
+        .context("missing adapter executable")?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env("TUTY_SOCKET", std::path::absolute(socket)?)
+        .process_group(0)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    let session = id.to_string();
+    if std::env::var_os("TUTY_SESSION_ID").as_deref() != Some(session.as_ref()) {
+        command
+            .env_remove("TUTY_WORKSPACE_ID")
+            .env_remove("TUTY_SURFACE_ID");
+    }
+    command.env("TUTY_SESSION_ID", session);
+
+    run_with(client, socket, id, once, async |batch, stopping| {
+        let Some(message) = batch.first() else {
+            return Ok(None);
+        };
+        let accepted = handoff(&mut command, message, timeout, stopping.wait())
+            .await
+            .with_context(|| format!("adapter did not accept message {}", message.id))?;
+        Ok(accepted.then_some(message.id))
+    })
+}
+
+// A native adapter can submit more than one letter before it has a receipt.
+// Keep the exclusive claim, restart handling and acknowledgement in one place.
+pub(crate) fn run_native(
+    socket: &Path,
+    id: SessionId,
+    mut poll: impl AsyncFnMut(&[Message]) -> Result<Option<MessageId>>,
+) -> Result<()> {
+    let mut client = Client::connect(socket)?;
+    run_with(&mut client, socket, id, false, async |batch, stopping| {
+        tokio::select! {
+            biased;
+            _ = stopping.wait() => Ok(None),
+            received = poll(batch) => received,
+        }
+    })
+}
+
+fn run_with(
+    client: &mut Client,
+    socket: &Path,
+    id: SessionId,
+    once: bool,
+    handler: impl AsyncFnMut(&[Message], &StopState) -> Result<Option<MessageId>>,
+) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -101,7 +155,7 @@ pub(super) fn run(
                 let _ = disconnect();
             }
         });
-        let result = listen(client, socket, id, handler, once, timeout, &stopping).await;
+        let result = listen(client, socket, id, handler, once, &stopping).await;
         signals.abort();
         if *stopping.requested.borrow() {
             Ok(())
@@ -115,33 +169,13 @@ async fn listen(
     client: &mut Client,
     socket: &Path,
     id: SessionId,
-    handler: &[OsString],
+    mut handler: impl AsyncFnMut(&[Message], &StopState) -> Result<Option<MessageId>>,
     once: bool,
-    handler_timeout: Duration,
     stopping: &StopState,
 ) -> Result<()> {
     if let Err(error) = claim(client, id, stopping) {
         reconnect(client, socket, id, stopping, error).await?;
     }
-    let (program, args) = handler
-        .split_first()
-        .context("missing adapter executable")?;
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .env("TUTY_SOCKET", std::path::absolute(socket)?)
-        .process_group(0)
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null());
-    let session = id.to_string();
-    if std::env::var_os("TUTY_SESSION_ID").as_deref() != Some(session.as_ref()) {
-        command
-            .env_remove("TUTY_WORKSPACE_ID")
-            .env_remove("TUTY_SURFACE_ID");
-    }
-    command.env("TUTY_SESSION_ID", session);
-
     let mut accepted_id = None;
     loop {
         let batch = match stopping.request(
@@ -158,37 +192,35 @@ async fn listen(
                 continue;
             }
         };
-        // A lost acknowledgement may have succeeded. Only acknowledge again if
-        // the same letter is still at the head of this service's FIFO.
+        // A lost acknowledgement may have succeeded. Retry it only for the
+        // same message still present on the same workspace service.
         let pending = accepted_id.take();
-        let already_delivered = pending.is_some_and(|key| {
-            batch
-                .messages
-                .first()
-                .is_some_and(|m| key == (client.server, m.id))
+        let retry = pending.and_then(|(server, letter)| {
+            (server == client.server && batch.messages.iter().any(|m| m.id == letter))
+                .then_some(letter)
         });
-        if once && pending.is_some() && !already_delivered {
+        if once && pending.is_some() && retry.is_none() {
             return Ok(());
         }
-        let Some(message) = batch.messages.first() else {
+        if *stopping.requested.borrow() {
+            return Ok(());
+        }
+        let receipt = match retry {
+            Some(letter) => Some(letter),
+            None => handler(&batch.messages, stopping).await?,
+        };
+        let Some(letter) = receipt else {
             tokio::select! {
                 _ = stopping.wait() => return Ok(()),
                 _ = sleep(Duration::from_millis(100)) => continue,
             }
         };
-        if *stopping.requested.borrow() {
-            return Ok(());
-        }
-        if !already_delivered {
-            let accepted = handoff(&mut command, message, handler_timeout, stopping.wait())
-                .await
-                .with_context(|| format!("adapter did not accept message {}", message.id))?;
-            if !accepted {
-                return Ok(());
-            }
-        }
-        if let Err(error) = acknowledge(client, id, message.id, stopping) {
-            accepted_id = Some((client.server, message.id));
+        ensure!(
+            batch.messages.iter().any(|m| m.id == letter),
+            "unexpected mailbox receipt"
+        );
+        if let Err(error) = acknowledge(client, id, letter, stopping) {
+            accepted_id = Some((client.server, letter));
             reconnect(client, socket, id, stopping, error).await?;
             continue;
         }
@@ -201,7 +233,7 @@ async fn listen(
 fn acknowledge(
     client: &mut Client,
     id: SessionId,
-    message: tuty_protocol::MessageId,
+    message: MessageId,
     stopping: &StopState,
 ) -> Result<()> {
     let Response::AcknowledgedMessages(acked) = stopping

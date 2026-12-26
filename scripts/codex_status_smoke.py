@@ -17,18 +17,11 @@ from smoke import AppProcess, BIN, Wire, until
 class Model(BaseHTTPRequestHandler):
     def do_POST(self):
         raw = self.rfile.read(int(self.headers["content-length"]))
-        self.server.release.wait(10)
         events = [
             ("response.created", dict(response=dict(id="resp_1"))),
-            ("response.output_item.done", dict(item=dict(type="message", role="assistant", id="msg_1",
-                                                        content=[dict(type="output_text", text="Done")]))),
+            ("response.output_item.done", dict(item=self.respond(raw))),
             ("response.completed", dict(response=dict(id="resp_1"))),
         ]
-        if b"permission-probe" in raw and any(t.get("name") == "exec_command" for t in json.loads(raw).get("tools", [])):
-            args = dict(cmd="printf test", sandbox_permissions="require_escalated",
-                        justification="Local fixture. Reject this test request.")
-            events[1] = ("response.output_item.done", dict(item=dict(
-                type="function_call", call_id="test", name="exec_command", arguments=json.dumps(args))))
         payload = "".join(f"event: {event}\ndata: {json.dumps(dict(type=event, **data))}\n\n"
                           for event, data in events).encode()
         self.send_response(200)
@@ -36,6 +29,14 @@ class Model(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    def respond(self, raw):
+        self.server.release.wait(10)
+        if b"permission-probe" in raw and any(t.get("name") == "exec_command" for t in json.loads(raw).get("tools", [])):
+            args = dict(cmd="printf test", sandbox_permissions="require_escalated",
+                        justification="Local fixture. Reject this test request.")
+            return dict(type="function_call", call_id="test", name="exec_command", arguments=json.dumps(args))
+        return dict(type="message", role="assistant", id="msg_1", content=[dict(type="output_text", text="Done")])
 
     def log_message(self, *args):
         pass

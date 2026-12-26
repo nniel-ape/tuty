@@ -1,7 +1,9 @@
 //! Connect the Tuty inbox to the first thread of a private, local Codex app server.
+mod delivery;
 mod status;
 use super::Options;
 use anyhow::{Context, Result, bail, ensure};
+pub(super) use delivery::listen;
 use futures_util::{SinkExt, StreamExt};
 use nix::{
     sys::signal::{Signal, kill, killpg},
@@ -10,7 +12,7 @@ use nix::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io::{Read, Write},
+    io::Write,
     os::{
         fd::{AsFd, OwnedFd},
         unix::{fs::PermissionsExt, net::UnixStream as LocalSocket},
@@ -28,7 +30,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message as Frame};
-use tuty_protocol::{Message, SessionId};
+use tuty_protocol::SessionId;
 use uuid::Uuid;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -269,12 +271,20 @@ async fn serve_inbox(
         status = server.wait() => bail!("Codex app server stopped before registering mail: {}", status?),
         thread = rpc.first_thread() => thread?,
     };
+    let Some(thread) = thread else {
+        // The TUI may already be doing other work. Leave it running without mail.
+        drop(rpc);
+        eprintln!("Tuty mailbox disabled because the initial Codex thread is ambiguous.");
+        return tokio::select! {
+            _ = stopping.as_mut() => Ok(()),
+            status = server.wait() => bail!("Codex app server stopped: {}", status?),
+        };
+    };
     let tuty = std::env::current_exe()?;
     let mut listener = Command::new(&tuty)
         .arg("--socket")
         .arg(tuty_socket)
-        .args(["msg", "listen", "--as", &inbox.to_string(), "--"])
-        .arg(&tuty)
+        .env("TUTY_SESSION_ID", inbox.to_string())
         .args(["agent", "codex-inbox", "--endpoint"])
         .arg(endpoint)
         .args(["--thread", &thread.to_string()])
@@ -335,49 +345,16 @@ async fn stop(child: &mut Child, group: bool) {
     }
 }
 
-pub(super) async fn deliver(endpoint: &Path, thread: Uuid, peer: Option<SessionId>) -> Result<()> {
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .take((tuty_protocol::MAX_INPUT * 6 + 1024) as u64)
-        .read_to_end(&mut bytes)?;
-    let message: Message = serde_json::from_slice(&bytes).context("read a Tuty mailbox message")?;
-    ensure!(
-        super::super::session_id(None)? == message.to,
-        "mail belongs to another Tuty session"
-    );
-    let prompt = match message.from {
-        Some(sender) if Some(sender) == peer => format!("Peer: {}", message.body),
-        Some(sender) => format!(
-            "{}\n\n[Tuty mail {} from session {}. To reply, use the `tuty_mail` tool `send` with `to` set to {}.]",
-            message.body, message.id, sender, sender
-        ),
-        None => format!(
-            "{}\n\n[Tuty mail {} from outside a terminal session.]",
-            message.body, message.id
-        ),
-    };
-    timeout(RPC_TIMEOUT, async {
-        let mut rpc = Rpc::connect(endpoint).await?;
-        let reply = rpc
-            .call(
-                "thread/queue/add",
-                json!({
-                    "threadId": thread,
-                    "clientUserMessageId": message.id,
-                    "input": [{"type": "text", "text": prompt}],
-                }),
-            )
-            .await?;
-        ensure!(
-            reply["queuedSubmission"]["clientUserMessageId"].as_str()
-                == Some(&message.id.to_string()),
-            "Codex did not confirm the requested mailbox message"
-        );
-        Ok(())
-    })
-    .await
-    .context("queueing a message in Codex timed out")?
+#[derive(Debug)]
+struct RpcError(Value);
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0["message"].as_str().unwrap_or("unknown error"))
+    }
 }
+
+impl std::error::Error for RpcError {}
 
 struct Rpc {
     socket: WebSocketStream<UnixStream>,
@@ -433,22 +410,22 @@ impl Rpc {
         Ok(rpc)
     }
 
-    async fn first_thread(&mut self) -> Result<Uuid> {
+    async fn first_thread(&mut self) -> Result<Option<Uuid>> {
         #[derive(Deserialize)]
         struct Loaded {
             data: Vec<Uuid>,
+            #[serde(rename = "nextCursor")]
+            next_cursor: Option<String>,
         }
         loop {
             let reply = timeout(RPC_TIMEOUT, self.call("thread/loaded/list", json!({})))
                 .await
                 .context("reading loaded Codex threads timed out")??;
             let loaded: Loaded = serde_json::from_value(reply)?;
-            match loaded.data.as_slice() {
-                [thread] => return Ok(*thread),
-                [] => sleep(Duration::from_millis(100)).await,
-                _ => bail!(
-                    "the private Codex app server loaded more than one thread before mailbox registration"
-                ),
+            match (loaded.data.as_slice(), loaded.next_cursor) {
+                ([thread], None) if self.registration.matches(*thread) => return Ok(Some(*thread)),
+                ([], None) => sleep(Duration::from_millis(100)).await,
+                _ => return Ok(None),
             }
         }
     }
@@ -470,10 +447,12 @@ impl Rpc {
                 continue;
             }
             if let Some(error) = reply.get("error") {
-                bail!(
-                    "Codex {method} failed: {}",
-                    error["message"].as_str().unwrap_or("unknown error")
+                ensure!(
+                    reply.get("result").is_none(),
+                    "ambiguous Codex RPC response"
                 );
+                return Err(RpcError(error.clone()))
+                    .with_context(|| format!("Codex {method} failed"));
             }
             return reply
                 .get("result")
