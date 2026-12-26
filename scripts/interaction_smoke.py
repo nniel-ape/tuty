@@ -423,6 +423,15 @@ def main():
         assert "Working" in ui.by_id("agent-"+left)[0]["label"]
         assert "Completed" in ui.by_id("agent-"+right)[0]["label"]
         ui.shot("agent-split")
+        ui.command("key cmd-,")
+        until(lambda: ui.by_id("Agents"))
+        ui.click("Agents")
+        ui.command("scroll 600 400 0 -500 line")
+        ui.frame()
+        ui.click("placement-After")
+        ui.escape()
+        until(lambda: ui.ready(right))
+        ui.shot("agent-after")
         ui.click("agent-"+left)
         until(lambda: ui.ready(left))
         ui.click("agent-"+right)

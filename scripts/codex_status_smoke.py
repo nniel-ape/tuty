@@ -99,21 +99,35 @@ stream_max_retries = 0
             until(lambda: text in cli("text", first).stdout)
             cli("type", "", "--id", first, "--enter", check=True)
 
+        def restart():
+            nonlocal wire, server
+            wire.close()
+            server.kill()
+            server.wait(timeout=8)
+            server = AppProcess(control, env=env)
+            wire = Wire(control)
+
         submit("hello")
         until(lambda: state(first) == "working")
         assert state(second) == "idle"
         assert "not available" in current(str(uuid.uuid4())).stderr
+        restart()
+        until(lambda: state(first) == "working")
         model.release.set()
         until(lambda: state(first) == "completed")
         thread = until(lambda: next((p.stem[-36:] for p in ch.rglob("rollout-*.jsonl")), None))
         until(lambda: current(thread).stdout.strip() == first)
-        wire.close()
-        server.kill()
-        server.wait(timeout=8)
-        server = AppProcess(control, env=env)
-        wire = Wire(control)
+        restart()
         until(lambda: state(first) == "completed")
         assert current(thread).stdout.strip() == first
+        done = wire.request("tree", {"revision": None})["value"]["activity"][first]["agent"]
+        wire.request("activity", dict(id=first, update=dict(kind="agent_status",
+                     expected=done, agent=dict(done, state="idle"))))
+        until(lambda: state(first) == "idle")
+        restart()
+        until(lambda: state(first) == "idle")
+        submit("again")
+        until(lambda: state(first) == "completed")
         other = launch("resume", thread)
         until(lambda: state(other) == "idle")
         until(lambda: "multiple terminals" in current(thread).stderr)
@@ -134,6 +148,8 @@ stream_max_retries = 0
         until(lambda: "permission-probe" in cli("text", second).stdout)
         cli("type", "", "--id", second, "--enter", check=True)
         until(lambda: state(second) == "waiting")
+        restart()
+        until(lambda: state(second) == "waiting" and state(embedded) == "idle")
         assert state(embedded) == "idle"
         cli("type", "\x1b", "--id", second, check=True)
         until(lambda: state(second) == "idle")
