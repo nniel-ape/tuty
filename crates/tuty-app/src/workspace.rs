@@ -188,6 +188,7 @@ pub(super) struct WorkspaceView {
     visited_workspaces: HashSet<WorkspaceId>,
     pending_fold: Option<Task<()>>,
     panes: HashMap<SurfaceId, Pane>,
+    undo: close::UndoNotice,
     titles: HashMap<SessionId, String>,
     _titles: Option<Task<()>>,
     bar: bar::Bar,
@@ -338,6 +339,7 @@ impl WorkspaceView {
             visited_workspaces: HashSet::new(),
             pending_fold: None,
             panes: HashMap::new(),
+            undo: Default::default(),
             titles: HashMap::new(),
             _titles: titles,
             bar: bar::Bar::default(),
@@ -548,6 +550,7 @@ impl WorkspaceView {
                 .active_workspace()
                 .filter(|workspace| !self.fullscreen.contains_key(&workspace.id))
                 .and_then(Workspace::visible_tab);
+            self.sync_undo_notice(&layout, cx);
             self.update_extensions(&layout, &update.closed_here, window, cx);
             self.sync_scratch(&layout, window, cx);
             self.panes.retain(|id, pane| {
@@ -1767,6 +1770,7 @@ impl Render for WorkspaceView {
                         ),
                 )
                 .children(self.scratch_panel(window, cx))
+                .children(self.undo_notice(cx))
                 // Block the old PTY, leaving the sidebar available for the
                 // second click of a double-click on a previously inactive tab.
                 .children(self.navigation.as_ref().map(|pending| {

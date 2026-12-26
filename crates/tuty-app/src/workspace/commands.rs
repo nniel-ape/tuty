@@ -675,10 +675,11 @@ impl WorkspaceView {
                 return;
             }
             ReopenClosedTab => {
-                // Resolve expiry in the service. A cached undo ID can expire between
-                // the last rendered frame and a key press.
+                // Never downgrade an advertised live undo to a new shell in transit.
                 if let Some(layout) = &self.layout {
-                    if let Some(id) = layout.recent_tab {
+                    if let Some(close) = &layout.undoable_close {
+                        self.navigate(Request::UndoClose { id: close.id }, window, cx);
+                    } else if let Some(id) = layout.recent_tab {
                         self.navigate(
                             Request::OpenRecent {
                                 target: Some(id.to_string()),
@@ -686,8 +687,6 @@ impl WorkspaceView {
                             window,
                             cx,
                         );
-                    } else if let Some(id) = layout.undoable_close {
-                        self.navigate(Request::UndoClose { id }, window, cx);
                     }
                 }
                 return;

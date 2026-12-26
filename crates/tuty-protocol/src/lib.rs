@@ -50,10 +50,11 @@ pub use automation::{
     UserCommand,
 };
 pub use workspace::{
-    AuxiliaryKey, AuxiliaryTerminal, CloseTarget, Extension, Launch, LaunchInfo, Layout,
-    LayoutAction, Navigate, NewTab, NewTabPlacement, Order, Pane, Placement, RecentId, RecentItem,
-    RecentKind, SidebarReveal, SplitAxis, SplitMode, SurfaceId, SurfaceInfo, SurfaceTarget, Tab,
-    TabControl, TabId, TabMove, Tree, UndoId, Workspace, WorkspaceClose, WorkspaceId,
+    AuxiliaryKey, AuxiliaryTerminal, CLOSE_GRACE, CloseTarget, Extension, Launch, LaunchInfo,
+    Layout, LayoutAction, Navigate, NewTab, NewTabPlacement, Order, Pane, Placement, RecentId,
+    RecentItem, RecentKind, SidebarReveal, SplitAxis, SplitMode, SurfaceId, SurfaceInfo,
+    SurfaceTarget, Tab, TabControl, TabId, TabMove, Tree, UndoId, UndoableClose, Workspace,
+    WorkspaceClose, WorkspaceId,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

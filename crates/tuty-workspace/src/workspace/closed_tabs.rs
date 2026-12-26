@@ -4,14 +4,13 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tuty_protocol::{
-    AuxiliaryKey, AuxiliaryTerminal, EventTarget, LayoutAction, RecentId, RecentItem, RecentKind,
-    SessionId, SurfaceId, Tab, TabId, UndoId, Workspace, WorkspaceId,
+    AuxiliaryKey, AuxiliaryTerminal, CLOSE_GRACE, EventTarget, LayoutAction, RecentId, RecentItem,
+    RecentKind, SessionId, SurfaceId, Tab, TabId, UndoId, UndoableClose, Workspace, WorkspaceId,
 };
 
-const CLOSE_GRACE: Duration = Duration::from_secs(10);
 const RECENT_LIMIT: usize = 20;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -98,13 +97,26 @@ impl Store {
 }
 
 impl Model {
-    pub(super) fn latest_undoable_close(&self) -> Option<UndoId> {
+    pub(super) fn latest_undoable_close(&self) -> Option<UndoableClose> {
         let now = SystemTime::now();
         self.undoable_closes
             .iter()
             .filter(|(_, close)| close.expires > now)
             .max_by_key(|(_, close)| close.expires)
-            .map(|(&id, _)| id)
+            .and_then(|(&id, close)| {
+                let tab = close
+                    .tabs
+                    .iter()
+                    .find(|saved| Some(saved.tab.id) == close.preferred_tab)
+                    .or_else(|| close.tabs.first())?;
+                Some(UndoableClose {
+                    id,
+                    undo_tab: tab.tab.id,
+                    undo_title: tab.tab.name.clone(),
+                    undo_count: close.tabs.len(),
+                    undo_expires: close.expires,
+                })
+            })
     }
 
     pub(super) fn has_undoable_tabs(&self, workspace: WorkspaceId) -> bool {
@@ -483,5 +495,41 @@ fn empty_project(project: &Workspace) -> Workspace {
         tabs: Vec::new(),
         fullscreen_tools: Vec::new(),
         active_tab: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_projection_retains_the_original_deadline_and_excludes_expired_ids() {
+        let root = tempfile::tempdir().unwrap();
+        let mut model = Model::default();
+        model.create(root.path().to_owned(), None).unwrap();
+        let workspace = model.tree.active.unwrap();
+        let (surface, cwd) = model.ensure_main_tab(workspace).unwrap().unwrap();
+        model.bind(surface, SessionId::new(), cwd).unwrap();
+        let tab = model.workspace(workspace).unwrap().active_tab.unwrap();
+        let action = LayoutAction::CloseTab { workspace, tab };
+        let id = model
+            .record_closes(std::slice::from_ref(&action), true, true)
+            .unwrap()
+            .unwrap();
+        model.apply(action).unwrap();
+        let projection = |model: &Model| {
+            let bytes = serde_json::to_vec(&model.projection(None).unwrap()).unwrap();
+            serde_json::from_slice::<tuty_protocol::Layout>(&bytes).unwrap()
+        };
+        let notice = projection(&model).undoable_close.unwrap();
+        assert_eq!(
+            (notice.id, notice.undo_tab, notice.undo_count),
+            (id, tab, 1)
+        );
+        assert_eq!(notice.undo_expires, model.undoable_closes[&id].expires);
+        model.undoable_closes.get_mut(&id).unwrap().expires = UNIX_EPOCH;
+        assert!(projection(&model).undoable_close.is_none());
+        assert!(model.undo_close(id, |_| true).is_err());
+        assert!(projection(&model).recent_tab.is_some());
     }
 }

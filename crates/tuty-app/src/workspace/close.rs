@@ -1,15 +1,21 @@
 //! An explicit close can stop jobs. The server checks for activity on the
 //! original sessions, and validates the same bindings again after consent.
-use super::WorkspaceView;
+use super::{Builtin, WorkspaceView};
 use gpui_kit::{
     component::{
-        ActiveTheme, WindowExt,
+        ActiveTheme, Sizable, WindowExt,
         button::{Button, ButtonVariants},
         dialog::DialogEntrance,
     },
     *,
 };
-use tuty_protocol::{CloseTarget, Layout, Request, SessionId, SurfaceId, Tab, WorkspaceClose};
+use std::{
+    collections::HashMap,
+    time::{Duration, SystemTime},
+};
+use tuty_protocol::{
+    CLOSE_GRACE, CloseTarget, Layout, Request, SessionId, SurfaceId, Tab, UndoId, WorkspaceClose,
+};
 
 #[derive(Clone)]
 pub(crate) enum PendingClose {
@@ -198,5 +204,163 @@ impl WorkspaceView {
                 )
         });
         initial_focus.focus(window, cx);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct UndoNotice {
+    // Capture automatic titles before the old pane disappears. An older
+    // notice may become current again when a newer close is undone.
+    titles: HashMap<UndoId, (SystemTime, String)>,
+    timer: Option<Task<()>>,
+}
+
+impl WorkspaceView {
+    pub(super) fn sync_undo_notice(&mut self, layout: &Layout, cx: &mut Context<Self>) {
+        let next = layout.undoable_close.as_ref();
+        if self
+            .layout
+            .as_ref()
+            .and_then(|l| l.undoable_close.as_ref())
+            .map(|c| c.id)
+            == next.map(|c| c.id)
+        {
+            return;
+        }
+        self.undo.timer = None;
+        let Some(close) = next else {
+            self.undo.titles.clear();
+            return;
+        };
+        let now = SystemTime::now();
+        self.undo.titles.retain(|_, (expires, _)| *expires > now);
+        let expires = close.undo_expires;
+        if let Some(tab) = self.layout.as_ref().and_then(|l| {
+            l.tree
+                .workspaces
+                .iter()
+                .flat_map(|w| w.tabs())
+                .find(|tab| tab.id == close.undo_tab)
+        }) {
+            let title = self.tab_title(tab, cx);
+            self.undo.titles.insert(close.id, (expires, title));
+        }
+        self.undo.timer = Some(cx.spawn(async move |view, cx| {
+            while let Ok(remaining) = expires.duration_since(SystemTime::now()) {
+                cx.background_executor()
+                    .timer(remaining.min(Duration::from_millis(100)))
+                    .await;
+                if view.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn undo_close(&mut self, id: UndoId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(close) = self.layout.as_ref().and_then(|l| l.undoable_close.as_ref()) else {
+            return;
+        };
+        if self.navigation.is_none()
+            && self.connected
+            && close.id == id
+            && close.undo_expires > SystemTime::now()
+        {
+            Builtin::ReopenClosedTab.record(cx);
+            self.navigate(Request::UndoClose { id }, window, cx);
+        }
+    }
+
+    pub(super) fn undo_notice(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        if !self.connected
+            || self.navigation.is_some()
+            || self.palette.is_some()
+            || self.switcher.is_some()
+            || self.rename.is_some()
+            || self.menu.is_some()
+        {
+            return None;
+        }
+        let close = self.layout.as_ref()?.undoable_close.as_ref()?;
+        let remaining = close.undo_expires.duration_since(SystemTime::now()).ok()?;
+        let fraction = (remaining.as_secs_f32() / CLOSE_GRACE.as_secs_f32()).min(1.);
+        let id = close.id;
+        let title = self
+            .undo
+            .titles
+            .get(&id)
+            .map_or(&close.undo_title, |(_, title)| title);
+        let message = if close.undo_count == 1 {
+            format!("Closed “{title}”")
+        } else {
+            format!("Closed {} tabs including “{title}”", close.undo_count)
+        };
+        let command = Builtin::ReopenClosedTab;
+        let label = if self.available(command, cx) {
+            format!("Undo  {}", command.shortcut(cx))
+        } else {
+            "Undo".to_owned()
+        };
+        let theme = cx.theme();
+        Some(
+            div()
+                .absolute()
+                .top_2()
+                .right_2()
+                .max_w(relative(0.95))
+                .occlude()
+                .flex()
+                .flex_col()
+                .rounded_md()
+                .overflow_hidden()
+                .shadow_md()
+                .bg(theme.popover)
+                .text_color(theme.popover_foreground)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .pl_3()
+                        .pr_2()
+                        .py_2()
+                        .text_sm()
+                        .child(
+                            self.hint("closed-tab-notice", message.clone())
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(message.clone())
+                                .min_w_0()
+                                .truncate()
+                                .child(message),
+                        )
+                        .child(
+                            Button::new(format!("undo-close-{id}"))
+                                .small()
+                                .primary()
+                                .label(label)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.undo_close(id, window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div().w_full().h(px(3.)).bg(theme.border).child(
+                        div()
+                            .id("undo-time")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(format!(
+                                "{} seconds left to undo",
+                                remaining.as_secs_f32().ceil()
+                            ))
+                            .h_full()
+                            .w(relative(fraction))
+                            .bg(theme.primary),
+                    ),
+                ),
+        )
     }
 }

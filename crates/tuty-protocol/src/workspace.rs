@@ -203,6 +203,18 @@ impl Tab {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct UndoableClose {
+    #[serde(rename = "undoable_close")]
+    pub id: UndoId,
+    pub undo_tab: TabId,
+    pub undo_title: String,
+    pub undo_count: usize,
+    pub undo_expires: std::time::SystemTime,
+}
+
+pub const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Layout {
     pub tree: Tree,
     /// Runtime references accompany the persisted surface metadata.
@@ -214,8 +226,8 @@ pub struct Layout {
     pub activity_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_reveal: Option<SidebarReveal>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undoable_close: Option<UndoId>,
+    #[serde(flatten)]
+    pub undoable_close: Option<UndoableClose>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_close: Option<RecentId>,
     #[serde(default)]
