@@ -6,6 +6,7 @@ pub struct Reports {
     root: Option<AgentStatus>,
     dialogs: Vec<(String, AgentStatus)>,
     revision: u64,
+    acknowledged: Option<u64>,
     resume: Option<String>,
 }
 impl Reports {
@@ -17,8 +18,19 @@ impl Reports {
             .or(self.root.as_ref())
             .cloned()
             .unwrap_or_default();
+        if self.acknowledged == Some(self.revision) {
+            status.state = AgentState::Idle;
+        }
         status.revision = self.revision;
         status
+    }
+    /// Hide only the completion the user saw. Keep the raw report for deduplication.
+    pub fn acknowledge(&mut self, expected: &AgentStatus) -> AgentStatus {
+        if expected.state == AgentState::Completed && self.status() == *expected {
+            self.revision += 1;
+            self.acknowledged = Some(self.revision);
+        }
+        self.status()
     }
     pub fn take_resume(&mut self) -> Option<String> {
         self.resume.take()
@@ -98,6 +110,20 @@ impl Reports {
         }
         self.revision += 1;
     }
+}
+
+#[test]
+fn acknowledge_only_current_completion() {
+    let mut r = Reports::default();
+    let done = b"7501;state=done:app=codex";
+    r.report(done);
+    let first = r.status();
+    assert_eq!(r.acknowledge(&first).state, AgentState::Idle);
+    r.report(done);
+    assert_eq!(r.status().state, AgentState::Idle);
+    r.report(b"7501;state=working:app=codex");
+    r.report(done);
+    assert_eq!(r.acknowledge(&first).state, AgentState::Completed);
 }
 
 #[test]

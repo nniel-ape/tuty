@@ -1728,6 +1728,25 @@ impl Connection {
                     let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                     registry.current_session(&store.model, thread, session)?
                 }
+                Request::Activity { id, update: tuty_protocol::ActivityUpdate::AgentStatus { agent, expected: Some(expected) } }
+                    if expected.source == Some(tuty_protocol::AgentSource::Osc) => {
+                    if agent.state != tuty_protocol::AgentState::Idle || expected.state != tuty_protocol::AgentState::Completed {
+                        return Err(invalid("expected a completion acknowledgement"));
+                    }
+                    let session = self.session(id, false)?;
+                    let store = self.workspaces.store.clone();
+                    let registry = self.registry.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let status = session.acknowledge(expected).map_err(operation_error)?;
+                        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+                        if registry.running.contains(&id) {
+                            registry.automation.terminal_agent(id, event_target(&store.model, &session), status);
+                            registry.changes.send_replace(());
+                        }
+                        Ok(Response::Ok)
+                    }).await.map_err(internal)??
+                }
                 Request::Activity { id, update } => {
                     let session = self.session(id, false)?;
                     let store = self.workspaces.store.clone();

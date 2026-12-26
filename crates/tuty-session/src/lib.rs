@@ -48,6 +48,7 @@ enum Operation {
     Interactive(SessionId),
     Display(SessionId),
     Watch,
+    Acknowledge(tuty_protocol::AgentStatus),
     Progress(Option<tuty_protocol::Progress>),
     Preview(Option<u64>),
     Info,
@@ -67,6 +68,7 @@ enum Operation {
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    Agent(tuty_protocol::AgentStatus),
     Matches(Matches),
     Preview(Option<tuty_protocol::Preview>),
     Info(SessionInfo),
@@ -630,6 +632,18 @@ impl Session {
     ) -> Result<(tuty_protocol::ProgressSnapshot, bool), ErrorCode> {
         match self.call(Operation::Progress(value)) {
             Ok(Reply::Progress(snapshot, changed)) => Ok((snapshot, changed)),
+            Ok(Reply::Error(code)) => Err(code),
+            _ => Err(ErrorCode::SessionUnavailable),
+        }
+    }
+
+    /// Return the current native report, even when the acknowledgement was stale.
+    pub fn acknowledge(
+        &self,
+        expected: tuty_protocol::AgentStatus,
+    ) -> Result<tuty_protocol::AgentStatus, ErrorCode> {
+        match self.call(Operation::Acknowledge(expected)) {
+            Ok(Reply::Agent(status)) => Ok(status),
             Ok(Reply::Error(code)) => Err(code),
             _ => Err(ErrorCode::SessionUnavailable),
         }

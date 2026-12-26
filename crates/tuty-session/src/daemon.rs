@@ -101,6 +101,17 @@ pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
                     .screen(rev, 0)
                     .map(tuty_protocol::Preview::from_screen),
             ),
+            Operation::Acknowledge(expected) => {
+                let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.status != Status::Running {
+                    Reply::Error(ErrorCode::Exited)
+                } else {
+                    let status = state.terminal.reports().acknowledge(&expected);
+                    drop(state);
+                    session.changes.notify();
+                    Reply::Agent(status)
+                }
+            }
             Operation::Progress(value) => {
                 let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.status != Status::Running {
