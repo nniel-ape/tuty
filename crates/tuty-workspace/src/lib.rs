@@ -722,6 +722,7 @@ enum LaunchRequest {
     Duplicate(Option<SessionId>),
     Restore(SurfaceId),
     EnsureTab(tuty_protocol::WorkspaceId),
+    NewTerminalTab(tuty_protocol::WorkspaceId),
     Auxiliary(tuty_protocol::AuxiliaryKey, Option<PathBuf>),
     Split {
         session: Option<SessionId>,
@@ -1182,7 +1183,13 @@ impl Connection {
                 }
                 request => request,
             };
+            let mut expand = None;
             let (surface, cwd, program, args) = match request {
+                LaunchRequest::NewTerminalTab(workspace) => {
+                    let (surface, cwd) = next.new_terminal_tab(workspace).map_err(invalid)?;
+                    expand = Some(workspace);
+                    (surface, cwd, None, Vec::new())
+                }
                 LaunchRequest::Auxiliary(key, cwd) => {
                     let cwd = cwd
                         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
@@ -1381,6 +1388,12 @@ impl Connection {
                     return Err(invalid(error));
                 }
             };
+            // The binding must be durable before spawn, even if a failed launch
+            // leaves a recoverable helper. Only persist disclosure after success,
+            // still under the same mutation and store locks as selection.
+            let disclosure = expand
+                .map(|workspace| store.expand_workspace(workspace))
+                .transpose();
             let info = session.info();
             let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
             registry.automation.publish(
@@ -1391,6 +1404,7 @@ impl Connection {
             );
             registry.register(session);
             registry.publish_selection(previous_selection, store.model.selection());
+            disclosure.map_err(internal)?;
             Ok(Response::Launched(LaunchInfo {
                 surface,
                 session: info,
@@ -1613,6 +1627,7 @@ impl Connection {
                     self.launch(LaunchRequest::Peer { session, cwd, program, args }).await?
                 }
                 Request::LaunchTab(tab) => self.launch(LaunchRequest::Tab(tab)).await?,
+                Request::NewTerminalTab { workspace } => self.launch(LaunchRequest::NewTerminalTab(workspace)).await?,
                 Request::DuplicateTab { session } => self.launch(LaunchRequest::Duplicate(session)).await?,
                 Request::OpenAuxiliary { key, cwd } => {
                     self.launch(LaunchRequest::Auxiliary(key, cwd)).await?

@@ -1,6 +1,6 @@
 # Workspace model
 
-A window shows a collapsible tree of workspaces and their main tabs in the left sidebar. Explicitly collapsing or expanding a project saves that preference. Selecting a tab opens its workspace and focuses that tab’s active pane, including when its project is collapsed in the sidebar. Each workspace has one project root for file navigation, Git and language services. Shells can change directory independently.
+A window shows a collapsible tree of workspaces and their main tabs in the left sidebar. Explicitly collapsing or expanding a project saves that preference. Creating a terminal tab with the project’s **+** button or **New Terminal Tab** (⌘T) expands that project, saves the expansion and reveals the selected tab once the shell starts. Selecting a tab opens its workspace and focuses that tab’s active pane, including when its project is collapsed in the sidebar. Each workspace has one project root for file navigation, Git and language services. Shells can change directory independently.
 
 ```text
 Window

@@ -117,6 +117,15 @@ impl Store {
         Ok(targets)
     }
 
+    pub fn expand_workspace(&mut self, workspace: WorkspaceId) -> Result<()> {
+        if self.model.workspace(workspace)?.collapsed != Some(false) {
+            let mut next = self.model.clone();
+            next.workspace_mut(workspace)?.collapsed = Some(false);
+            self.commit(next)?;
+        }
+        Ok(())
+    }
+
     pub fn commit(&mut self, mut next: Model) -> Result<()> {
         next.tree.revision = self.model.tree.revision + 1;
         let mut file = tempfile::NamedTempFile::new_in(
@@ -1019,7 +1028,11 @@ impl Model {
         if !item.tabs.is_empty() {
             return Ok(None);
         }
-        let cwd = item.root.clone();
+        self.new_terminal_tab(workspace).map(Some)
+    }
+
+    pub fn new_terminal_tab(&mut self, workspace: WorkspaceId) -> Result<(SurfaceId, PathBuf)> {
+        let cwd = self.workspace(workspace)?.root.clone();
         let (surface, _) = self.add(
             &Launch {
                 cwd: None,
@@ -1032,7 +1045,7 @@ impl Model {
             cwd.clone(),
             false,
         )?;
-        Ok(Some((surface, cwd)))
+        Ok((surface, cwd))
     }
 
     pub fn workspace(&self, id: WorkspaceId) -> Result<&Workspace> {

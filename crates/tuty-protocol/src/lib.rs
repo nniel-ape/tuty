@@ -487,6 +487,10 @@ pub enum Request {
         args: Vec<String>,
     },
     LaunchTab(NewTab),
+    /// Create a selected shell tab and reveal it in the workspace tree on success.
+    NewTerminalTab {
+        workspace: WorkspaceId,
+    },
     DuplicateTab {
         session: Option<SessionId>,
     },

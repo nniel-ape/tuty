@@ -818,7 +818,7 @@ impl WorkspaceView {
                 };
                 return self.open_extension::<tuty_editor::Editor>(id, intent, window, cx);
             }
-            NewTab => return self.launch_in(id, Placement::Tab, window, cx),
+            NewTab => return self.navigate(Request::NewTerminalTab { workspace: id }, window, cx),
             DuplicateSession => {
                 if let Some(session) = self.duplicate_target(target) {
                     self.navigate(

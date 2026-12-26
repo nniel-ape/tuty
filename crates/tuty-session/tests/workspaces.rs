@@ -83,6 +83,63 @@ async fn serve<T: Send + 'static>(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_terminal_tab_expands_only_its_destination_after_success() {
+    let runtime = support::Runtime::new();
+    let socket = runtime.path().join("control.sock");
+    let (destination, other, surface) = serve(&socket, |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let root = socket.parent().unwrap();
+        let project = root.join("destination");
+        std::fs::create_dir(&project).unwrap();
+        let destination = workspace(&mut client, &project);
+        let other = workspace(&mut client, root);
+        for workspace in [destination, other] {
+            action(
+                &mut client,
+                LayoutAction::SetWorkspaceCollapsed {
+                    workspace,
+                    collapsed: true,
+                },
+            );
+        }
+        let request = || Request::NewTerminalTab {
+            workspace: destination,
+        };
+        std::fs::remove_dir(&project).unwrap();
+        assert!(client.request(request()).is_err());
+        let failed = tree(&mut client);
+        assert_eq!(failed.tree.active, Some(other));
+        let target = failed.tree.workspace(destination).unwrap();
+        assert_eq!(target.collapsed, Some(true));
+        assert!(target.tabs.is_empty());
+
+        std::fs::create_dir(&project).unwrap();
+        let Response::Launched(info) = client.request(request()).unwrap() else {
+            panic!("expected terminal tab");
+        };
+        action(
+            &mut client,
+            LayoutAction::ActivateWorkspace { workspace: other },
+        );
+        (destination, other, info.surface)
+    })
+    .await;
+    serve(&socket, move |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let restored = tree(&mut client);
+        assert_eq!(restored.tree.active, Some(other));
+        assert_eq!(
+            restored.tree.workspace(other).unwrap().collapsed,
+            Some(true)
+        );
+        let target = restored.tree.workspace(destination).unwrap();
+        assert_eq!(target.collapsed, Some(false));
+        assert_eq!(target.visible_tab().unwrap().focus, surface);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extension_is_unique_movable_and_never_restores_as_a_shell() {
     let runtime = support::Runtime::new();
     let socket = runtime.path().join("control.sock");

@@ -447,6 +447,7 @@ impl WorkspaceView {
                 })
             }
             Request::Launch(launch) => Some(launch.workspace),
+            Request::NewTerminalTab { workspace } => Some(*workspace),
             _ => None,
         };
         let command = Command::Request {
