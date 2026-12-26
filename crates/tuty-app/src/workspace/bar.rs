@@ -110,6 +110,19 @@ pub(super) struct TitleControl {
     pub command: Builtin,
 }
 
+impl TitleControl {
+    fn is_tool_action(&self) -> bool {
+        matches!(
+            self.command,
+            Builtin::MoveToolToTab | Builtin::MoveToolToSplit | Builtin::CloseTool
+        )
+    }
+}
+
+fn group_boundary(controls: &[TitleControl], index: usize) -> bool {
+    index > 0 && controls[index - 1].is_tool_action() != controls[index].is_tool_action()
+}
+
 fn visible_slots(length: Pixels, slot: Pixels, count: usize) -> usize {
     if length >= slot * count as f32 {
         return count;
@@ -1023,7 +1036,10 @@ impl WorkspaceView {
         } else {
             px(0.)
         };
-        let budget = (available - px(200.) - edit_space).max(px(0.));
+        let separators = (1..controls.len())
+            .filter(|&i| group_boundary(&controls, i))
+            .count();
+        let budget = (available - px(200.) - edit_space - px(5.) * separators as f32).max(px(0.));
         let slots = visible_slots(budget, px(36.), pinned.len() + controls.len());
         let system_slots = slots.min(controls.len());
         let hidden_pins = pinned.split_off(slots.saturating_sub(system_slots).min(pinned.len()));
@@ -1068,8 +1084,17 @@ impl WorkspaceView {
                     .border_l_1()
                     .border_color(cx.theme().border)
             }))
-            .children(controls.into_iter().map(|control| {
-                self.tool(control.id, control.icon, control.label, control.command, cx)
+            .children(controls.iter().enumerate().flat_map(|(i, control)| {
+                let separator = group_boundary(&controls, i).then(|| {
+                    div()
+                        .h(px(17.))
+                        .border_l_1()
+                        .border_color(cx.theme().border)
+                        .into_any_element()
+                });
+                separator.into_iter().chain([self
+                    .tool(control.id, control.icon, control.label, control.command, cx)
+                    .into_any_element()])
             }))
             .children(
                 (!hidden_pins.is_empty() || !hidden_controls.is_empty()).then(|| {
@@ -1209,16 +1234,23 @@ impl WorkspaceView {
                         (!controls.is_empty() && !items.is_empty())
                             .then(|| div().border_t_1().border_color(cx.theme().border)),
                     )
-                    .children(controls.iter().map(|control| {
+                    .children(controls.iter().enumerate().flat_map(|(i, control)| {
                         let owner = owner.clone();
                         let action = control.command;
                         let available = owner
                             .upgrade()
                             .is_some_and(|view| view.read(cx).available_at(action, origin, cx));
-                        Button::new(format!("overflow-{}", control.id))
+                        let separator = group_boundary(&controls, i).then(|| {
+                            div()
+                                .border_t_1()
+                                .border_color(cx.theme().border)
+                                .into_any_element()
+                        });
+                        let button = Button::new(format!("overflow-{}", control.id))
                             .small()
                             .ghost()
-                            .label(control.label)
+                            .icon(control.icon)
+                            .label(action.with_shortcut(control.label, cx))
                             .disabled(!available)
                             .on_click(cx.listener(move |state, _, window, cx| {
                                 state.dismiss(window, cx);
@@ -1227,7 +1259,8 @@ impl WorkspaceView {
                                         view.perform(action, window, cx);
                                     }
                                 });
-                            }))
+                            }));
+                        separator.into_iter().chain([button.into_any_element()])
                     }))
                     .into_any_element()
             })

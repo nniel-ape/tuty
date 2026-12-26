@@ -480,7 +480,7 @@ impl Editor {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Search)
-                            .tooltip("Search project  ⇧⌘F")
+                            .tooltip(super::SearchLabels::search_project(cx))
                             .on_click(cx.listener(|v, _, w, cx| v.show_picker(true, w, cx))),
                     )
                     .context_menu(self.entry_menu(self.root.clone(), true, cx)),

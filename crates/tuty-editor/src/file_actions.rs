@@ -163,7 +163,7 @@ impl Editor {
             if path != root {
                 let editor = editor.clone();
                 let target = path.clone();
-                menu = menu.item(
+                menu = menu.separator().item(
                     PopupMenuItem::new("Move to Trash")
                         .disabled(!can_change)
                         .on_click(move |_, window, cx| {

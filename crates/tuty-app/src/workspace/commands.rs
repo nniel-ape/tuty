@@ -55,6 +55,15 @@ macro_rules! commands {
                     .unwrap_or_else(|| match self { $(Self::$name => concat!($($hint)?).into()),+ })
             }
 
+            pub(super) fn with_shortcut(self, label: &str, cx: &App) -> String {
+                let shortcut = self.shortcut(cx);
+                if shortcut.is_empty() {
+                    label.to_owned()
+                } else {
+                    format!("{label}  {shortcut}")
+                }
+            }
+
             pub(super) fn override_binding(self, cx: &App) -> Option<KeyBinding> {
                 if self == Self::Settings || !settings::installed(cx) {
                     return None;
@@ -70,6 +79,10 @@ macro_rules! commands {
         }
 
         pub(crate) fn bind(cx: &mut App) {
+            cx.set_global(tuty_editor::SearchLabels {
+                find_file: |cx| Builtin::FindFile.with_shortcut(Builtin::FindFile.title(), cx),
+                search_project: |cx| Builtin::SearchProject.with_shortcut(Builtin::SearchProject.title(), cx),
+            });
             cx.bind_keys([
                 KeyBinding::new("cmd-shift-=", native::LargerFont, Some("DefaultLargerFont")),
                 KeyBinding::new("cmd-+", native::LargerFont, Some("DefaultLargerFont")),
@@ -80,7 +93,8 @@ macro_rules! commands {
                     Builtin::Settings => None,
                     Builtin::NewTab => Some("DefaultNewTab || StandaloneTerminal"),
                     // Project search shares this chord with the editor input's Replace action.
-                    Builtin::SearchProject => Some("DefaultSearchProject || DefaultSearchProject > Input"),
+                    // Group the descendant check because || binds more tightly than >.
+                    Builtin::SearchProject => Some("DefaultSearchProject || (DefaultSearchProject > Input)"),
                     _ => Some(command.default_context()),
                 };
                 cx.bind_keys([KeyBinding::new($key, native::$name, context)]);
@@ -170,8 +184,8 @@ commands! {
     NextPane => ArrowLeftRight, "Switch split pane";
     ReturnFromTool => ArrowLeft, "Return to workspace";
     MoveToolToFullscreen => Maximize, "Show tool fullscreen";
-    MoveToolToTab => SquareTerminal, "Move tool to tab";
-    MoveToolToSplit => Columns2, "Move tool to split";
+    MoveToolToTab => AppWindow, "Move tool to tab";
+    MoveToolToSplit => PanelRightOpen, "Move tool to split";
     CloseTool => X, "Close fullscreen tool";
     MoveToTab => SquareTerminal, "Move terminal to new tab";
     MoveLeft => ArrowLeft, "Move terminal to left pane";

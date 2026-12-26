@@ -3,7 +3,10 @@ use super::{Builtin, OpenPalette, Origin, WorkspaceView};
 use crate::{settings, terminal::TerminalView};
 use gpui_kit::{
     assets::IconName,
-    component::menu::{PopupMenu, PopupMenuItem as Item},
+    component::{
+        ActiveTheme,
+        menu::{PopupMenu, PopupMenuItem as Item},
+    },
     prelude::FluentBuilder,
     *,
 };
@@ -22,6 +25,26 @@ pub(super) struct OpenMenu {
     pub target: Origin,
     kind: MenuFor,
     popup: WeakEntity<PopupMenu>,
+}
+
+// The host handles rebound keys before dispatch. The popup cannot infer them
+// from GPUI's action bindings, and opening it suspends the workspace key context.
+fn window_item(label: &'static str, shortcut: String) -> Item {
+    Item::element(move |_, cx| {
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .gap_3()
+            .child(div().min_w_0().flex_1().truncate().child(label))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(shortcut.clone()),
+            )
+    })
+    .accessibility_label(label)
 }
 
 impl WorkspaceView {
@@ -108,12 +131,16 @@ impl WorkspaceView {
             let tab = view.tab_at(target);
             let item = |command: Builtin, label: &'static str| {
                 let owner = owner.clone();
-                Item::new(label)
-                    .icon(command.tab_icon(tab))
-                    .disabled(!view.available_at(command, target, cx))
-                    .when(target == view.origin(), |item| {
+                let entry = if matches!(kind, MenuFor::Window) && target == view.origin() {
+                    window_item(label, command.shortcut(cx))
+                } else {
+                    Item::new(label).when(target == view.origin(), |item| {
                         item.action(command.action())
                     })
+                };
+                entry
+                    .icon(command.tab_icon(tab))
+                    .disabled(!view.available_at(command, target, cx))
                     .on_click(move |_, w, cx| {
                         let _ =
                             owner.update(cx, |view, cx| view.perform_at(command, target, w, cx));
@@ -181,9 +208,12 @@ impl WorkspaceView {
                         },
                     ))
                     .item(
-                        Item::new("Command Palette")
-                            .icon(IconName::Command)
-                            .action(Box::new(OpenPalette)),
+                        window_item(
+                            "Command Palette",
+                            view.custom.palette_shortcut().unwrap_or_default(),
+                        )
+                        .icon(IconName::Command)
+                        .action(Box::new(OpenPalette)),
                     )
                     .item(item(Builtin::Settings, "Settings…")),
                 MenuFor::Workspace => {

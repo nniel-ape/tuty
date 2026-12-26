@@ -542,6 +542,7 @@ impl Editor {
                             },
                         ),
                     )
+                    .separator()
                     .item(
                         PopupMenuItem::new("Close Others").on_click(move |_, w, cx| {
                             let _ = others.update(cx, |view, cx| {
@@ -571,6 +572,7 @@ impl Editor {
                             });
                         }),
                     )
+                    .separator()
                     .item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
                     }))

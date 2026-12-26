@@ -674,7 +674,12 @@ impl Git {
                             let editor = menu_editor.clone();
                             let path = path.clone();
                             let absolute = absolute.clone();
-                            menu.item(PopupMenuItem::new("Open").on_click(move |_, _, cx| {
+                            let label = if matches!(file.area, Area::Commit(_)) {
+                                "Open Working File in Editor"
+                            } else {
+                                "Open in Editor"
+                            };
+                            menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
                                 let _ = editor.update(cx, |view, cx| {
                                     if let Some(index) =
                                         view.changes().iter().position(|change| *change == file)
@@ -683,6 +688,7 @@ impl Git {
                                     }
                                 });
                             }))
+                            .separator()
                             .item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
                                 if let Some(path) = absolute.clone() {
                                     cx.write_to_clipboard(ClipboardItem::new_string(path));
@@ -1332,17 +1338,37 @@ impl Git {
     fn content(&self, cx: &Context<Self>) -> Div {
         let body = div().min_h_0().min_w_0().flex().flex_1().overflow_hidden();
         if self.repo.is_none() {
-            return body.child(note(
-                if self.loading(Request::Refresh) {
-                    "Reading repository…"
-                } else {
-                    "Open a project inside a Git working tree"
-                },
-                cx,
-            ));
+            if self.loading(Request::Refresh) {
+                return body.child(note("Reading repository…", cx));
+            }
+            return body.child(
+                note("Open a workspace inside a Git working tree", cx)
+                    .flex_col()
+                    .gap_2()
+                    .text_center()
+                    .child(
+                        Button::new("git-retry")
+                            .small()
+                            .outline()
+                            .label("Refresh Repository")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.handle(Intent::Command("refresh"), window, cx)
+                            })),
+                    ),
+            );
         }
         if self.log.is_none() && self.changes().is_empty() {
-            return body.child(note("Working tree clean", cx));
+            return body.child(
+                note("Working tree clean", cx).flex_col().gap_2().child(
+                    Button::new("git-view-history")
+                        .small()
+                        .outline()
+                        .label("View Commit History")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.handle(Intent::Command("history"), window, cx)
+                        })),
+                ),
+            );
         }
         let files = self.show_files();
         body.when(files, |d| d.child(self.file_list(cx)))

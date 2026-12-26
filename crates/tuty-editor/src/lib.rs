@@ -34,6 +34,28 @@ use project::Project;
 use std::path::{Path, PathBuf};
 use tuty_extension::{Command, Event, Extension, FileLocation, Intent};
 
+/// Resolve host command labels at render time so open editors follow shortcut changes.
+pub struct SearchLabels {
+    pub find_file: fn(&App) -> String,
+    pub search_project: fn(&App) -> String,
+}
+
+impl Global for SearchLabels {}
+
+impl SearchLabels {
+    fn find_file(cx: &App) -> String {
+        cx.try_global::<Self>()
+            .map_or_else(|| "Find file".into(), |labels| (labels.find_file)(cx))
+    }
+
+    fn search_project(cx: &App) -> String {
+        cx.try_global::<Self>().map_or_else(
+            || "Search project".into(),
+            |labels| (labels.search_project)(cx),
+        )
+    }
+}
+
 fn name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
@@ -1085,7 +1107,7 @@ impl Render for Editor {
                     .ghost()
                     .small()
                     .icon(IconName::Search)
-                    .tooltip("Find file  ⌘P")
+                    .tooltip(SearchLabels::find_file(cx))
                     .on_click(cx.listener(|v, _, w, cx| v.show_picker(false, w, cx))),
             );
         let body = if let Some(Document::Media(_, view)) = self.document() {
@@ -1140,17 +1162,31 @@ impl Render for Editor {
                 .justify_center()
                 .gap_2()
                 .child(
+                    Button::new("empty-new-file")
+                        .ghost()
+                        .icon(IconName::Plus)
+                        .label("New File…")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.name_entry(
+                                file_actions::EntryAction::NewFile,
+                                view.root.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
                     Button::new("find-file")
                         .ghost()
                         .icon(IconName::FileSearch)
-                        .label("Find file    ⌘P")
+                        .label(SearchLabels::find_file(cx))
                         .on_click(cx.listener(|v, _, w, cx| v.show_picker(false, w, cx))),
                 )
                 .child(
                     Button::new("find-text")
                         .ghost()
                         .icon(IconName::Search)
-                        .label("Search project    ⇧⌘F")
+                        .label(SearchLabels::search_project(cx))
                         .on_click(cx.listener(|v, _, w, cx| v.show_picker(true, w, cx))),
                 )
         };

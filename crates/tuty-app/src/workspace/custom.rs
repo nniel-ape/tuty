@@ -19,6 +19,12 @@ impl Default for Commands {
     }
 }
 
+impl Commands {
+    pub(super) fn palette_shortcut(&self) -> Option<String> {
+        shortcut_label(&self.palette)
+    }
+}
+
 impl WorkspaceView {
     pub(crate) fn check_trusted_shortcut(&self, stroke: &Keystroke) -> Result<(), String> {
         if !self.custom.loaded {

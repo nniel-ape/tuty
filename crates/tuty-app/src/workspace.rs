@@ -1165,7 +1165,7 @@ impl WorkspaceView {
             )
             .child(
                 Button::new(id)
-                    .label(format!("{label}  {}", command.shortcut(cx)))
+                    .label(command.with_shortcut(label, cx))
                     .primary()
                     .disabled(!self.available(command, cx))
                     .on_click(
@@ -1174,7 +1174,7 @@ impl WorkspaceView {
             )
             .children((workspace.is_some()).then(|| {
                 Button::new("close-empty")
-                    .label("Close Workspace")
+                    .label(Builtin::CloseProject.with_shortcut("Close Workspace", cx))
                     .ghost()
                     .disabled(!self.available(Builtin::CloseProject, cx))
                     .on_click(cx.listener(|view, _, window, cx| {
@@ -1321,17 +1321,14 @@ impl WorkspaceView {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let enabled = self.available(action, cx);
-        let shortcut = action.shortcut(cx);
         let hint = if !enabled && !self.connected {
             "Reconnect to use this action".to_owned()
         } else if !enabled && self.active().is_none() {
             "Open a workspace first".to_owned()
         } else if !enabled && matches!(action, Builtin::SplitRight | Builtin::SplitDown) {
             "Open a terminal tab to split it".to_owned()
-        } else if shortcut.is_empty() {
-            label.to_owned()
         } else {
-            format!("{label}  {shortcut}")
+            action.with_shortcut(label, cx)
         };
         let split = self
             .active()
@@ -1581,14 +1578,14 @@ impl WorkspaceView {
                     add(
                         "tool-as-tab",
                         "Move to Tab",
-                        IconName::SquareTerminal,
+                        Builtin::MoveToolToTab.icon(),
                         Builtin::MoveToolToTab,
                     );
                     if tab.is_some_and(|tab| tab.right.is_none()) {
                         add(
                             "tool-as-split",
                             "Move to Split",
-                            IconName::Columns2,
+                            Builtin::MoveToolToSplit.icon(),
                             Builtin::MoveToolToSplit,
                         );
                     }
