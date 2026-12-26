@@ -161,13 +161,15 @@ pub(super) fn serve(
     loop {
         let mut timeout = None;
         if metadata {
-            let (snapshot, deadline) = session
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .terminal
-                .progress();
-            let info = (session.info(), snapshot);
+            let ((snapshot, deadline), agent, binding) = {
+                let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    state.terminal.progress(),
+                    state.terminal.reports().status(),
+                    state.binding,
+                )
+            };
+            let info = (session.info(), snapshot, agent, binding);
             if last_info.as_ref() != Some(&info) {
                 write_message(&mut socket, &info)?;
                 last_info = Some(info);
@@ -245,7 +247,15 @@ impl Session {
     /// reconciled against the lifetime lock and the final record.
     pub fn watch(
         self: &Arc<Self>,
-        changed: impl Fn(bool, Option<tuty_protocol::ProgressSnapshot>) + Send + 'static,
+        changed: impl Fn(
+            bool,
+            Option<(
+                tuty_protocol::ProgressSnapshot,
+                tuty_protocol::AgentStatus,
+                Option<Binding>,
+            )>,
+        ) + Send
+        + 'static,
     ) -> std::io::Result<()> {
         let weak = Arc::downgrade(self);
         std::thread::Builder::new()
@@ -272,15 +282,19 @@ impl Session {
                             {
                                 continue;
                             }
-                            let (info, progress): (SessionInfo, tuty_protocol::ProgressSnapshot) =
-                                read_message(&mut socket)?;
+                            let (info, progress, agent, binding): (
+                                SessionInfo,
+                                tuty_protocol::ProgressSnapshot,
+                                tuty_protocol::AgentStatus,
+                                Option<Binding>,
+                            ) = read_message(&mut socket)?;
                             anyhow::ensure!(info.id == session.id, "wrong session");
                             let mut cache =
                                 session.cached.lock().unwrap_or_else(|e| e.into_inner());
                             cache.info = info;
                             cache.cwd_confirmed = true;
                             drop(cache);
-                            changed(false, Some(progress));
+                            changed(false, Some((progress, agent, binding)));
                         }
                     })();
                     if result.is_ok() {

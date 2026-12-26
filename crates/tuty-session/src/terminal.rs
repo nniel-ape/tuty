@@ -21,6 +21,7 @@ use tuty_terminal::Terminal;
 
 pub(super) struct State {
     pub terminal: Terminal,
+    pub binding: Option<super::Binding>,
     pub status: Status,
     directory: PathBuf,
 }
@@ -60,10 +61,12 @@ impl Session {
         anyhow::ensure!(create.size.is_valid(), "invalid terminal dimensions");
         anyhow::ensure!(create.cwd.is_dir(), "working directory does not exist");
         target.session = Some(id);
-        let mut process = pty::Process::spawn(&create, socket, target, login_shell)?;
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let mut process = pty::Process::spawn(&create, socket, target, login_shell, &token)?;
         let pid = process.pid;
         let state = Arc::new(Mutex::new(State {
             terminal: Terminal::new(create.size),
+            binding: None,
             status: Status::Running,
             directory: create.cwd,
         }));
@@ -169,7 +172,16 @@ impl Session {
                                             directory,
                                             ..
                                         } = &mut *state;
-                                        terminal.advance_in(&output[..n], directory)
+                                        let result = terminal.advance_in(&output[..n], directory);
+                                        if let Some(raw) = terminal.reports().take_resume() {
+                                            super::registration::apply(
+                                                &mut state.binding,
+                                                &raw,
+                                                &token,
+                                                pid,
+                                            );
+                                        }
+                                        result
                                     };
                                     anyhow::ensure!(
                                         pending.len() + replies.len() <= 4 * 1024 * 1024,
@@ -190,13 +202,21 @@ impl Session {
                             outstanding.fetch_sub(accepted_cost, Ordering::AcqRel);
                             accepted_cost = 0;
                         }
-                        if exit.is_none()
-                            && target.surface.is_some()
-                            && Instant::now() >= next_directory_check
-                        {
+                        if exit.is_none() && Instant::now() >= next_directory_check {
                             next_directory_check = Instant::now() + Duration::from_millis(500);
-                            Self::sample_directory(&process, &shared);
-                            signal.notify();
+                            if target.surface.is_some() {
+                                Self::sample_directory(&process, &shared);
+                            }
+                            let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            let lost = state.binding.is_some_and(|b| !b.live());
+                            if lost {
+                                state.binding = None;
+                                state.terminal.reports().reset();
+                            }
+                            drop(state);
+                            if lost || target.surface.is_some() {
+                                signal.notify();
+                            }
                         }
                         if exit.is_none() {
                             exit = process.try_wait()?;

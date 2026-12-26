@@ -1,5 +1,5 @@
 //! VTE consumes unknown OSC commands without forwarding them to Handler.
-//! Observe only OSC 9;4 and RIS, leaving the original byte stream untouched.
+//! Observe progress, agent reports and RIS, leaving the original byte stream untouched.
 use std::time::{Duration, Instant};
 use tuty_protocol::{ClearReason, Progress, ProgressSource};
 
@@ -19,8 +19,8 @@ enum Parse {
 #[derive(Default)]
 pub(super) struct Tracker {
     state: Parse,
-    bytes: [u8; 24],
-    len: usize,
+    bytes: Vec<u8>,
+    pub agents: crate::agents::Reports,
     current: Snapshot,
     deadline: Option<Instant>,
 }
@@ -91,7 +91,8 @@ impl Tracker {
             self.state = match (&self.state, byte) {
                 (Osc, 27) => Terminator,
                 (Osc, 7) | (Terminator, b'\\') => {
-                    if let Some(value) = parse(&self.bytes[..self.len]) {
+                    self.agents.report(&self.bytes);
+                    if let Some(value) = parse(&self.bytes) {
                         self.set(
                             value,
                             ProgressSource::Osc,
@@ -103,10 +104,11 @@ impl Tracker {
                 }
                 (_, 27) => Escape,
                 (Escape | Terminator, b']') => {
-                    self.len = 0;
+                    self.bytes.clear();
                     Osc
                 }
                 (Escape | Terminator, b'c') => {
+                    self.agents.reset();
                     self.set(
                         None,
                         ProgressSource::Osc,
@@ -115,9 +117,8 @@ impl Tracker {
                     );
                     Ground
                 }
-                (Osc, b'0'..=b'9' | b';') if self.len < self.bytes.len() => {
-                    self.bytes[self.len] = byte;
-                    self.len += 1;
+                (Osc, 32..=126) if self.bytes.len() < 2048 => {
+                    self.bytes.push(byte);
                     Osc
                 }
                 _ => Ground,
@@ -128,6 +129,9 @@ impl Tracker {
 
 // Outer None means malformed or unrelated. Inner None is an explicit clear.
 fn parse(bytes: &[u8]) -> Option<Option<Progress>> {
+    if bytes.len() > 24 {
+        return None;
+    }
     let mut fields = bytes.strip_prefix(b"9;4;")?.split(|&b| b == b';');
     let state = fields.next()?;
     let percent = match fields.next() {

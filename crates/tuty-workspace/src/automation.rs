@@ -1,5 +1,5 @@
 //! A bounded journal of control events. Terminal contents stay on the text API.
-mod codex;
+
 mod config;
 mod hooks;
 pub(super) mod mailbox;
@@ -21,6 +21,9 @@ pub(super) struct Automation {
     sequence: u64,
     // Helper revision and corresponding journal sequence. The metadata
     // stream can arrive before the synchronous CLI acknowledgement.
+    pub bindings: BTreeMap<SessionId, tuty_session::Binding>,
+    native: BTreeMap<SessionId, u64>,
+    manual: BTreeMap<SessionId, tuty_protocol::AgentStatus>,
     progress: BTreeMap<SessionId, (u64, u64, tuty_protocol::ProgressSource)>,
     hooks: HookQueue,
     config: Config,
@@ -42,6 +45,9 @@ impl Automation {
         };
         Self {
             sequence: 0,
+            bindings: BTreeMap::new(),
+            native: BTreeMap::new(),
+            manual: BTreeMap::new(),
             progress: BTreeMap::new(),
             hooks: HookQueue::new(&config.hooks),
             config,
@@ -200,6 +206,9 @@ impl Automation {
     }
 
     pub fn clear_activity(&mut self, id: SessionId, target: EventTarget) {
+        self.native.remove(&id);
+        self.manual.remove(&id);
+        self.bindings.remove(&id);
         if let Some((_, _, source)) = self.progress.remove(&id)
             && self.activity.get(&id).and_then(|a| a.progress).is_some()
         {
@@ -225,71 +234,85 @@ impl Automation {
         target: EventTarget,
         update: ActivityUpdate,
     ) -> anyhow::Result<()> {
-        use tuty_protocol::{AgentEvent, AgentState, AgentStatus};
-        if let ActivityUpdate::AgentReport {
-            name,
-            owner,
-            turn,
-            event,
-        } = update
+        if let ActivityUpdate::AgentStatus {
+            agent,
+            expected: None,
+        } = &update
         {
-            let previous = self.activity.get(&id).and_then(|a| a.agent.as_ref());
-            let mut agent = AgentStatus {
-                name: Some(name),
-                owner: Some(owner),
-                turn,
-                state: AgentState::Idle,
+            let manual = tuty_protocol::AgentStatus {
+                source: Some(tuty_protocol::AgentSource::Cli),
+                state: agent.state,
+                ..Default::default()
             };
-            if let Some(old) = previous
-                && old.owner.is_some()
-                && event != AgentEvent::Start
+
+            self.manual.insert(id, manual.clone());
+            if self
+                .activity
+                .get(&id)
+                .and_then(|a| a.agent.as_ref())
+                .is_some_and(|a| a.source == Some(tuty_protocol::AgentSource::Osc))
             {
-                if old.owner != agent.owner || old.name != agent.name {
-                    return Ok(());
-                }
-                if !matches!(event, AgentEvent::Prompt | AgentEvent::End)
-                    && old.turn.is_some()
-                    && agent.turn.is_some()
-                    && old.turn != agent.turn
-                {
-                    return Ok(());
-                }
-                if agent.turn.is_none() && event != AgentEvent::Prompt {
-                    agent.turn.clone_from(&old.turn)
-                }
-                if event == AgentEvent::Tool
-                    && old.turn == agent.turn
-                    && (old.turn.is_some() || old.state == AgentState::Waiting)
-                {
-                    return Ok(());
-                }
-                if event == AgentEvent::Stop && old.state == AgentState::Idle && old.turn.is_some()
-                {
-                    return Ok(());
-                }
+                return Ok(());
             }
-            match event {
-                AgentEvent::Start | AgentEvent::Interrupt => {}
-                AgentEvent::End => agent = AgentStatus::default(),
-                AgentEvent::Prompt | AgentEvent::Tool => agent.state = AgentState::Working,
-                AgentEvent::Stop => agent.state = AgentState::Completed,
-            }
-            return self.update(
+            return self.apply(
                 id,
                 target,
                 ActivityUpdate::AgentStatus {
-                    agent,
+                    agent: manual,
                     expected: None,
                 },
+                true,
             );
         }
+        // Acknowledgements are conditional on the displayed revision. Remember
+        // a cleared CLI indicator so a later OSC clear cannot resurrect it.
+        self.apply(id, target, update, true)?;
+        if let Some(status) = self.activity.get(&id).and_then(|a| a.agent.as_ref())
+            && status.source == Some(tuty_protocol::AgentSource::Cli)
+            && status.state == tuty_protocol::AgentState::Idle
+        {
+            self.manual.insert(id, status.clone());
+        }
+        Ok(())
+    }
+
+    pub fn terminal_agent(
+        &mut self,
+        id: SessionId,
+        target: EventTarget,
+        status: tuty_protocol::AgentStatus,
+    ) {
+        if status.revision <= self.native.get(&id).copied().unwrap_or_default() {
+            return;
+        }
+        self.native.insert(id, status.revision);
+        let agent = if status.source.is_some() {
+            status
+        } else {
+            self.manual.get(&id).cloned().unwrap_or_default()
+        };
+        if let Err(error) = self.apply(
+            id,
+            target,
+            ActivityUpdate::AgentStatus {
+                agent,
+                expected: None,
+            },
+            false,
+        ) {
+            eprintln!("terminal status: {error}")
+        }
+    }
+    fn apply(
+        &mut self,
+        id: SessionId,
+        target: EventTarget,
+        update: ActivityUpdate,
+        invoke_hooks: bool,
+    ) -> anyhow::Result<()> {
         match &update {
-            ActivityUpdate::AgentReport { .. } => unreachable!("resolved report"),
             ActivityUpdate::AgentStatus { agent, expected } => {
-                for value in [&agent.name, &agent.owner, &agent.turn]
-                    .into_iter()
-                    .flatten()
-                {
+                for value in [&agent.name, &agent.reason].into_iter().flatten() {
                     anyhow::ensure!(
                         value.len() <= 128 && !value.chars().any(char::is_control),
                         "invalid agent metadata"
@@ -320,20 +343,22 @@ impl Automation {
         }
         let activity = self.activity.entry(id).or_default();
         match &update {
-            ActivityUpdate::AgentReport { .. } => unreachable!("resolved report"),
             ActivityUpdate::AgentStatus { agent, .. } => activity.agent = Some(agent.clone()),
             ActivityUpdate::Status { text } => activity.status.clone_from(text),
             ActivityUpdate::Progress { .. } => unreachable!("checked above"),
             ActivityUpdate::Notification { text } => activity.notification.clone_from(text),
         }
         self.activity_revision += 1;
-        self.publish(target, EventKind::Activity { update });
+        if invoke_hooks {
+            self.publish(target, EventKind::Activity { update });
+        } else {
+            self.record(target, EventKind::Activity { update });
+        }
         Ok(())
     }
 }
 
 pub(super) fn spawn_hooks(
-    workspaces: crate::Workspaces,
     registry: Shared,
 ) -> (
     tokio::sync::oneshot::Sender<()>,
@@ -350,9 +375,7 @@ pub(super) fn spawn_hooks(
     let (stop, signal) = tokio::sync::oneshot::channel();
     (
         stop,
-        tokio::spawn(async move {
-            tokio::select! { _=codex::observe(registry.clone(),workspaces)=>(),_=hooks::run(registry,ready,signal)=>() }
-        }),
+        tokio::spawn(async move { hooks::run(registry, ready, signal).await }),
     )
 }
 
@@ -388,47 +411,63 @@ mod paste_tests {
 }
 
 #[test]
-fn old_agent_reports_and_footer_reads_cannot_replace_the_next_turn() {
-    use tuty_protocol::{AgentEvent, AgentState};
+fn native_revision_preserves_acknowledgement_and_restores_manual_status() {
+    use tuty_protocol::{AgentSource, AgentState, AgentStatus};
     let mut service = Automation::new(None);
     let id = SessionId::new();
     let target = EventTarget {
         session: Some(id),
         ..Default::default()
     };
-    let report = |owner: &str, turn: &str, event| ActivityUpdate::AgentReport {
-        name: "Codex".into(),
-        owner: owner.into(),
-        turn: Some(turn.into()),
-        event,
+    let done = AgentStatus {
+        source: Some(AgentSource::Osc),
+        state: AgentState::Completed,
+        revision: 1,
+        ..Default::default()
     };
+    service.terminal_agent(id, target, done.clone());
     service
-        .update(id, target, report("one", "1", AgentEvent::Prompt))
-        .unwrap();
-    let first = service.activity[&id].agent.clone().unwrap();
-    service
-        .update(id, target, report("one", "2", AgentEvent::Prompt))
-        .unwrap();
-    let revision = service.activity_revision;
-    for update in [
-        report("one", "1", AgentEvent::Stop),
-        report("two", "2", AgentEvent::Interrupt),
-        ActivityUpdate::AgentStatus {
-            agent: tuty_protocol::AgentStatus {
-                state: AgentState::Waiting,
-                ..first.clone()
+        .update(
+            id,
+            target,
+            ActivityUpdate::AgentStatus {
+                agent: AgentStatus {
+                    state: AgentState::Idle,
+                    ..done.clone()
+                },
+                expected: Some(done.clone()),
             },
-            expected: Some(first),
-        },
-    ] {
-        service.update(id, target, update).unwrap();
-    }
-    assert_eq!(service.activity_revision, revision);
+        )
+        .unwrap();
+    service.terminal_agent(id, target, done.clone());
     service
-        .update(id, target, report("one", "2", AgentEvent::Stop))
+        .update(
+            id,
+            target,
+            ActivityUpdate::AgentStatus {
+                agent: AgentStatus {
+                    state: AgentState::Failed,
+                    ..Default::default()
+                },
+                expected: None,
+            },
+        )
         .unwrap();
     assert_eq!(
         service.activity[&id].agent.as_ref().unwrap().state,
-        AgentState::Completed
+        AgentState::Idle
+    );
+    service.terminal_agent(
+        id,
+        target,
+        AgentStatus {
+            revision: 2,
+            ..Default::default()
+        },
+    );
+    service.terminal_agent(id, target, done);
+    assert_eq!(
+        service.activity[&id].agent.as_ref().unwrap().state,
+        AgentState::Failed
     );
 }

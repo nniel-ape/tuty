@@ -397,16 +397,6 @@ impl WorkspaceView {
         layout.activity.get(&layout.surface(surface)?.session?)
     }
 
-    pub(crate) fn codex_connected(&self) -> bool {
-        self.layout.as_ref().is_some_and(|l| {
-            l.activity.values().any(|a| {
-                a.agent
-                    .as_ref()
-                    .is_some_and(|s| s.name.as_deref() == Some("Codex"))
-            })
-        })
-    }
-
     pub(super) fn clear_agent(
         &mut self,
         id: tuty_protocol::SessionId,
@@ -469,6 +459,10 @@ impl WorkspaceView {
                 pane_label(tab, surface),
                 agent.name.as_deref().unwrap_or("Agent")
             );
+            let hint = agent
+                .reason
+                .as_ref()
+                .map_or_else(|| hint.clone(), |reason| format!("{hint} · {reason}"));
             let session = self
                 .layout
                 .as_ref()

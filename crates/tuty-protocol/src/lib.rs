@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 pub const MAX_REQUEST_FRAME: usize = 16 * 1024 * 1024;
 // A 500 × 300 screen needs about 26 MB with JSON cell attributes.
 pub const MAX_RESPONSE_FRAME: usize = 32 * 1024 * 1024;
@@ -44,9 +44,10 @@ identifier!(MessageId);
 mod automation;
 mod workspace;
 pub use automation::{
-    Activity, ActivityUpdate, AgentEvent, AgentState, AgentStatus, ClearReason, CommandList, Event,
-    EventBatch, EventKind, EventTarget, HookInfo, HookList, HookRuntime, Message, MessageBatch,
-    MessageDelivery, MessageTarget, Progress, ProgressSnapshot, ProgressSource, UserCommand,
+    Activity, ActivityUpdate, AgentSource, AgentState, AgentStatus, ClearReason, CommandList,
+    Event, EventBatch, EventKind, EventTarget, HookInfo, HookList, HookRuntime, Message,
+    MessageBatch, MessageDelivery, MessageTarget, Progress, ProgressSnapshot, ProgressSource,
+    UserCommand,
 };
 pub use workspace::{
     AuxiliaryKey, AuxiliaryTerminal, CloseTarget, Extension, Launch, LaunchInfo, Layout,
@@ -390,6 +391,10 @@ impl Input {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "operation", content = "arguments", rename_all = "snake_case")]
 pub enum Request {
+    CurrentSession {
+        thread: Option<Uuid>,
+        session: Option<SessionId>,
+    },
     Hello {
         version: u32,
     },
@@ -554,6 +559,12 @@ pub enum Request {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "result", content = "value", rename_all = "snake_case")]
 pub enum Response {
+    CurrentSession {
+        session_id: SessionId,
+        workspace_id: Option<WorkspaceId>,
+        surface_id: Option<SurfaceId>,
+        tab_id: Option<TabId>,
+    },
     Hello {
         version: u32,
         server: Uuid,

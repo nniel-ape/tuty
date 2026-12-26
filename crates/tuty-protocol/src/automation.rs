@@ -12,12 +12,20 @@ pub enum AgentState {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSource {
+    Osc,
+    Cli,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AgentStatus {
     pub state: AgentState,
     pub name: Option<String>,
-    pub owner: Option<String>,
-    pub turn: Option<String>,
+    pub source: Option<AgentSource>,
+    pub reason: Option<String>,
+    pub revision: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -31,13 +39,6 @@ pub struct Activity {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActivityUpdate {
-    /// Lifecycle reports are resolved against the current owner before publication.
-    AgentReport {
-        name: String,
-        owner: String,
-        turn: Option<String>,
-        event: AgentEvent,
-    },
     AgentStatus {
         agent: AgentStatus,
         #[serde(default)]
@@ -118,9 +119,7 @@ impl EventKind {
             Self::HookFailed { .. } => "hook_failed",
             Self::Message { .. } => "message",
             Self::Activity { update } => match update {
-                ActivityUpdate::AgentReport { .. } | ActivityUpdate::AgentStatus { .. } => {
-                    "agent_status"
-                }
+                ActivityUpdate::AgentStatus { .. } => "agent_status",
                 ActivityUpdate::Status { .. } => "status",
                 ActivityUpdate::Progress { .. } => "progress",
                 ActivityUpdate::Notification { .. } => "notification",
@@ -217,17 +216,6 @@ impl std::fmt::Debug for MessageBatch {
             .field("remaining", &self.remaining)
             .finish()
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentEvent {
-    Start,
-    Prompt,
-    Tool,
-    Stop,
-    Interrupt,
-    End,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

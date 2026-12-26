@@ -1,7 +1,9 @@
 //! Alacritty adapter. Engine types never leave this crate.
+mod agents;
 mod input;
 mod output;
 mod progress;
+pub use agents::Reports;
 use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     grid::Dimensions,
@@ -51,6 +53,9 @@ pub struct Terminal {
     title: String,
 }
 impl Terminal {
+    pub fn reports(&mut self) -> &mut Reports {
+        &mut self.progress.agents
+    }
     pub fn new(size: Size) -> Self {
         let events = Events::default();
         let config = Config {

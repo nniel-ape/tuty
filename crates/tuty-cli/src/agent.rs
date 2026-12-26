@@ -12,8 +12,6 @@ use uuid::Uuid;
 
 #[derive(Subcommand)]
 pub(super) enum Operation {
-    #[command(hide = true)]
-    CodexStatus,
     /// Open Codex in this terminal with a Tuty mailbox and no initial prompt.
     Codex {
         #[arg(long, default_value = "codex")]
@@ -92,7 +90,6 @@ pub(super) fn run(operation: Operation, socket: &Path) -> Result<()> {
         .enable_all()
         .build()?;
     match operation {
-        Operation::CodexStatus => codex::status(socket),
         Operation::Codex { codex, options } => {
             runtime.block_on(codex::launch(&codex, socket, &options))
         }

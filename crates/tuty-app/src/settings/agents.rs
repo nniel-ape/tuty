@@ -1,8 +1,8 @@
-//! Agent display preferences and opt-in Codex hook management.
+//! Agent display preferences, native integrations and legacy hook cleanup.
 use super::*;
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::component::Icon;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{fs, io::Write, path::Path};
 use tuty_protocol::AgentState;
 
@@ -86,25 +86,13 @@ pub(super) enum Installation {
     #[default]
     Unknown,
     Missing,
-    Installed,
-    Repair,
+    Found(usize),
+    Removed,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HookAction {
     Check,
-    Install,
-    Repair,
     Remove,
-}
-impl HookAction {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Check => "Check",
-            Self::Install => "Install",
-            Self::Repair => "Repair",
-            Self::Remove => "Remove",
-        }
-    }
 }
 const EVENTS: [&str; 8] = [
     "SessionStart",
@@ -128,15 +116,14 @@ impl Drop for HookLock {
     }
 }
 
-fn configure(path: &Path, bin: &Path, action: HookAction) -> Result<Installation> {
+fn configure(path: &Path, action: HookAction) -> Result<Installation> {
     use Installation::*;
-    let write = action != HookAction::Check;
-    if !path.exists() && !write {
+    let write = action == HookAction::Remove;
+    if !path.try_exists()? {
         return Ok(Missing);
     }
     let parent = path.parent().context("missing Codex home")?;
     let _lock = if write {
-        fs::create_dir_all(parent)?;
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -155,63 +142,55 @@ fn configure(path: &Path, bin: &Path, action: HookAction) -> Result<Installation
     };
     let mut doc: Value = match &original {
         Some(bytes) => serde_json::from_slice(bytes).context("Invalid hooks.json")?,
-        None => json!({}),
+        None => return Ok(Missing),
     };
-    let hooks = doc
+    let Some(hooks) = doc
         .as_object_mut()
         .context("Expected a JSON object")?
-        .entry("hooks")
-        .or_insert(json!({}))
-        .as_object_mut()
-        .context("Invalid hooks section")?;
-    let quoted = bin
-        .to_str()
-        .context("Invalid CLI path")?
-        .replace('\'', "'\"'\"'");
-    let command = format!("{PREFIX}'{quoted}'{SUFFIX}");
-    let entry = json!({"hooks":[{"type":"command","command":command,"timeout":2}]});
-    let mut found = 0;
-    let mut exact = 0;
+        .get_mut("hooks")
+    else {
+        return Ok(Missing);
+    };
+    let hooks = hooks.as_object_mut().context("Invalid hooks section")?;
+    let mut count = 0;
     for event in EVENTS {
-        let groups = hooks
-            .entry(event)
-            .or_insert(json!([]))
-            .as_array_mut()
-            .context("Invalid hook event")?;
-        let mut matched = false;
-        groups.retain(|group| {
-            let owned = group["hooks"].as_array().is_some_and(|handlers| {
-                handlers.len() == 1
-                    && handlers[0]["command"]
+        let Some(groups) = hooks.get_mut(event) else {
+            continue;
+        };
+        let groups = groups.as_array_mut().context("Invalid hook event")?;
+        let before = count;
+        groups.retain_mut(|group| {
+            let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let original_len = handlers.len();
+            handlers.retain(|h| {
+                let owned = h["type"] == "command"
+                    && h["command"]
                         .as_str()
-                        .is_some_and(|s| s.starts_with(PREFIX) && s.ends_with(SUFFIX))
+                        .and_then(|s| {
+                            s.strip_prefix(PREFIX)?
+                                .strip_suffix(SUFFIX)?
+                                .strip_prefix('\'')?
+                                .strip_suffix('\'')
+                        })
+                        .is_some_and(|path| {
+                            path.starts_with('/') && !path.replace("'\"'\"'", "").contains('\'')
+                        });
+                count += usize::from(owned);
+                !owned
             });
-            if owned {
-                found += 1;
-                matched |= group == &entry;
-            }
-            !owned
+            handlers.len() == original_len || !handlers.is_empty()
         });
-        exact += usize::from(matched);
-        if action != HookAction::Remove {
-            groups.push(entry.clone())
-        }
-        if groups.is_empty() {
+        if before != count && groups.is_empty() {
             hooks.remove(event);
         }
     }
-    let installed = if found == 0 {
-        Missing
-    } else if exact == EVENTS.len() && found == exact && bin.is_file() {
-        Installed
-    } else {
-        Repair
-    };
-    if !write {
-        return Ok(installed);
+    if count == 0 {
+        return Ok(Missing);
     }
-    if action != HookAction::Remove {
-        ensure!(bin.is_file(), "Tuty CLI is missing")
+    if !write {
+        return Ok(Found(count));
     }
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer_pretty(&mut temp, &doc)?;
@@ -222,14 +201,21 @@ fn configure(path: &Path, bin: &Path, action: HookAction) -> Result<Installation
             Ok(now) => Some(now) == original,
             Err(e) => e.kind() == std::io::ErrorKind::NotFound && original.is_none(),
         },
-        "hooks.json changed during installation"
+        "hooks.json changed during removal"
     );
     temp.persist(path)?;
-    Ok(if action == HookAction::Remove {
-        Missing
-    } else {
-        Installed
-    })
+    ensure!(
+        configure(path, HookAction::Check)? == Missing,
+        "Tuty hooks still present"
+    );
+    Ok(Removed)
+}
+fn hooks_path() -> Result<PathBuf> {
+    Ok(std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+        .context("Missing home directory")?
+        .join("hooks.json"))
 }
 
 impl Panel {
@@ -243,19 +229,7 @@ impl Panel {
         cx.spawn(async move |panel, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let home = std::env::var_os("CODEX_HOME")
-                        .map(PathBuf::from)
-                        .or_else(|| {
-                            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"))
-                        })
-                        .context("Missing home directory")?;
-                    configure(
-                        &home.join("hooks.json"),
-                        &tuty_client::sibling("tuty", "TUTY_CLI_BIN")?,
-                        action,
-                    )
-                })
+                .spawn(async move { configure(&hooks_path()?, action) })
                 .await;
             let _ = panel.update(cx, |p, cx| {
                 p.agent_busy = false;
@@ -270,73 +244,118 @@ impl Panel {
     }
     pub(super) fn integration(&self, cx: &Context<Self>) -> Div {
         use Installation::*;
-        let connected = self
-            .workspace
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-            .is_some_and(|v| v.read(cx).codex_connected());
-        let (state, action) = match self.installation {
-            Unknown => (
-                if self.agent_error.is_some() {
-                    "Check failed"
-                } else {
-                    "Checking…"
-                },
-                HookAction::Check,
-            ),
-            Missing => ("Not installed", HookAction::Install),
-            Repair => ("Needs repair", HookAction::Repair),
-            Installed if connected => ("Connected", HookAction::Remove),
-            Installed => ("Installed", HookAction::Remove),
+        let button = |action: HookAction, label: &'static str| {
+            Button::new(if action == HookAction::Check {
+                "codex-Check"
+            } else {
+                "codex-Remove"
+            })
+            .small()
+            .outline()
+            .label(label)
+            .disabled(self.agent_busy)
+            .on_click(cx.listener(move |p, _, _, cx| p.check_agents(action, cx)))
         };
-        let button = |operation: HookAction| {
-            let label = operation.label();
-            Button::new(format!("codex-{label}"))
-                .small()
-                .outline()
-                .label(label)
-                .disabled(self.agent_busy)
-                .on_click(cx.listener(move |p, _, _, cx| p.check_agents(operation, cx)))
+        let note = |s: String| {
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(s)
         };
-        let row = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .flex_wrap()
-            .child(div().flex_1().child("Codex"))
-            .child(
-                div()
-                    .id("codex-state")
-                    .test_support()
-                    .role(Role::Status)
-                    .aria_label(state)
-                    .text_sm()
-                    .child(state),
-            )
-            .child(button(HookAction::Check))
-            .when(action != HookAction::Check, |d| d.child(button(action)))
-            .when(self.installation == Repair, |d| {
-                d.child(button(HookAction::Remove))
-            });
-        let help = "Install in Codex hooks.json, then review Tuty hooks with /hooks in a new Codex session. Tuty checks the terminal footer locally for approval and input dialogs.";
-        div()
+        let title = |name: &'static str, mode: &'static str| {
+            div()
+                .flex()
+                .justify_between()
+                .child(name)
+                .child(note(mode.into()))
+        };
+        let copy = |state: &'static str| {
+            let command = format!("tuty session agent-status {state}");
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_sm().child(command.clone()))
+                .child(
+                    Button::new(format!("copy-agent-{state}"))
+                        .small()
+                        .outline()
+                        .label("Copy")
+                        .accessibility_label(format!("Copy {state} command"))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.clone()))
+                        }),
+                )
+        };
+        let identification = "Run tuty session current after Codex saves the conversation. The first request may be too early. Opening the same conversation twice makes identification ambiguous.";
+        let instructions = "Set working at prompt submission, waiting when input is required, completed on success, failed on error and idle on cancellation or exit. Run each command with the terminal’s TUTY_SOCKET and TUTY_SESSION_ID, or pass --id explicitly.";
+        let help = Button::new("agent-help")
+            .small()
+            .outline()
+            .label(if self.agent_help {
+                "Hide setup instructions"
+            } else {
+                "View setup instructions"
+            })
+            .on_click(cx.listener(|p, _, _, cx| {
+                p.agent_help = !p.agent_help;
+                cx.notify()
+            }));
+        let mut section = div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(row)
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(help),
-            )
-            .children(self.agent_error.as_ref().map(|s| {
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(s.clone())
-            }))
+            .child(title("Codex", "Built-in"))
+            .child(note(
+                "Status updates arrive automatically via OSC 7501. No hooks required.".into(),
+            ))
+            .child(title("Session identification", "Experimental"))
+            .child(note(identification.into()));
+        if let Some(error) = &self.agent_error {
+            section = section
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                )
+                .child(button(HookAction::Check, "Retry"));
+        } else {
+            section = match self.installation {
+                Unknown => section.child(note("Checking for legacy hooks…".into())),
+                Found(n) => {
+                    let noun = if n == 1 { "hook" } else { "hooks" };
+                    let path = hooks_path().unwrap_or_default();
+                    section
+                        .child("Legacy Codex hooks")
+                        .child(note(format!("{n} Tuty {noun} in {}", path.display())))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(button(HookAction::Check, "Check"))
+                                .child(button(HookAction::Remove, "Remove Tuty hooks")),
+                        )
+                }
+                Removed => section.child(note(
+                    "Tuty hooks removed. Restart existing Codex clients to reload hooks.".into(),
+                )),
+                Missing => section,
+            };
+        }
+        section
+            .child(title("Other agents", "Hooks"))
+            .child(note(
+                "Use lifecycle hooks to report activity from the agent’s terminal.".into(),
+            ))
+            .child(copy("working"))
+            .child(help)
+            .when(self.agent_help, |d| {
+                d.child(note(instructions.into()))
+                    .children(["waiting", "completed", "failed", "idle"].map(copy))
+            })
     }
+
     pub(super) fn agent_options(&self, cx: &Context<Self>) -> Div {
         let prefs = &self.store.read(cx).appearance.agents;
         div()
@@ -441,37 +460,27 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
-    use super::{HookAction, Installation, Value, configure, fs, json};
+    use super::{HookAction, Installation, PREFIX, SUFFIX, Value, configure, fs};
     #[test]
-    fn codex_install_preserves_other_handlers_and_rejects_invalid_json() {
+    fn remove_only_tuty_handlers() {
+        use serde_json::json;
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("hooks.json");
-        let bin = std::env::current_exe().unwrap();
-        let foreign = json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"other"}]}]},"description":"personal"});
-        fs::write(&path, foreign.to_string()).unwrap();
-        let run = |op| configure(&path, &bin, op).unwrap();
-        assert!(run(HookAction::Check) == Installation::Missing);
-        run(HookAction::Install);
-        let installed = fs::read(&path).unwrap();
-        run(HookAction::Install);
-        assert_eq!(fs::read(&path).unwrap(), installed);
-        assert!(run(HookAction::Check) == Installation::Installed);
-        let mut broken: Value = serde_json::from_slice(&installed).unwrap();
-        broken["hooks"].as_object_mut().unwrap().remove("Interrupt");
-        fs::write(&path, broken.to_string()).unwrap();
-        assert!(run(HookAction::Check) == Installation::Repair);
-        run(HookAction::Repair);
+        let run = |op| configure(&path, op).unwrap();
+        assert!(run(HookAction::Remove) == Installation::Missing && !path.exists());
+        let ours = json!({"type":"command","command":format!("{PREFIX}'/old/tuty'{SUFFIX}")});
+        let other = json!({"type":"command","command":"other"});
+        let doc =
+            json!({"hooks":{"Stop":[{"hooks":[ours,other]},{"hooks":[ours]}]},"personal":true});
+        fs::write(&path, doc.to_string()).unwrap();
+        assert!(run(HookAction::Check) == Installation::Found(2));
+        assert!(run(HookAction::Remove) == Installation::Removed);
         assert_eq!(
             serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
-            serde_json::from_slice::<Value>(&installed).unwrap()
-        );
-        run(HookAction::Remove);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
-            foreign
+            json!({"hooks":{"Stop":[{"hooks":[other]}]},"personal":true})
         );
         fs::write(&path, "{").unwrap();
-        assert!(configure(&path, &bin, HookAction::Install).is_err());
+        assert!(configure(&path, HookAction::Remove).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"{");
     }
 }

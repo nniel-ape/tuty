@@ -7940,11 +7940,13 @@ name = "tuty-session"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "fs2",
  "nix 0.32.0",
  "portable-pty",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tuty-client",

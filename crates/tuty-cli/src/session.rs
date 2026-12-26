@@ -115,6 +115,8 @@ pub(super) enum SplitOperation {
 
 #[derive(Subcommand)]
 pub(super) enum SessionOperation {
+    /// Identify this terminal, resolving Codex conversations experimentally.
+    Current,
     Create {
         #[arg(long)]
         cwd: Option<PathBuf>,
@@ -390,6 +392,34 @@ pub(super) fn run(client: &mut Client, action: SessionOperation, json: bool) -> 
                 id,
                 update: ActivityUpdate::Notification { text: None },
             })?;
+        }
+        SessionOperation::Current => {
+            let thread = environment_id("CODEX_THREAD_ID")?;
+            let session = if thread.is_none() {
+                Some(session_id(None)?)
+            } else {
+                None
+            };
+            let Response::CurrentSession {
+                session_id,
+                workspace_id,
+                surface_id,
+                tab_id,
+            } = client.request(Request::CurrentSession { thread, session })?
+            else {
+                bail!("unexpected session response")
+            };
+            if json {
+                output_json(&serde_json::json!({
+                    "session_id": session_id,
+                    "workspace_id": workspace_id,
+                    "surface_id": surface_id,
+                    "tab_id": tab_id,
+                    "source": if thread.is_some() { "codex_thread" } else { "environment" }
+                }))?
+            } else {
+                println!("{session_id}")
+            }
         }
         SessionOperation::Create { cwd, command } => {
             let cwd = cwd

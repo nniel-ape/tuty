@@ -137,6 +137,7 @@ impl Process {
         socket: &Path,
         target: EventTarget,
         login_shell: bool,
+        token: &str,
     ) -> Result<Self> {
         let pair = portable_pty::native_pty_system().openpty(size(&create.size))?;
         let raw = pair
@@ -166,6 +167,7 @@ impl Process {
             command
         };
         command.cwd(&create.cwd);
+        command.env("OSC7577_TOKEN", token);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "tuty");

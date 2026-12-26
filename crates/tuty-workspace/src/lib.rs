@@ -52,6 +52,48 @@ struct Registry {
     windows: Option<tokio::sync::mpsc::Sender<OpenWindow>>,
 }
 impl Registry {
+    fn current_session(
+        &self,
+        model: &Model,
+        thread: Option<Uuid>,
+        session: Option<SessionId>,
+    ) -> Result<Response, Failure> {
+        let id = match (thread, session) {
+            (Some(thread), None) => {
+                let mut matches =
+                    self.automation.bindings.iter().filter(|(id, b)| {
+                        b.thread == thread && self.running.contains(id) && b.live()
+                    });
+                let Some((&id, _)) = matches.next() else {
+                    return Err(invalid(
+                        "Codex session identification is not available yet. Try again after the conversation has been saved.",
+                    ));
+                };
+                if matches.next().is_some() {
+                    return Err(invalid(
+                        "This Codex conversation is open in multiple terminals. Specify a session ID explicitly.",
+                    ));
+                }
+                id
+            }
+            (None, Some(id)) => id,
+            _ => return Err(invalid("specify one session or conversation")),
+        };
+        self.live_session(id).map_err(operation_error)?;
+
+        let surface_id = self.sessions[&id]
+            .target
+            .surface
+            .filter(|s| model.has_binding(*s, id));
+        let location = surface_id.and_then(|s| model.locate(s).ok());
+        Ok(Response::CurrentSession {
+            session_id: id,
+            workspace_id: surface_id.and_then(|s| model.owner(s).ok().flatten()),
+            surface_id,
+            tab_id: location.and_then(|(_, tab)| tab),
+        })
+    }
+
     fn register(&mut self, session: Arc<Session>) {
         self.running.insert(session.id);
         self.automation.publish(
@@ -77,8 +119,7 @@ impl Registry {
                 let registry = Arc::downgrade(registry);
                 let store = Arc::downgrade(store);
                 match session.watch(move |exited, progress| {
-                    if let Some(snapshot) = progress
-                        && snapshot.revision != 0
+                    if let Some((snapshot, agent, binding)) = progress
                         && let (Some(store), Some(registry)) = (store.upgrade(), registry.upgrade())
                     {
                         let store = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -87,7 +128,15 @@ impl Registry {
                             && let Some(session) = registry.sessions.get(&id)
                         {
                             let target = event_target(&store.model, session);
-                            registry.automation.progress(id, target, snapshot, false);
+                            if let Some(binding) = binding {
+                                registry.automation.bindings.insert(id, binding);
+                            } else {
+                                registry.automation.bindings.remove(&id);
+                            }
+                            registry.automation.terminal_agent(id, target, agent);
+                            if snapshot.revision != 0 {
+                                registry.automation.progress(id, target, snapshot, false);
+                            }
                         }
                     }
                     changes.send_replace(());
@@ -568,8 +617,7 @@ impl Server {
         tokio::pin!(shutdown);
         let mut clients = JoinSet::new();
         let (stop_clients, _) = tokio::sync::watch::channel(false);
-        let (stop_hooks, hooks) =
-            automation::spawn_hooks(self.workspaces.clone(), self.registry.clone());
+        let (stop_hooks, hooks) = automation::spawn_hooks(self.registry.clone());
         let (stop_checkpoint, checkpoint_signal) = tokio::sync::oneshot::channel();
         let checkpoint = tokio::spawn(
             self.workspaces
@@ -1644,6 +1692,11 @@ impl Connection {
                         }
                         Ok(Response::Ok)
                     }).await.map_err(internal)??
+                }
+                Request::CurrentSession { thread, session } => {
+                    let store = self.workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
+                    let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    registry.current_session(&store.model, thread, session)?
                 }
                 Request::Activity { id, update } => {
                     let session = self.session(id, false)?;

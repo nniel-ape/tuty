@@ -239,9 +239,22 @@ enum TerminalOperation {
 }
 fn main() -> Result<()> {
     let options = Options::parse();
-    let socket = options
-        .socket
-        .map_or_else(tuty_client::default_socket, Ok)?;
+    let socket = if options.socket.is_none()
+        && matches!(
+            options.command,
+            Some(Operation::Session {
+                command: SessionOperation::Current
+            })
+        )
+        && std::env::var_os("CODEX_THREAD_ID").is_some()
+        && std::env::var_os("TUTY_SOCKET").is_some_and(|path| !std::path::Path::new(&path).exists())
+    {
+        tuty_client::standard_socket()?
+    } else {
+        options
+            .socket
+            .map_or_else(tuty_client::default_socket, Ok)?
+    };
     let json = options.json;
     let command = match options.command.unwrap_or(Operation::Open { session: None }) {
         Operation::Agent { command } => return agent::run(command, &socket),

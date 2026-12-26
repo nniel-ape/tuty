@@ -1,5 +1,7 @@
 //! Private transport to the process that owns a single terminal.
 mod daemon;
+mod registration;
+pub use registration::Binding;
 mod frame;
 mod live;
 pub use frame::Frame;

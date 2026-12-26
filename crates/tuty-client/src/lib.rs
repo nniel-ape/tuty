@@ -92,6 +92,9 @@ pub fn default_socket() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("TUTY_SOCKET") {
         return Ok(path.into());
     }
+    standard_socket()
+}
+pub fn standard_socket() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").context("HOME is not set; specify --socket")?;
     Ok(PathBuf::from(home).join("Library/Application Support/Tuty/local-v2/control.sock"))
 }

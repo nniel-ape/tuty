@@ -37,12 +37,13 @@ def main():
         return
     parent = os.getenv("TUTY_SESSION_ID")
     socket = os.getenv("TUTY_SOCKET")
-    if not parent or not socket:
+    if os.getenv("CODEX_THREAD_ID"):
+        parent = subprocess.check_output([tuty, "session", "current"], text=True, timeout=5).strip()
+    elif not parent or not socket:
         sys.exit("Run inside Tuty with TUTY_SESSION_ID and TUTY_SOCKET.")
 
     def request(*argv, cwd=None):
-        output = subprocess.check_output([tuty, "--socket", socket, "--json", *argv],
-                                         cwd=cwd, timeout=20)
+        output = subprocess.check_output([tuty, "--json", *argv], cwd=cwd, timeout=20)
         return json.loads(output)
 
     layout = request("tree")

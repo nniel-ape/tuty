@@ -630,6 +630,7 @@ struct Panel {
     pages: [FocusHandle; 11],
     installation: agents::Installation,
     agent_busy: bool,
+    agent_help: bool,
     agent_error: Option<String>,
     workspace: Option<WeakEntity<crate::workspace::WorkspaceView>>,
     recording_shortcut: Option<crate::workspace::Builtin>,
@@ -933,6 +934,7 @@ impl Panel {
         Self {
             installation: Default::default(),
             agent_busy: false,
+            agent_help: false,
             agent_error: None,
             pages: std::array::from_fn(|_| cx.focus_handle()),
             workspace: None,

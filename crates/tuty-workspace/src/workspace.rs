@@ -1040,7 +1040,7 @@ impl Model {
             .find(|tab| tab.id == id)
             .context("unknown tab")
     }
-    fn locate(&self, surface: SurfaceId) -> Result<(WorkspaceId, Option<TabId>)> {
+    pub(super) fn locate(&self, surface: SurfaceId) -> Result<(WorkspaceId, Option<TabId>)> {
         self.tree
             .workspaces
             .iter()
