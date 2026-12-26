@@ -167,6 +167,7 @@ commands! {
     PreviousWorkspace => ArrowUp, "Previous workspace", "cmd-ctrl-up", "⌃⌘↑";
     GoBack => ArrowLeft,"Go back","cmd-[","⌘[";
     GoForward => ArrowRight,"Go forward","cmd-]","⌘]";
+    NextWaitingAgent => BellDot, "Go to Next Waiting Agent";
     NextTab => ArrowRight, "Next tab", "cmd-shift-]", "⇧⌘]";
     PreviousTab => ArrowLeft, "Previous tab", "cmd-shift-[", "⇧⌘[";
     FocusLeft => ArrowLeft, "Focus left pane", "cmd-alt-left", "⌥⌘←";
@@ -311,6 +312,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::action("Forward", GoForward),
                 Item::action("Previous Workspace", PreviousWorkspace),
                 Item::action("Next Workspace", NextWorkspace),
+                Item::action("Go to Next Waiting Agent", NextWaitingAgent),
                 Item::separator(),
                 Item::action("Previous Tab", PreviousTab),
                 Item::action("Next Tab", NextTab),
@@ -583,6 +585,7 @@ impl WorkspaceView {
                 .layout
                 .as_ref()
                 .is_some_and(|layout| layout.tree.workspaces.len() > 1),
+            NextWaitingAgent => self.next_waiting_agent().is_some(),
             PreviousTab | NextTab => workspace.tabs.len() > 1,
             ZoomPane | NextPane | BalanceSplit | ClosePane | MoveToTab => {
                 tab.is_some_and(|tab| tab.right.is_some())
@@ -867,6 +870,12 @@ impl WorkspaceView {
                 LayoutAction::ActivateWorkspace {
                     workspace: workspace.id,
                 }
+            }
+            NextWaitingAgent => {
+                let Some(surface) = self.next_waiting_agent() else {
+                    return;
+                };
+                LayoutAction::Focus { surface }
             }
             NextTab | PreviousTab => {
                 let items = &workspace.tabs;

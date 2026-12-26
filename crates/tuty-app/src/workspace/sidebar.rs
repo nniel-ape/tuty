@@ -53,31 +53,33 @@ impl TabTitle {
 
 impl WorkspaceView {
     fn titles_for_tab(&self, tab: &Tab, cx: &App) -> TabTitle {
-        TabTitle::resolve(tab, |surface| {
-            if let Some(instance) = self.extensions.get(&surface) {
-                return instance.title(cx);
-            }
-            let info = self.layout.as_ref().and_then(|l| l.surface(surface));
-            if let Some(extension) = info.and_then(|s| s.extension.as_ref()) {
-                return extension.title.clone();
-            }
-            // Metadata follows hidden terminals too. Keep using it while the
-            // display stream reconnects, including explicit title resets.
-            let title = info
-                .and_then(|s| s.session)
-                .and_then(|id| self.titles.get(&id))
-                .map(String::as_str)
-                .or_else(|| self.panes.get(&surface)?.view.read(cx).title())
-                .filter(|title| !title.is_empty());
-            let Some(title) = title else {
-                return tab.name.clone();
-            };
-            let agent = self.activity(surface).and_then(|a| a.agent.as_ref());
-            settings::current(cx)
-                .agents
-                .display_title(title, agent)
-                .to_owned()
-        })
+        TabTitle::resolve(tab, |surface| self.surface_title(tab, surface, cx))
+    }
+
+    pub(super) fn surface_title(&self, tab: &Tab, surface: SurfaceId, cx: &App) -> String {
+        if let Some(instance) = self.extensions.get(&surface) {
+            return instance.title(cx);
+        }
+        let info = self.layout.as_ref().and_then(|l| l.surface(surface));
+        if let Some(extension) = info.and_then(|s| s.extension.as_ref()) {
+            return extension.title.clone();
+        }
+        // Metadata follows hidden terminals too. Keep using it while the
+        // display stream reconnects, including explicit title resets.
+        let title = info
+            .and_then(|s| s.session)
+            .and_then(|id| self.titles.get(&id))
+            .map(String::as_str)
+            .or_else(|| self.panes.get(&surface)?.view.read(cx).title())
+            .filter(|title| !title.is_empty());
+        let Some(title) = title else {
+            return tab.name.clone();
+        };
+        let agent = self.activity(surface).and_then(|a| a.agent.as_ref());
+        settings::current(cx)
+            .agents
+            .display_title(title, agent)
+            .to_owned()
     }
 
     pub(super) fn tab_title(&self, tab: &Tab, cx: &App) -> String {
@@ -311,14 +313,33 @@ impl WorkspaceView {
             "Expand Workspace"
         };
         let group = format!("workspace-row-{workspace}");
-        let hidden_notifications = item
-            .tabs
-            .iter()
-            .filter(|_| !expanded)
-            .flat_map(Tab::surfaces)
-            .filter_map(|s| self.activity(s))
-            .filter(|a| a.notification.is_some())
-            .count();
+        let mut waiting = 0;
+        let mut failed = 0;
+        let mut notifications = 0;
+        let agents = &prefs.agents;
+        if !expanded && !editing {
+            for activity in item
+                .tabs()
+                .flat_map(Tab::surfaces)
+                .filter_map(|s| self.activity(s))
+            {
+                // A notification on an already flagged pane adds no second count.
+                match activity
+                    .agent
+                    .as_ref()
+                    .map(|agent| agent.state)
+                    .filter(|&state| agents.show && agents.indicator(state, theme).is_some())
+                {
+                    Some(AgentState::Waiting) => waiting += 1,
+                    Some(AgentState::Failed) => failed += 1,
+                    _ if prefs.interface.activity && activity.notification.is_some() => {
+                        notifications += 1
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let attention = waiting + failed + notifications;
         let config = self.project_config(item.id);
         let display_name = self.effective_workspace_name(item).to_owned();
         let project_color = config.and_then(|config| config.workspace.color());
@@ -430,12 +451,33 @@ impl WorkspaceView {
                         }
                     }))
             }))
-            .children(
-                (!editing && prefs.interface.activity && hidden_notifications > 0).then(|| {
-                    self.hint(
-                        format!("notifications-{workspace}"),
-                        format!("Hidden notifications · {hidden_notifications}"),
-                    )
+            .children((attention > 0).then(|| {
+                let summary = [
+                    (waiting, "waiting"),
+                    (failed, "failed"),
+                    (notifications, "with notifications"),
+                ]
+                .into_iter()
+                .filter(|(count, _)| *count > 0)
+                .map(|(count, label)| format!("{count} {label}"))
+                .collect::<Vec<_>>()
+                .join(" · ");
+                let state = if failed > 0 {
+                    AgentState::Failed
+                } else {
+                    AgentState::Waiting
+                };
+                let color = agents
+                    .indicator(state, theme)
+                    .filter(|_| waiting + failed > 0)
+                    .map_or_else(|| settings::notification_text(theme), |(_, color)| color);
+                let summary = SharedString::from(summary);
+                div()
+                    .id(format!("notifications-{workspace}"))
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(summary.clone())
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -446,11 +488,15 @@ impl WorkspaceView {
                             .saturating_sub(2)
                             .clamp(10, 15),
                     )))
-                    .text_color(settings::notification_text(theme))
-                    .child(Icon::new(IconName::BellDot).with_size(px(12.)))
-                    .child(hidden_notifications.to_string())
-                }),
-            )
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        Icon::new(IconName::BellDot)
+                            .with_size(px(12.))
+                            .text_color(color),
+                    )
+                    .child(attention.to_string())
+                    .child(self.hint(summary.clone(), summary).absolute().inset_0())
+            }))
             .children((!editing && prefs.interface.new_tab).then(|| {
                 self.hint(
                     format!("hint-new-tab-{workspace}"),
@@ -1077,7 +1123,7 @@ fn split_label(
     (label, if stacked { line * 2. + px(4.) } else { line })
 }
 
-fn pane_label(tab: &Tab, surface: tuty_protocol::SurfaceId) -> &'static str {
+pub(super) fn pane_label(tab: &Tab, surface: SurfaceId) -> &'static str {
     if tab.right.is_none() {
         ""
     } else if tab.split_axis == tuty_protocol::SplitAxis::Horizontal {

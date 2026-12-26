@@ -15,6 +15,8 @@ Define tokens for surfaces, foregrounds, borders, accent and status colors, type
 
 ### Terminal progress
 
+A collapsed workspace shows how many panes need attention, including hidden split panes. Each pane counts once, with visible Waiting and Failed indicators taking precedence over a notification. Hover the count for a breakdown.
+
 Show a thin progress track under each reporting pane in the sidebar. Use the theme accent for percentages, a warning color and pause icon for pauses, and a danger color and triangle for errors. Move a short segment only while an indeterminate bar is visible. Keep notifications ahead of status text and show progress independently. Dashboard labels and accessible descriptions include the state and available percentage. See [Terminal progress](automation.md#terminal-progress).
 
 ## Keyboard interaction
@@ -24,6 +26,8 @@ Terminal Paste (⌘V, the context menu or enabled right-click paste) inserts cop
 Open the [Command Palette](architecture.md#command-palette) with a configurable shortcut. Show a compact floating search field above the current view, preserving the active surface.
 
 With an empty query, show up to five recently invoked commands that are available in the current context. Tuty remembers invocations from the palette, menus and shortcuts across restarts. On an empty query, use an arrow key or click a row to choose a command. Use fuzzy matching for typed queries. Label results by kind, show workspace names for duplicate tab titles and display assigned shortcuts beside commands. Arrow keys move the selection without changing the workspace. Enter activates the selected result. Escape restores the original focus without sending keystrokes to the terminal.
+
+Type a terminal title or part of its current directory to find an individual pane, even under a custom tab name. The result identifies the project, tab and split side. **Go to Next Waiting Agent** visits other waiting panes in workspace, tab and split order, wrapping at the end. It is available when another pane is waiting, even if its indicator is hidden. A confirmed jump to a specific pane hides Scratch at the destination and leaves its shell running.
 
 Support keyboard navigation across workspaces, tabs and panes. Route ordinary typing to the focused surface. Preserve terminal shortcuts unless an application binding explicitly handles them.
 

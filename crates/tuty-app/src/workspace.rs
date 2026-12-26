@@ -167,7 +167,7 @@ impl DividerDrag {
 
 struct Navigation {
     id: u64,
-    dashboard_pane: Option<SurfaceId>,
+    requested_pane: Option<SurfaceId>,
     show_progress: bool,
     _delay: Task<()>,
 }
@@ -401,10 +401,8 @@ impl WorkspaceView {
     }
     fn navigate(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_fold = None;
-        let dashboard_pane = match &request {
-            Request::Layout(LayoutAction::Focus { surface }) if self.dashboard.is_some() => {
-                Some(*surface)
-            }
+        let requested_pane = match &request {
+            Request::Layout(LayoutAction::Focus { surface }) => Some(*surface),
             _ => None,
         };
         self.dismiss_dashboard(cx);
@@ -466,7 +464,7 @@ impl WorkspaceView {
                 });
                 self.navigation = Some(Navigation {
                     id,
-                    dashboard_pane,
+                    requested_pane,
                     show_progress: false,
                     _delay: delay,
                 });
@@ -491,8 +489,8 @@ impl WorkspaceView {
             .navigation
             .as_ref()
             .is_some_and(|n| Some(n.id) == update.navigation);
-        let dashboard_pane = if completed {
-            self.navigation.take().and_then(|n| n.dashboard_pane)
+        let requested_pane = if completed {
+            self.navigation.take().and_then(|n| n.requested_pane)
         } else {
             None
         };
@@ -523,7 +521,7 @@ impl WorkspaceView {
         }
         // The layout can reach the window just before its navigation completion.
         let layout = update.layout.or_else(|| {
-            dashboard_pane.filter(|_| !navigation_failed)?;
+            requested_pane.filter(|_| !navigation_failed)?;
             self.layout.clone()
         });
         if let Some(layout) = layout {
@@ -537,8 +535,10 @@ impl WorkspaceView {
                     .workspace(*id)
                     .is_some_and(|workspace| workspace.fullscreen_tools.contains(&view.surface))
             });
+            // Only a confirmed pane jump should uncover the destination.
+            // Switching workspaces alone preserves each Scratch overlay.
             if !navigation_failed
-                && let Some(surface) = dashboard_pane
+                && let Some(surface) = requested_pane
                 && let Some(workspace) = layout.tree.active_workspace()
                 && workspace.focused() == Some(surface)
             {

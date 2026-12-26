@@ -5,7 +5,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use tuty_protocol::{LayoutAction, SessionId, WorkspaceId};
+use tuty_protocol::{AgentState, LayoutAction, SessionId, SurfaceId, Tab, WorkspaceId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -58,6 +58,36 @@ impl Palette {
 }
 
 impl WorkspaceView {
+    pub(super) fn next_waiting_agent(&self) -> Option<SurfaceId> {
+        let layout = self.layout.as_ref()?;
+        let current = self.presented_focus();
+        let mut wrapped = None;
+        let mut after_current = current.is_none();
+        for surface in layout
+            .tree
+            .workspaces
+            .iter()
+            .flat_map(|w| w.tabs())
+            .flat_map(Tab::surfaces)
+        {
+            if Some(surface) == current {
+                after_current = true;
+                continue;
+            }
+            if self
+                .activity(surface)
+                .and_then(|a| a.agent.as_ref())
+                .is_some_and(|agent| agent.state == AgentState::Waiting)
+            {
+                if after_current {
+                    return Some(surface);
+                }
+                wrapped.get_or_insert(surface);
+            }
+        }
+        wrapped
+    }
+
     pub(super) fn show_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -102,7 +132,13 @@ impl WorkspaceView {
         let query = palette.query.trim().to_lowercase();
         let mut rows = Vec::new();
         let mut add = |title: &str, detail: String, path: Option<&str>, icon: IconName, target| {
-            if let Some(score) = rank(&query, title, &detail, path) {
+            // Shared context alone should yield one tab result.
+            let context = if matches!(target, Target::Navigate(LayoutAction::Focus { .. })) {
+                ""
+            } else {
+                &detail
+            };
+            if let Some(score) = rank(&query, title, context, path) {
                 let mut hint = format!("{title}\n{detail}");
                 if let Some(path) = path
                     && !detail.ends_with(path)
@@ -118,6 +154,9 @@ impl WorkspaceView {
                     target,
                     score,
                 });
+                true
+            } else {
+                false
             }
         };
         let tab = self.tab_at(palette.origin);
@@ -236,6 +275,43 @@ impl WorkspaceView {
                     }),
                 );
                 for (n, tab) in workspace.tabs.iter().enumerate() {
+                    let project = self.effective_workspace_name(workspace);
+                    let mut found_pane = false;
+                    if !query.is_empty() {
+                        for surface in tab.surfaces() {
+                            let Some(info) =
+                                layout.surface(surface).filter(|s| s.extension.is_none())
+                            else {
+                                continue;
+                            };
+                            let title = self.surface_title(tab, surface, cx);
+                            let directory = info.directory.to_string_lossy();
+                            let side = super::sidebar::pane_label(tab, surface);
+                            let tab_name = if !tab.automatic_title && title != tab.name {
+                                tab.name.clone()
+                            } else {
+                                format!("Tab {}", n + 1)
+                            };
+                            let mut detail = format!("{side}{project} · {tab_name}");
+                            if let Some(folder) = info.directory.file_name()
+                                && folder != project
+                                && folder != title.as_str()
+                            {
+                                detail.push_str(" · ");
+                                detail.push_str(&folder.to_string_lossy());
+                            }
+                            found_pane |= add(
+                                &title,
+                                detail,
+                                Some(&directory),
+                                IconName::SquareTerminal,
+                                Target::Navigate(LayoutAction::Focus { surface }),
+                            );
+                        }
+                    }
+                    if found_pane {
+                        continue;
+                    }
                     add(
                         &self.tab_title(tab, cx),
                         format!(
@@ -471,7 +547,7 @@ impl WorkspaceView {
                                     .text_sm()
                                     .text_center()
                                     .text_color(theme.muted_foreground)
-                                    .child("No matching commands, tabs or workspaces"),
+                                    .child("No matching commands, panes, tabs or workspaces"),
                             )
                         })
                         .when(count > 0, |popup| {
