@@ -118,11 +118,21 @@ Read `activity[session_id].progress` in `tuty tree --json`. It is null or an obj
 
 #### Agent status
 
-Use **Settings → Agents → Install** to append Tuty handlers to the Codex user file (`$CODEX_HOME/hooks.json`, normally `~/.codex/hooks.json`). Start a fresh Codex session and review the new commands in [`/hooks`](https://developers.openai.com/codex/hooks/). Check verifies the entries. Connected indicates a Codex session has reported to Tuty. Use Repair after moving the app and review changed commands again. Remove deletes Tuty handlers. Restart existing Codex clients to reload the file. Resetting display preferences leaves the hooks installed.
+Codex reports activity directly to each terminal through OSC 7501. This works with the shared daemon, embedded mode and the Tuty mail adapter on supported clients (tested with Codex CLI 0.180.0). Tuty maps blocked dialogs to Waiting with a reason (permission, question or auth). It never reads screen text to infer status. Native reports take priority while present and release the indicator to the last manual status on clear. Native updates reach the event stream without triggering configured shell hooks.
 
-The same hooks serve plain `codex` and `tuty agent codex`. They require the terminal’s session ID and Tuty socket. A prompt starts work, Stop marks completion and Interrupt clears it. During work the workspace checks the bottom twelve lines of the live screen locally about once per second for English approval or input prompts. Text is neither saved nor logged by the observer. Prompt recognition is heuristic and can miss changed wording or match similar output. Automatic review alone does not set Waiting. A tool error does not imply a failed turn.
+**Settings → Agents → Remove Tuty hooks** appears when Tuty finds its old handlers in `$CODEX_HOME/hooks.json` (normally `~/.codex/hooks.json`). Removal is optional. Restart existing Codex clients afterward to reload the file. Other agents can use the lifecycle commands in **View setup instructions**.
 
-Scripts can set an independent indicator with `tuty session agent-status working`. Accepted states are `idle`, `working`, `waiting`, `completed` and `failed`. Add `--id SESSION_ID` to target a specific terminal. Read `activity[session_id].agent` in the JSON tree or subscribe with `tuty events --kind agent_status`. Text status, progress and notifications remain independent. Agent status, text and notifications clear on session exit or workspace service restart. Control protocol 10 changes the progress payload. Update the CLI, restart the app and start fresh terminals for the new helper protocol. Finish any work in older terminals before closing them.
+**Experimental identification on macOS.** Use `tuty session current` to print the calling session ID. With `--json` it returns `session_id`, `workspace_id`, `surface_id`, `tab_id` and `source`. A normal shell uses its live session ID. With `CODEX_THREAD_ID`, Tuty requires exactly one live OSC 7577 registration for that conversation. This may be unavailable on the first turn, in clients that suppress resume reports, or when several panes show the same thread. The terminal does not execute resume commands. A binding indicates where a conversation is displayed and does not authenticate the submitting client.
+
+Use the same socket for discovery and subsequent commands. Pass `--socket PATH` for custom runtimes. Other commands still use their normal target defaults, so always supply the resolved ID explicitly inside Codex. Never infer identity from focus or the daemon environment.
+
+```sh
+session=$(tuty session current) && tuty session text "$session"
+```
+
+Run `python3 -B scripts/codex_status_smoke.py` after building the UI driver to test against a temporary daemon and local model fixture.
+
+Scripts can set an independent indicator with `tuty session agent-status working`. Accepted states are `idle`, `working`, `waiting`, `completed` and `failed`. Add `--id SESSION_ID` to target a specific terminal. Read `activity[session_id].agent` in the JSON tree or subscribe with `tuty events --kind agent_status`. Text status, progress and notifications remain independent. Live helpers restore native status and conversation registration on reconnect. Manual status, text and notifications clear on session exit or workspace service restart. Control protocol 11 adds session identification and revised agent metadata. Update the CLI, restart the app and start fresh terminals for the new helper protocol. Finish any work in older terminals before closing them.
 
 #### Interactive agents
 

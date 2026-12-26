@@ -5,7 +5,8 @@ Use the variables from [the entry point](../SKILL.md). Each snippet assumes a ve
 ## Run tests without taking focus
 
 ```sh
-tests=$("$tuty" session new --after "$TUTY_SESSION_ID" --no-select --cwd "$PWD" --name Tests -- cargo test)
+caller=$("$tuty" session current) || exit 1
+tests=$("$tuty" session new --after "$caller" --no-select --cwd "$PWD" --name Tests -- cargo test)
 "$tuty" session wait --id "$tests" --exit --timeout 120 --json
 "$tuty" session text "$tests" --lines 30
 ```

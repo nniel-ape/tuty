@@ -80,6 +80,7 @@ session status --id ID [TEXT]
 session notify --id ID [TEXT]
 session progress --id ID [PERCENT | pause [PERCENT] | error [PERCENT] | indeterminate | clear]
 session seen --target ID
+session current [--json]
 session agent-status --id ID idle|working|waiting|completed|failed
 session wait --id ID --until TEXT --timeout SECONDS
 session wait --id ID --exit --timeout SECONDS

@@ -5,7 +5,7 @@ description: Control local Tuty terminals from inside Tuty. Use for Tuty session
 
 # Tuty
 
-Run from the requesting terminal. Check both TUTY_SESSION_ID and TUTY_SOCKET before control operations. If missing, explain that the coordinator must run inside Tuty. Never borrow another session's identity. Use Tuty mail for Tuty workers, keeping AGTerm's mailbox separate.
+Run from the requesting terminal. Inside Codex, resolve the caller with `tuty session current --json` on the intended socket and use explicit IDs. The daemon can inherit another terminal’s environment. If identification fails on the first turn or is ambiguous, stop caller-relative operations until a unique binding or explicit target is available. In a normal shell check TUTY_SESSION_ID and TUTY_SOCKET. Never borrow another session's identity. Use Tuty mail for Tuty workers, keeping AGTerm's mailbox separate.
 
 Resolve the helper relative to this skill. For the global installation:
 
