@@ -54,6 +54,10 @@ Dashboard reads bounded samples of the current viewports while terminal sessions
 
 Choose **Open Workspace…** (⌘O) to select a folder. Repeating the command while the folder picker is open leaves the existing picker in place.
 
+Command-click a sidebar tab to toggle it in the selection without switching terminals. Command-Shift-click adds the range from the last selected or clicked tab, including rows in other expanded projects. A split counts as one tab. A plain click or Escape clears the selection. Escape still reaches the focused terminal. Reordering keeps the selection, while collapsing a project removes its hidden rows.
+
+Right-click a selected row and choose **Close N Tabs** to close the group. Other commands, shortcuts and close buttons keep their single targets. Tuty checks unsaved edits and busy terminals before closing any tab. Canceling or changing a targeted tab’s workspace, panes or session bindings cancels the group close. If all selected tabs contain only bound terminals, one **Undo** restores the whole group with its original sessions.
+
 Right-click a workspace in the sidebar and choose **Close Workspace** to close its tabs and fullscreen tools, even when another workspace is active. Tuty checks unsaved edits and asks once about busy terminal sessions. Canceling keeps the workspace open. A change to the targeted tabs, tools or session bindings cancels the close. After the layout is saved, Tuty stops the closed tabs’ terminal sessions. Scratch sessions detach as described above. Closing the last workspace leaves the window open.
 
 ## Terminal search

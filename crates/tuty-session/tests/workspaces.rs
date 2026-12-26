@@ -1344,3 +1344,85 @@ async fn workspace_close_checks_the_entire_snapshot_before_stopping_any_job() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_tabs_recheck_every_binding_after_busy_confirmation() {
+    let runtime = support::Runtime::new();
+    let socket = runtime.path().join("control.sock");
+    serve(&socket, |socket| {
+        let mut client = Client::connect(socket).unwrap();
+        let mut other = Client::connect(socket).unwrap();
+        let ws = workspace(&mut client, socket.parent().unwrap());
+        let first = launch(&mut client, ws, Placement::Tab);
+        let second = launch(&mut client, ws, Placement::Tab);
+        type_line(
+            &mut client,
+            first.session.id,
+            "sh -c 'printf JOB_%s READY; exec sleep 15'",
+        );
+        wait_text(&mut client, first.session.id, "JOB_READY");
+        let before = tree(&mut client);
+        let targets = before.close_workspace(ws).unwrap().targets;
+        let Response::ConfirmSelectedTabs {
+            targets: echoed,
+            busy,
+        } = client
+            .request(Request::CloseSelectedTabs {
+                targets: targets.clone(),
+                confirmed: false,
+            })
+            .unwrap()
+        else {
+            panic!("expected confirmation")
+        };
+        assert_eq!(echoed, targets);
+        assert!(busy.contains(&first.session.id));
+        assert_eq!(tree(&mut client).tree.revision, before.tree.revision);
+        let reject = |client: &mut Client, targets| {
+            assert!(
+                client
+                    .request(Request::CloseSelectedTabs {
+                        targets,
+                        confirmed: true
+                    })
+                    .is_err()
+            );
+        };
+        reject(&mut client, vec![targets[0].clone(); 2]);
+        let mut stale = targets.clone();
+        stale[1].bindings[0].1 = Some(first.session.id);
+        reject(&mut client, stale);
+        let mut pane = targets.clone();
+        pane[1].pane = Some(second.surface);
+        reject(&mut client, pane);
+        action(
+            &mut other,
+            LayoutAction::SetWorkspaceCollapsed {
+                workspace: ws,
+                collapsed: true,
+            },
+        );
+        reject(&mut client, targets.clone());
+        action(
+            &mut other,
+            LayoutAction::SetWorkspaceCollapsed {
+                workspace: ws,
+                collapsed: false,
+            },
+        );
+        let peer = launch(
+            &mut other,
+            ws,
+            Placement::Right {
+                tab: targets[1].tab.unwrap(),
+            },
+        );
+        let changed = tree(&mut other);
+        reject(&mut client, targets);
+        assert_eq!(tree(&mut client).tree.revision, changed.tree.revision);
+        for id in [first.session.id, second.session.id, peer.session.id] {
+            assert!(matches!(status(&mut client, id), Status::Running));
+        }
+    })
+    .await;
+}

@@ -20,12 +20,14 @@ use tuty_protocol::{
 #[derive(Clone)]
 pub(crate) enum PendingClose {
     Single(CloseTarget),
+    Selected(Vec<CloseTarget>),
     Workspace(WorkspaceClose),
 }
 
 impl PendingClose {
     pub(super) fn surfaces(&self) -> impl Iterator<Item = SurfaceId> + '_ {
         let targets = match self {
+            Self::Selected(targets) => targets.as_slice(),
             Self::Single(t) => std::slice::from_ref(t),
             Self::Workspace(t) => t.targets.as_slice(),
         };
@@ -36,6 +38,13 @@ impl PendingClose {
 
     pub(super) fn valid(&self, layout: &Layout) -> bool {
         match self {
+            Self::Selected(targets) => targets.iter().all(|t| {
+                layout.recheck_close(t)
+                    && layout
+                        .tree
+                        .workspace(t.workspace)
+                        .is_some_and(|w| w.collapsed != Some(true))
+            }),
             Self::Single(t) => layout.recheck_close(t),
             Self::Workspace(t) => layout.close_workspace(t.workspace).as_ref() == Some(t),
         }
@@ -43,6 +52,7 @@ impl PendingClose {
 
     pub(super) fn request(self, confirmed: bool) -> Request {
         match self {
+            Self::Selected(targets) => Request::CloseSelectedTabs { targets, confirmed },
             Self::Single(target) => Request::CloseRestorableTab { target, confirmed },
             Self::Workspace(target) => Request::CloseWorkspace { target, confirmed },
         }
@@ -76,6 +86,12 @@ impl WorkspaceView {
             return;
         };
         let (name, heading, label, detail) = match &target {
+            PendingClose::Selected(targets) => (
+                format!("{} selected tabs", targets.len()),
+                "Close selected tabs?",
+                "Close Tabs",
+                "Processes may still be running. Closing these tabs stops all their terminal sessions.".to_owned(),
+            ),
             PendingClose::Workspace(t) => {
                 let Some(workspace) = layout.tree.workspace(t.workspace) else {
                     return;

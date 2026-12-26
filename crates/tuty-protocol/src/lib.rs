@@ -451,6 +451,11 @@ pub enum Request {
         target: CloseTarget,
         confirmed: bool,
     },
+    /// GUI close after checking native views. Preserve the exact selection across confirmation.
+    CloseSelectedTabs {
+        targets: Vec<CloseTarget>,
+        confirmed: bool,
+    },
     CloseTabs {
         sessions: Vec<Option<SessionId>>,
         confirmed: bool,
@@ -578,6 +583,10 @@ pub enum Response {
     Layout(Layout),
     ConfirmWorkspaceClose {
         target: WorkspaceClose,
+        busy: Vec<SessionId>,
+    },
+    ConfirmSelectedTabs {
+        targets: Vec<CloseTarget>,
         busy: Vec<SessionId>,
     },
     ConfirmClose {

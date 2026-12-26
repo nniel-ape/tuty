@@ -911,6 +911,7 @@ impl WorkspaceView {
                 })
                 .into_any_element();
         }
+        let marked = self.tab_selection.contains(id);
         let group = format!("tab-row-{id}");
         let title = titles.compact();
         let hint = self.tab_hint(
@@ -967,9 +968,10 @@ impl WorkspaceView {
                 .my_0p5()
                 .group(group.clone())
                 .rounded_md()
-                .when(selected, |d| d.bg(theme.sidebar_accent))
-                .when(menu && !selected, |d| d.bg(theme.list_hover))
-                .when(!selected && !menu, |d| {
+                .when(marked, |d| d.bg(theme.primary.opacity(0.20)))
+                .when(selected && !marked, |d| d.bg(theme.sidebar_accent))
+                .when(menu && !selected && !marked, |d| d.bg(theme.list_hover))
+                .when(!selected && !menu && !marked, |d| {
                     d.hover(|style| style.bg(theme.list_hover))
                 })
                 .when(self.dragged_tab(cx) == Some(source), |d| d.opacity(0.55))
@@ -985,6 +987,9 @@ impl WorkspaceView {
                         .min_w_0()
                         .items_center()
                         .h(height)
+                        .capture_any_mouse_down(cx.listener(move |view, event, window, cx| {
+                            view.select_row(source, event, window, cx);
+                        }))
                         .pl(px(TAB_LEFT))
                         .pr(px(TAB_RIGHT))
                         .child(
@@ -992,7 +997,7 @@ impl WorkspaceView {
                                 .id(format!("tab-{id}"))
                                 .test_support()
                                 .role(Role::TreeItem)
-                                .aria_selected(selected)
+                                .aria_selected(selected || marked)
                                 .aria_label(title.clone())
                                 .cursor_pointer()
                                 .min_w_0()

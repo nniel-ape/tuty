@@ -22,6 +22,7 @@ mod sidebar;
 mod split;
 mod switcher;
 mod tab_drag;
+mod tab_selection;
 
 use crate::{
     CloseWindow, settings,
@@ -215,6 +216,7 @@ pub(super) struct WorkspaceView {
     rename: Option<Rename>,
     menu: Option<menus::OpenMenu>,
     viewport: Size<Pixels>,
+    tab_selection: tab_selection::TabSelection,
     sidebar_scroll: ScrollHandle,
     connected: bool,
     custom: custom::Commands,
@@ -367,6 +369,7 @@ impl WorkspaceView {
             rename: None,
             menu: None,
             viewport: window.viewport_size(),
+            tab_selection: Default::default(),
             sidebar_scroll: ScrollHandle::new(),
             connected: false,
             custom: custom::Commands::default(),
@@ -414,6 +417,9 @@ impl WorkspaceView {
         let progress_delay = if matches!(
             request,
             Request::CloseRestorableTab {
+                confirmed: false,
+                ..
+            } | Request::CloseSelectedTabs {
                 confirmed: false,
                 ..
             } | Request::CloseWorkspace {
@@ -505,6 +511,7 @@ impl WorkspaceView {
         if let Some(connected) = update.connected {
             self.connected = connected;
             if !connected {
+                self.tab_selection.clear();
                 self.dismiss_switcher(window, cx);
                 self.waits = dashboard::Waits::default();
             }
@@ -625,6 +632,7 @@ impl WorkspaceView {
                 self.drag = None;
                 self.reveal_active();
             }
+            self.reconcile_selection();
             if let Some(reveal) = sidebar_reveal {
                 self.reveal(Origin::workspace(reveal.workspace));
             }
@@ -1661,13 +1669,16 @@ impl Render for WorkspaceView {
         } else if previous_fullscreen.is_some() {
             self.tool_return_fade = Some(Instant::now());
         }
-        let active = self.active();
         let fullscreen = fullscreen_id.and_then(|id| self.extensions.get(&id));
         let sidebar = if zoomed || fullscreen.is_some() {
             None
         } else {
             self.sidebar_extent(window)
         };
+        if sidebar.is_none() {
+            self.tab_selection.clear();
+        }
+        let active = self.active();
         let bottom_bar = self.effective_bar(cx).position == BarPosition::Bottom;
         let area =
             div()
@@ -1821,8 +1832,21 @@ impl Render for WorkspaceView {
             .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
             .on_mouse_down(MouseButton::Right, |_, w, _| w.prevent_default())
             .on_mouse_down(MouseButton::Middle, |_, w, _| w.prevent_default())
+            .capture_any_mouse_down(cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Left {
+                    view.tab_selection.begin_press(
+                        !event.modifiers.platform
+                            && !event.modifiers.shift
+                            && view.menu.is_none()
+                            && !window.has_active_dialog(cx),
+                    );
+                }
+            }))
             .capture_any_mouse_up(cx.listener(|view, event: &MouseUpEvent, window, cx| {
                 if event.button == MouseButton::Left {
+                    if view.tab_selection.release(cx.has_active_drag()) {
+                        cx.notify();
+                    }
                     view.release_bar_drag(window, cx);
                 }
             }))
@@ -1841,6 +1865,18 @@ impl Render for WorkspaceView {
                     cx.stop_propagation();
                     cx.notify();
                 } else {
+                    // Leave Escape available to a focused terminal or editor.
+                    if event.keystroke.key == "escape"
+                        && event.keystroke.modifiers == Modifiers::default()
+                        && view.menu.is_none()
+                        && view.rename.is_none()
+                        && view.palette.is_none()
+                        && !window.has_active_dialog(cx)
+                        && !settings::is_open(window, cx)
+                        && view.tab_selection.clear()
+                    {
+                        cx.notify();
+                    }
                     view.custom_key(event, window, cx);
                 }
             }))

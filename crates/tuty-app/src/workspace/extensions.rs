@@ -1131,7 +1131,7 @@ mod tests {
         let workspace = WorkspaceId::new();
         let tab = TabId::new();
         let id = SurfaceId::new();
-        let layout = Layout {
+        let mut layout = Layout {
             tree: Tree {
                 active: Some(workspace),
                 workspaces: vec![Workspace {
@@ -1173,6 +1173,21 @@ mod tests {
             recent_close: None,
             recent_tab: None,
         };
+        let terminal = SurfaceId::new();
+        let tabs = &mut layout.tree.workspaces[0].tabs;
+        tabs.push(Tab {
+            id: TabId::new(),
+            name: "Shell".into(),
+            left: terminal,
+            focus: terminal,
+            ..tabs[0].clone()
+        });
+        layout.surfaces.push(SurfaceInfo {
+            id: terminal,
+            session: Some(tuty_protocol::SessionId::new()),
+            extension: None,
+            ..layout.surfaces[0].clone()
+        });
         let mut host = None;
         let window = cx.add_window(|w, cx| {
             Startup::for_test().install(w, cx);
@@ -1226,11 +1241,16 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        for command in [Builtin::CloseTab, Builtin::CloseProject] {
+        for command in [Some(Builtin::CloseTab), Some(Builtin::CloseProject), None] {
             cx.update_window(window.into(), |_, w, cx| {
                 host.update(cx, |v, cx| {
                     assert!(v.extensions[&id].content.available("save", cx));
-                    v.perform(command, w, cx);
+                    if let Some(command) = command {
+                        v.perform(command, w, cx);
+                    } else {
+                        let group = layout.close_workspace(workspace).unwrap().targets;
+                        v.close_with_extensions(Some(super::PendingClose::Selected(group)), w, cx);
+                    }
                 });
             })
             .unwrap();

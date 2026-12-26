@@ -287,7 +287,33 @@ impl WorkspaceView {
                             ));
                         }
                     }
-                    menu.separator().item(item(Builtin::CloseTab, "Close Tab"))
+                    let menu = menu.separator();
+                    if let Some(group) = target.tab.and_then(|id| view.tab_selection.group(id)) {
+                        let targets = group.to_vec();
+                        let owner = owner.clone();
+                        menu.item(
+                            Item::new(format!("Close {} Tabs", targets.len()))
+                                .disabled(!view.available_at(Builtin::CloseTab, target, cx))
+                                .on_click(move |_, window, cx| {
+                                    let _ = owner.update(cx, |view, cx| {
+                                        if target.tab.and_then(|id| view.tab_selection.group(id))
+                                            == Some(targets.as_slice())
+                                            && view.available_at(Builtin::CloseTab, target, cx)
+                                        {
+                                            view.close_with_extensions(
+                                                Some(super::close::PendingClose::Selected(
+                                                    targets.clone(),
+                                                )),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }),
+                        )
+                    } else {
+                        menu.item(item(Builtin::CloseTab, "Close Tab"))
+                    }
                 }
                 MenuFor::Pane => {
                     let Some(pane) = target.surface.and_then(|id| view.panes.get(&id)) else {

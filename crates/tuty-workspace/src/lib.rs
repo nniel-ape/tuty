@@ -736,6 +736,7 @@ enum LayoutEdit {
 }
 enum CloseScope {
     Workspace(tuty_protocol::WorkspaceClose),
+    Selected(Vec<CloseTarget>),
     Single {
         target: CloseTarget,
         split_only: bool,
@@ -838,6 +839,23 @@ impl Connection {
                     }
                     let targets = match &scope {
                         CloseScope::Single { target, .. } => std::slice::from_ref(target),
+                        CloseScope::Selected(targets) => {
+                            let mut seen = HashSet::new();
+                            for target in targets {
+                                if target.pane.is_some()
+                                    || !target.tab.is_some_and(|tab| seen.insert(tab))
+                                    || store
+                                        .model
+                                        .workspace(target.workspace)
+                                        .map_err(invalid)?
+                                        .collapsed
+                                        == Some(true)
+                                {
+                                    return Err(invalid("expected distinct visible tabs"));
+                                }
+                            }
+                            targets.as_slice()
+                        }
                         CloseScope::Tabs { targets, .. } => targets.as_slice(),
                         CloseScope::Workspace(target) => {
                             store.model.check_workspace_close(target).map_err(invalid)?;
@@ -894,6 +912,12 @@ impl Connection {
                                         busy,
                                     }))
                                 }
+                                CloseScope::Selected(targets) => {
+                                    Ok(EditResult::Done(Response::ConfirmSelectedTabs {
+                                        targets,
+                                        busy,
+                                    }))
+                                }
                                 CloseScope::Tabs { .. } => Err(failure(
                                     ErrorCode::Busy,
                                     "a tab has a busy terminal; use --force to stop its job",
@@ -916,6 +940,12 @@ impl Connection {
                             });
                             (None, false)
                         }
+                        CloseScope::Selected(targets) => (
+                            None,
+                            targets
+                                .iter()
+                                .all(|target| target.bindings.iter().all(|(_, id)| id.is_some())),
+                        ),
                         CloseScope::Tabs { targets, undoable } => (
                             Some(
                                 targets
@@ -1549,6 +1579,14 @@ impl Connection {
                 Request::CloseSplit { target, confirmed } => {
                     self.change_layout(LayoutEdit::Close {
                         scope: CloseScope::Single { target, split_only: true, defer_tab: false }, confirmed,
+                    }).await?
+                }
+                Request::CloseSelectedTabs { targets, confirmed } => {
+                    if !(2..=512).contains(&targets.len()) {
+                        return Err(invalid("select between 2 and 512 tabs"));
+                    }
+                    self.change_layout(LayoutEdit::Close {
+                        scope: CloseScope::Selected(targets), confirmed,
                     }).await?
                 }
                 Request::CloseTabs { sessions, confirmed, undoable } => {

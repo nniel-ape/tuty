@@ -186,8 +186,11 @@ impl Worker {
             _ => None,
         };
         let closed = match &request {
-            Request::CloseWorkspace { target, .. } => target
-                .targets
+            Request::CloseWorkspace {
+                target: tuty_protocol::WorkspaceClose { targets, .. },
+                ..
+            }
+            | Request::CloseSelectedTabs { targets, .. } => targets
                 .iter()
                 .flat_map(|t| t.bindings.iter().map(|(id, _)| *id))
                 .collect(),
@@ -233,6 +236,12 @@ impl Worker {
                 if let Some((_, message)) = failures.first() {
                     anyhow::bail!("Reopened item. Could not start its terminal: {message}");
                 }
+            }
+            Response::ConfirmSelectedTabs { targets, busy } => {
+                self.update
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .confirm_close = Some((PendingClose::Selected(targets), busy));
             }
             Response::ConfirmClose { target, busy } => {
                 self.update
