@@ -1,5 +1,6 @@
 //! Local session owner. The GUI is a disposable client.
 mod automation;
+mod terminal_lifecycle;
 mod workspace;
 use anyhow::{Context, Result};
 use automation::Automation;
@@ -12,6 +13,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use terminal_lifecycle::Lifecycle;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -39,10 +41,7 @@ pub struct OpenWindow {
 struct Registry {
     sessions: HashMap<SessionId, Arc<Session>>,
     attachments: HashMap<SessionId, Uuid>,
-    running: HashSet<SessionId>,
-    lifecycle: Arc<tokio::sync::Notify>,
-    observing: HashSet<SessionId>,
-    awaiting_pid: HashSet<SessionId>,
+    lifecycle: Lifecycle,
     changes: tokio::sync::watch::Sender<()>,
     automation: Automation,
     sidebar_reveal: Option<SidebarReveal>,
@@ -61,10 +60,9 @@ impl Registry {
     ) -> Result<Response, Failure> {
         let id = match (thread, session) {
             (Some(thread), None) => {
-                let mut matches =
-                    self.automation.bindings.iter().filter(|(id, b)| {
-                        b.thread == thread && self.running.contains(id) && b.live()
-                    });
+                let mut matches = self.automation.bindings.iter().filter(|(id, b)| {
+                    b.thread == thread && self.lifecycle.is_running(id) && b.live()
+                });
                 let Some((&id, _)) = matches.next() else {
                     return Err(invalid(
                         "Codex session identification is not available yet. Try again after the conversation has been saved.",
@@ -95,111 +93,6 @@ impl Registry {
         })
     }
 
-    fn register(&mut self, session: Arc<Session>) {
-        self.running.insert(session.id);
-        let pid = session.info().pid;
-        if pid == 0 {
-            self.awaiting_pid.insert(session.id);
-        } else {
-            self.automation
-                .publish(session.target, EventKind::Started { pid });
-        }
-        self.sessions.insert(session.id, session);
-        self.lifecycle.notify_one();
-    }
-
-    fn observe_start(&mut self, id: SessionId, layout: &Model) {
-        if self.awaiting_pid.contains(&id) {
-            let session = &self.sessions[&id];
-            let info = session.info();
-            if info.pid != 0 {
-                self.awaiting_pid.remove(&id);
-                self.automation.publish(
-                    event_target(layout, session),
-                    EventKind::Started { pid: info.pid },
-                );
-            } else if info.status != Status::Running {
-                self.awaiting_pid.remove(&id);
-            }
-        }
-    }
-
-    fn subscribe_sessions(&mut self, registry: &Shared, store: &Arc<Mutex<Store>>) {
-        for id in self
-            .running
-            .difference(&self.observing)
-            .copied()
-            .collect::<Vec<_>>()
-        {
-            let changes = self.changes.clone();
-            let lifecycle = self.lifecycle.clone();
-            if let Some(session) = self.sessions.get(&id) {
-                let registry = Arc::downgrade(registry);
-                let store = Arc::downgrade(store);
-                match session.watch(move |exited, progress| {
-                    if let (Some(store), Some(registry)) = (store.upgrade(), registry.upgrade()) {
-                        let store = store.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
-                        registry.observe_start(id, &store.model);
-                        if let Some((snapshot, agent, binding)) = progress
-                            && registry.running.contains(&id)
-                            && let Some(session) = registry.sessions.get(&id)
-                        {
-                            let target = event_target(&store.model, session);
-                            if let Some(binding) = binding {
-                                registry.automation.bindings.insert(id, binding);
-                            } else {
-                                registry.automation.bindings.remove(&id);
-                            }
-                            registry.automation.terminal_agent(id, target, agent);
-                            if snapshot.revision != 0 {
-                                registry.automation.progress(id, target, snapshot, false);
-                            }
-                        }
-                    }
-                    changes.send_replace(());
-                    if exited {
-                        lifecycle.notify_one();
-                    }
-                }) {
-                    Ok(()) => {
-                        self.observing.insert(id);
-                    }
-                    Err(error) => {
-                        eprintln!("watch session: {error}");
-                        self.lifecycle.notify_one();
-                    }
-                }
-            }
-        }
-        self.observing.retain(|id| self.running.contains(id));
-    }
-
-    fn observe_exits(&mut self, layout: &Model) {
-        self.running.retain(|id| {
-            // The watcher updates the cache before acquiring the registry.
-            // Let it publish the confirmed start before processing a fast exit.
-            if self.awaiting_pid.contains(id) {
-                return true;
-            }
-            let session = &self.sessions[id];
-            let status = session.status();
-            if matches!(status, Status::Running) {
-                true
-            } else {
-                if self.mailboxes.remove(*id) {
-                    self.automation.activity_revision += 1;
-                }
-                self.mailbox_readers.remove(id);
-                self.automation
-                    .clear_activity(*id, event_target(layout, session));
-                self.automation
-                    .publish(event_target(layout, session), EventKind::Exited { status });
-                false
-            }
-        });
-    }
-
     fn live_session(&self, id: SessionId) -> Result<(), ErrorCode> {
         let session = self.sessions.get(&id).ok_or(ErrorCode::UnknownSession)?;
         let info = session.info();
@@ -224,9 +117,8 @@ impl Registry {
         let targets = match target {
             MessageTarget::Sessions { ids } => ids,
             MessageTarget::All => self
-                .running
-                .iter()
-                .copied()
+                .lifecycle
+                .running_sessions()
                 .filter(|id| Some(*id) != from && self.live_session(*id).is_ok())
                 .collect(),
             MessageTarget::Workspace { id } => {
@@ -426,7 +318,7 @@ impl Workspaces {
                 store
                     .model
                     .detached_sessions()
-                    .filter(|id| !registry.running.contains(id))
+                    .filter(|id| !registry.lifecycle.is_running(id))
                     .collect()
             };
             let targets = store.checkpoint_directories(directories, &exited_detached)?;
@@ -594,19 +486,7 @@ impl Server {
                 .into_iter()
                 .map(|session| (session.id, Arc::new(session)))
                 .collect();
-        let mut running = HashSet::new();
-        let mut awaiting_pid = HashSet::new();
-        for (&id, session) in &sessions {
-            let info = session.info();
-            if info.status == Status::Running {
-                running.insert(id);
-                // Only an owned startup placeholder needs a future Started event.
-                // Rediscovered live shells have already announced their PID.
-                if info.pid == 0 {
-                    awaiting_pid.insert(id);
-                }
-            }
-        }
+        let lifecycle = Lifecycle::from_discovered(&sessions);
         store.reconcile(|id| sessions.contains_key(&id))?;
         let completed: Vec<_> = store
             .pending_close()
@@ -634,11 +514,8 @@ impl Server {
             registry: Arc::new(Mutex::new(Registry {
                 sessions,
                 attachments: HashMap::new(),
-                lifecycle: Default::default(),
-                observing: HashSet::new(),
-                awaiting_pid,
+                lifecycle,
                 changes: tokio::sync::watch::channel(()).0,
-                running,
                 mailboxes: Default::default(),
                 mailbox_readers: HashMap::new(),
                 sidebar_reveal: None,
@@ -679,26 +556,22 @@ impl Server {
                 .clone()
                 .checkpoint(self.registry.clone(), checkpoint_signal),
         );
-        let lifecycle = self
+        let lifecycle_refresh = self
             .registry
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .lifecycle
-            .clone();
-        lifecycle.notify_one();
+            .refresh_signal();
+        lifecycle_refresh.notify_one();
         let mut refresh = JoinSet::new();
         let result = loop {
             tokio::select! {
                 _ = &mut shutdown => break Ok(()),
                 Some(done) = refresh.join_next(), if !refresh.is_empty() => done?,
-                _ = lifecycle.notified(), if refresh.is_empty() => {
+                _ = lifecycle_refresh.notified(), if refresh.is_empty() => {
                     let registry = self.registry.clone();
                     let store = self.workspaces.store.clone();
-                    refresh.spawn_blocking(move || {
-                        registry.lock().unwrap_or_else(|e| e.into_inner()).subscribe_sessions(&registry,&store);
-                        let store = store.lock().unwrap_or_else(|e| e.into_inner());
-                        registry.lock().unwrap_or_else(|e| e.into_inner()).observe_exits(&store.model);
-                    });
+                    refresh.spawn_blocking(move || terminal_lifecycle::refresh(&registry, &store));
                 },
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 connection = self.listener.accept() => {
@@ -1830,7 +1703,7 @@ impl Connection {
                         let (snapshot, changed) = session.set_progress(progress).map_err(operation_error)?;
                         let store = store.lock().unwrap_or_else(|e| e.into_inner());
                         let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
-                        if registry.running.contains(&id) {
+                        if registry.lifecycle.is_running(&id) {
                             registry.automation.progress(id, event_target(&store.model, &session), snapshot, changed);
                             if changed { registry.changes.send_replace(()); }
                         }
@@ -1854,7 +1727,7 @@ impl Connection {
                         let status = session.acknowledge(expected).map_err(operation_error)?;
                         let store = store.lock().unwrap_or_else(|e| e.into_inner());
                         let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
-                        if registry.running.contains(&id) {
+                        if registry.lifecycle.is_running(&id) {
                             registry.automation.terminal_agent(id, event_target(&store.model, &session), status);
                             registry.changes.send_replace(());
                         }
