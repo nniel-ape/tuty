@@ -105,3 +105,5 @@ Tuty applies built-in defaults, application settings, the project file and perso
 Editor exclusion paths are relative to the project and apply to the tree, Quick Open and project search. Scratch starts in the configured directory on its first launch, provided the directory exists inside the project. Changing the setting keeps the existing session and its working directory. Changes to `.tuty/config.toml` are reapplied while Tuty runs. An invalid file shows an error and keeps the last valid project settings. Removing it restores inherited values.
 
 A project file configures presentation and capabilities. User commands and hooks come from the separate user configuration described in [Automation](automation.md). Disabling an extension prevents new instances from opening. An existing instance remains available until its normal checked close.
+
+Control-Tab visits recent tabs across all workspaces. In Settings → Keybindings, enable **Current workspace only** to limit the list. Control-Command-Tab selects workspaces. Hold Control, use Shift to reverse, then release Control to switch or press Escape to cancel.

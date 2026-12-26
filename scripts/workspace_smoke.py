@@ -484,6 +484,9 @@ def main():
         mark("tab-switched", "Alpha", session)
         layout("close_tab", workspace=a, tab=extra_tab["id"])
 
+        window.command("key ctrl-tab")
+        until(lambda: switch_selected("tab", workspace(b)["active_tab"]))
+        window.command("key escape")
         window.command("key ctrl-cmd-tab")
         until(lambda: switch_selected("workspace", b))
         assert tree()["tree"]["active"] == a

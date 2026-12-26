@@ -7,29 +7,27 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use tuty_protocol::{LayoutAction, Request, Tab, TabId, Tree, WorkspaceId};
 
 #[derive(Default)]
 pub(super) struct History {
     workspaces: Vec<WorkspaceId>,
-    tabs: HashMap<WorkspaceId, Vec<TabId>>,
+    tabs: Vec<TabId>,
 }
 
 impl History {
     pub(super) fn observe(&mut self, tree: &Tree) {
         self.workspaces.retain(|&id| tree.workspace(id).is_some());
-        self.tabs.retain(|&id, history| {
-            let Some(workspace) = tree.workspace(id) else {
-                return false;
-            };
-            history.retain(|id| workspace.tabs.iter().any(|tab| tab.id == *id));
-            !history.is_empty()
+        self.tabs.retain(|id| {
+            tree.workspaces
+                .iter()
+                .any(|w| w.tabs.iter().any(|t| t.id == *id))
         });
         if let Some(workspace) = tree.active_workspace() {
             remember(&mut self.workspaces, workspace.id);
             if let Some(tab) = workspace.visible_tab() {
-                remember(self.tabs.entry(workspace.id).or_default(), tab.id);
+                remember(&mut self.tabs, tab.id);
             }
         }
     }
@@ -41,12 +39,24 @@ impl History {
                     .map(Target::Workspace)
                     .collect(),
             ),
-            Mode::Tabs => {
-                let workspace = tree.workspace(origin.workspace?)?;
-                let history = self.tabs.get(&workspace.id).map_or(&[][..], Vec::as_slice);
+            Mode::Tabs | Mode::All => {
+                let ids: Vec<_> = tree
+                    .workspaces
+                    .iter()
+                    .filter(|w| matches!(mode, Mode::All) || Some(w.id) == origin.workspace)
+                    .flat_map(|w| w.tabs.iter().map(|t| (t.id, w.id)))
+                    .collect();
+                let visited: Vec<_> = self
+                    .tabs
+                    .iter()
+                    .copied()
+                    .filter(|id| ids.iter().any(|(t, _)| t == id))
+                    .collect();
                 Some(
-                    in_visit_order(history, workspace.tabs.iter().map(|tab| tab.id))
-                        .map(Target::Tab)
+                    in_visit_order(&visited, ids.iter().map(|p| p.0))
+                        .filter_map(|id| {
+                            ids.iter().find(|p| p.0 == id).map(|p| Target::Tab(p.1, id))
+                        })
                         .collect(),
                 )
             }
@@ -73,6 +83,7 @@ fn in_visit_order<T: Copy + Eq>(
 
 #[derive(Clone, Copy)]
 enum Mode {
+    All,
     Tabs,
     Workspaces,
 }
@@ -80,13 +91,15 @@ enum Mode {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Workspace(WorkspaceId),
-    Tab(TabId),
+    Tab(WorkspaceId, TabId),
 }
 
 impl Target {
-    fn tab(self, tree: &Tree, origin: Origin) -> Option<&Tab> {
-        let Self::Tab(id) = self else { return None };
-        let workspace = tree.workspace(origin.workspace?)?;
+    fn tab(self, tree: &Tree, _origin: Origin) -> Option<&Tab> {
+        let Self::Tab(workspace, id) = self else {
+            return None;
+        };
+        let workspace = tree.workspace(workspace)?;
         workspace.tabs.iter().find(|tab| tab.id == id)
     }
 
@@ -96,12 +109,9 @@ impl Target {
                 tree.workspace(workspace)?;
                 Some(LayoutAction::ActivateWorkspace { workspace })
             }
-            Self::Tab(tab) => {
+            Self::Tab(workspace, tab) => {
                 self.tab(tree, origin)?;
-                Some(LayoutAction::ActivateTab {
-                    workspace: origin.workspace?,
-                    tab,
-                })
+                Some(LayoutAction::ActivateTab { workspace, tab })
             }
         }
     }
@@ -117,7 +127,9 @@ pub(super) struct Switcher {
 
 impl Switcher {
     fn new(origin: Origin, mode: Mode, candidates: Vec<Target>, backwards: bool) -> Option<Self> {
-        if candidates.len() < 2 {
+        if candidates.is_empty()
+            || (candidates.len() < 2 && (origin.tab.is_some() || !matches!(mode, Mode::All)))
+        {
             return None;
         }
         let mut switcher = Self {
@@ -127,7 +139,9 @@ impl Switcher {
             selected: 0,
             scroll: ScrollHandle::new(),
         };
-        switcher.advance(backwards);
+        if origin.tab.is_some() || !matches!(mode, Mode::All) || backwards {
+            switcher.advance(backwards);
+        }
         Some(switcher)
     }
 
@@ -160,7 +174,7 @@ impl Switcher {
         if origin != self.origin
             || match target {
                 Target::Workspace(id) => origin.workspace == Some(id),
-                Target::Tab(id) => origin.tab == Some(id),
+                Target::Tab(_, id) => origin.tab == Some(id),
             }
         {
             return None;
@@ -233,8 +247,14 @@ impl WorkspaceView {
         let origin = self.origin();
         let mode = if key.modifiers.platform {
             Mode::Workspaces
-        } else {
+        } else if crate::settings::installed(cx)
+            && crate::settings::current(cx)
+                .keybindings
+                .current_workspace_only
+        {
             Mode::Tabs
+        } else {
+            Mode::All
         };
         let Some(switcher) = self
             .switch_history
@@ -296,6 +316,7 @@ impl WorkspaceView {
         let theme = cx.theme();
         let title = match switcher.mode {
             Mode::Tabs => "Tabs",
+            Mode::All => "Recent Tabs",
             Mode::Workspaces => "Workspaces",
         };
         let row_height = (window.rem_size() * 1.8).max(px(32.));
@@ -316,7 +337,7 @@ impl WorkspaceView {
                             IconName::Folder,
                         )
                     }
-                    Target::Tab(id) => {
+                    Target::Tab(workspace, id) => {
                         let tab = target.tab(tree, switcher.origin)?;
                         let icon = if tab.right.is_some() {
                             IconName::Columns2
@@ -326,7 +347,14 @@ impl WorkspaceView {
                         (
                             format!("switch-tab-{id}"),
                             self.tab_title(tab, cx),
-                            None,
+                            if matches!(switcher.mode, Mode::All) {
+                                Some(
+                                    self.effective_workspace_name(tree.workspace(workspace)?)
+                                        .to_owned(),
+                                )
+                            } else {
+                                None
+                            },
                             icon,
                         )
                     }

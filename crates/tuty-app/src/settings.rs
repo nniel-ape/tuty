@@ -123,6 +123,7 @@ pub(crate) enum Cursor {
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Keybindings {
+    pub current_workspace_only: bool,
     pub commands: BTreeMap<String, String>,
 }
 
@@ -1511,7 +1512,7 @@ impl Render for Panel {
                         setting("Focus agent waiting for input", "Select the waiting pane when opening a split from the sidebar."),
                         |a| &mut a.agents.focus,
                     ))),
-            8 => body.child(group("Workspace shortcuts").child(self.keybinding_settings(cx))),
+            8 => body.child(group("Tab Switching").child(toggle(setting("Current workspace only", "Turn off to switch across all workspaces with Control-Tab."), |a| &mut a.keybindings.current_workspace_only))).child(group("Workspace shortcuts").child(self.keybinding_settings(cx))),
             _ => body.child(group("Automation").child(div().text_sm().child(
                 "Automation commands and hooks are configured in the user config.toml. Project settings describe the workspace interface.",
             ))),
