@@ -396,11 +396,14 @@ def main():
             ui.command("key enter")
             until(lambda: not ui.by_id("rename-field"))
 
-        def switch(target, cancel=False):
+        def switch(target, cancel=False, click=False):
             ui.command("key ctrl-tab")
             until(lambda: selected("switch-" + target))
             if cancel:
                 ui.command("key x escape")
+            elif click:
+                ui.command("click id:switch-" + target + " right")
+                until(lambda: not ui.by_id("navigation-switcher"))
             ui.command("up 8 8 mods=control")
             until(lambda: not ui.by_id("navigation-switcher"))
 
@@ -446,8 +449,9 @@ def main():
         mark(top, "canceled-mru")
         switch("tab-" + b)
         until(lambda: ui.ready(top) and selected("tab-" + b))
-        switch("layout-0")
+        switch("layout-0", click=True)
         until(lambda: selected("layout-0") and ui.ready(top))
+        mark(top, "layout-pointer-switch")
         assert ui.by_id("pane-" + right)
         # Re-selecting the already active service tab is explicit navigation,
         # even though its tree revision and focused session do not change.

@@ -191,10 +191,17 @@ pub(super) struct Switcher {
     candidates: Vec<Target>,
     selected: usize,
     scroll: ScrollHandle,
+    pointer: Point<Pixels>,
 }
 
 impl Switcher {
-    fn new(origin: Origin, mode: Mode, candidates: Vec<Target>, backwards: bool) -> Option<Self> {
+    fn new(
+        origin: Origin,
+        mode: Mode,
+        candidates: Vec<Target>,
+        backwards: bool,
+        pointer: Point<Pixels>,
+    ) -> Option<Self> {
         if candidates.is_empty()
             || (candidates.len() < 2
                 && (origin.tab.is_some() || origin.scene.is_some() || !matches!(mode, Mode::All)))
@@ -207,6 +214,7 @@ impl Switcher {
             candidates,
             selected: 0,
             scroll: ScrollHandle::new(),
+            pointer,
         };
         if origin.tab.is_some() || origin.scene.is_some() || !matches!(mode, Mode::All) || backwards
         {
@@ -219,6 +227,10 @@ impl Switcher {
         let count = self.candidates.len();
         self.selected = (self.selected + if backwards { count - 1 } else { 1 }) % count;
         self.scroll.scroll_to_item(self.selected);
+    }
+
+    fn target_index(&self, target: Target) -> Option<usize> {
+        self.candidates.iter().position(|&item| item == target)
     }
 
     fn reconcile(&mut self, origin: Origin, tree: &Tree, scenes: &Scenes) -> Option<()> {
@@ -238,11 +250,11 @@ impl Switcher {
         {
             return None;
         }
-        self.selected = self
-            .candidates
-            .iter()
-            .position(|&target| target == selected)?;
-        self.scroll.scroll_to_item(self.selected);
+        let index = self.target_index(selected)?;
+        if self.selected != index {
+            self.selected = index;
+            self.scroll.scroll_to_item(self.selected);
+        }
         Some(())
     }
 
@@ -259,6 +271,13 @@ impl Switcher {
         }
         target.action(tree)
     }
+}
+
+fn switcher_mouse_matches(held: MouseButton, button: MouseButton) -> bool {
+    held == button
+        // GPUI maps a macOS Control-primary press to Right. If Control
+        // is released first, the corresponding release arrives as Left.
+        || cfg!(target_os = "macos") && held == MouseButton::Right && button == MouseButton::Left
 }
 
 impl WorkspaceView {
@@ -306,6 +325,7 @@ impl WorkspaceView {
             if key.key == "escape" {
                 self.dismiss_switcher(window, cx);
             } else if chord {
+                switcher.pointer = window.mouse_position();
                 switcher.advance(key.modifiers.shift);
                 cx.notify();
             }
@@ -347,7 +367,15 @@ impl WorkspaceView {
         let Some(switcher) = self
             .switch_history
             .candidates(tree, origin, mode, &self.scenes)
-            .and_then(|candidates| Switcher::new(origin, mode, candidates, key.modifiers.shift))
+            .and_then(|candidates| {
+                Switcher::new(
+                    origin,
+                    mode,
+                    candidates,
+                    key.modifiers.shift,
+                    window.mouse_position(),
+                )
+            })
         else {
             return false;
         };
@@ -399,6 +427,60 @@ impl WorkspaceView {
         {
             self.dismiss_switcher(window, cx);
         }
+    }
+
+    pub(super) fn switcher_mouse_capture(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        (self.switcher.is_some() || self.switcher_mouse_held.is_some()).then(|| {
+            let view = cx.entity();
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    // Capture the remainder of an owned press even when its
+                    // destination has already replaced the switcher.
+                    let press_view = view.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Capture {
+                            press_view.update(cx, |view, _| {
+                                if view
+                                    .switcher_mouse_held
+                                    .is_some_and(|held| switcher_mouse_matches(held, event.button))
+                                {
+                                    view.switcher_mouse_held = None;
+                                }
+                            });
+                        }
+                    });
+                    let release_view = view.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            release_view.update(cx, |view, cx| {
+                                if view
+                                    .switcher_mouse_held
+                                    .is_some_and(|held| switcher_mouse_matches(held, event.button))
+                                {
+                                    view.switcher_mouse_held = None;
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                }
+                            });
+                        }
+                    });
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Capture
+                            && view.read(cx).switcher.is_none()
+                            && let Some(button) = event.pressed_button
+                            && view
+                                .read(cx)
+                                .switcher_mouse_held
+                                .is_some_and(|held| switcher_mouse_matches(held, button))
+                        {
+                            cx.stop_propagation();
+                        }
+                    });
+                },
+            )
+            .absolute()
+        })
     }
 
     pub(super) fn switcher_element(
@@ -479,6 +561,34 @@ impl WorkspaceView {
                     .h(row_height)
                     .rounded_md()
                     .text_sm()
+                    .cursor_pointer()
+                    .on_mouse_move(cx.listener(move |view, event: &MouseMoveEvent, _, cx| {
+                        if let Some(switcher) = &mut view.switcher
+                            && switcher.pointer != event.position
+                            && let Some(index) = switcher.target_index(target)
+                            && switcher.selected != index
+                        {
+                            switcher.selected = index;
+                            cx.notify();
+                        }
+                    }))
+                    .on_any_mouse_down(cx.listener(
+                        move |view, event: &MouseDownEvent, window, cx| {
+                            // The switcher owns both buttons on macOS because GPUI
+                            // clears the Control flag when converting Control-click.
+                            if (event.button == MouseButton::Left
+                                || cfg!(target_os = "macos") && event.button == MouseButton::Right)
+                                && let Some(switcher) = &mut view.switcher
+                                && let Some(index) = switcher.target_index(target)
+                            {
+                                view.switcher_mouse_held = Some(event.button);
+                                switcher.selected = index;
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                view.confirm_switcher(window, cx);
+                            }
+                        },
+                    ))
                     .when(selected, |row| row.bg(theme.list_active))
                     .child(
                         Icon::new(icon)
@@ -512,6 +622,18 @@ impl WorkspaceView {
                 .items_center()
                 .bg(rgba(0x0000003b))
                 .occlude()
+                .on_any_mouse_down(cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                    if view.switcher.is_some() {
+                        view.switcher_mouse_held = Some(event.button);
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }))
+                .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, _| {
+                    if let Some(switcher) = &mut view.switcher {
+                        switcher.pointer = event.position;
+                    }
+                }))
                 .child(
                     div()
                         .id("navigation-switcher")
@@ -555,7 +677,7 @@ impl WorkspaceView {
                                 .border_color(theme.border)
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Release Ctrl to switch · Esc to cancel"),
+                                .child("Release Ctrl or click to switch · Esc to cancel"),
                         )
                         .with_animation(
                             "switcher-entrance",
@@ -644,20 +766,29 @@ mod tests {
         settings::Startup,
         workspace::{
             WorkspaceView,
-            connection::{Connection, Update},
+            connection::{Command, Connection, Update},
         },
     };
     use gpui_kit::{
-        AppContext, InputEvent, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext,
+        AppContext, Entity, InputEvent, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext,
         VisualTestContext, base::Root, test::TestWindowExt,
     };
-    use tuty_protocol::{Layout, Tree, WorkspaceId};
+    use std::sync::mpsc::Receiver;
+    use tuty_protocol::{Layout, LayoutAction, Request, Tree, WorkspaceId};
 
-    #[gpui_kit::test]
-    fn canceling_the_switcher_prevents_activation_on_release(cx: &mut TestAppContext) {
+    fn workspace_fixture<const N: usize>(
+        cx: &mut TestAppContext,
+        names: [&str; N],
+    ) -> (
+        VisualTestContext,
+        Entity<WorkspaceView>,
+        Receiver<Command>,
+        [WorkspaceId; N],
+    ) {
         cx.update(gpui_kit::init);
         let (connection, requests) = Connection::for_test();
-        let workspaces = ["Alpha", "Beta"].map(|name| tuty_protocol::Workspace {
+        let workspaces = names.map(|name| tuty_protocol::Workspace {
             id: WorkspaceId::new(),
             name: name.into(),
             root: name.into(),
@@ -666,7 +797,7 @@ mod tests {
             active_tab: None,
             collapsed: None,
         });
-        let active = workspaces[0].id;
+        let ids = workspaces.each_ref().map(|workspace| workspace.id);
         let mut workspace_view = None;
         let window = cx.add_window(|window, cx| {
             Startup::for_test().install(window, cx);
@@ -687,7 +818,7 @@ mod tests {
                                 connected: Some(true),
                                 layout: Some(Layout {
                                     tree: Tree {
-                                        active: Some(active),
+                                        active: Some(ids[0]),
                                         workspaces: workspaces.into(),
                                         ..Tree::default()
                                     },
@@ -708,7 +839,17 @@ mod tests {
                 })
                 .unwrap()
         });
-        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        (
+            VisualTestContext::from_window(window.into(), cx),
+            view,
+            requests,
+            ids,
+        )
+    }
+
+    #[gpui_kit::test]
+    fn canceling_the_switcher_prevents_activation_on_release(cx: &mut TestAppContext) {
+        let (mut cx, view, requests, [active, _]) = workspace_fixture(cx, ["Alpha", "Beta"]);
         cx.simulate_modifiers_change(Modifiers {
             control: true,
             platform: true,
@@ -775,5 +916,122 @@ mod tests {
                 "a fresh press with one choice passes through"
             );
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn pointer_and_keyboard_share_selection_and_capture_control_click(cx: &mut TestAppContext) {
+        let (mut cx, view, requests, [_, beta, gamma, removed]) =
+            workspace_fixture(cx, ["Alpha", "Beta", "Gamma", "Removed"]);
+        let control = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        cx.simulate_modifiers_change(control);
+        cx.simulate_keystrokes("ctrl-cmd-tab");
+        let gamma_row = format!("switch-workspace-{gamma}");
+        let position = cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(format!("switch-workspace-{beta}")).selected(),
+                Some(true)
+            );
+            window.find(gamma_row.clone()).bounds().center()
+        });
+        let motion = MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: control,
+        };
+        cx.simulate_event(motion.clone());
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(gamma_row.clone()).selected(), Some(true));
+        });
+
+        cx.simulate_keystrokes("ctrl-cmd-shift-tab");
+        cx.simulate_event(motion);
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(format!("switch-workspace-{beta}")).selected(),
+                Some(true)
+            );
+            let stale_position = window
+                .find(format!("switch-workspace-{removed}"))
+                .bounds()
+                .center();
+            view.update(cx, |view, cx| {
+                let mut layout = view.layout.clone().unwrap();
+                layout
+                    .tree
+                    .workspaces
+                    .retain(|workspace| workspace.id != removed);
+                view.apply(
+                    Update {
+                        layout: Some(layout),
+                        ..Update::default()
+                    },
+                    window,
+                    cx,
+                );
+            });
+            let stale_press = window.dispatch_event(
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: stale_position,
+                    modifiers: control,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!stale_press.propagate);
+            assert!(view.read(cx).switcher.is_some());
+            assert!(requests.try_recv().is_err());
+            window.dispatch_event(
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: stale_position,
+                    modifiers: control,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        // The native macOS backend reports Control-primary as Right with Control cleared.
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.read(|cx| assert!(view.read(cx).switcher.is_none()));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Command::Request {
+                request: Request::Layout(LayoutAction::ActivateWorkspace { workspace }),
+                ..
+            }) if workspace == gamma
+        ));
+        cx.simulate_modifiers_change(Modifiers::default());
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let release = window.dispatch_event(
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!release.propagate);
+        });
+        assert!(requests.try_recv().is_err());
     }
 }

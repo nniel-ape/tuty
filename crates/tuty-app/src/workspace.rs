@@ -254,6 +254,7 @@ pub(super) struct WorkspaceView {
     palette: Option<Palette>,
     switcher: Option<Switcher>,
     switcher_tab_held: bool,
+    switcher_mouse_held: Option<MouseButton>,
     zoomed: Option<SurfaceId>,
     switch_history: History,
     _switcher_keys: Subscription,
@@ -416,6 +417,7 @@ impl WorkspaceView {
             palette: None,
             switcher: None,
             switcher_tab_held: false,
+            switcher_mouse_held: None,
             zoomed: None,
             switch_history: History::default(),
             _switcher_keys: switcher_keys,
@@ -2135,6 +2137,7 @@ impl Render for WorkspaceView {
             }))
             .map(|root| self.bind_commands(root, cx))
             .flex_col()
+            .children(self.switcher_mouse_capture(cx))
             .when(!zoomed, |el| {
                 el.child(self.workspace_toolbar(sidebar, window, cx))
             })

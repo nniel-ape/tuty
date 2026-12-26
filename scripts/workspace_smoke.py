@@ -65,6 +65,10 @@ def main():
         def switch_selected(kind, id):
             return any(row.get("selected") and row["visible"] for row in shown(f"switch-{kind}-{id}"))
 
+        def row_edge(kind, id):
+            bounds = shown(f"switch-{kind}-{id}")[0]["bounds"]
+            return f"{int(bounds['x'] + bounds['width'] - 6)} {int(bounds['y'] + bounds['height'] / 2)}"
+
         def release_control():
             # Driver key commands dispatch key events, so use the pointer
             # command's modifier restoration to dispatch the Control release.
@@ -203,14 +207,58 @@ def main():
         until(lambda: switch_selected("tab", recent))
         assert workspace(a)["active_tab"] == tab_a
         assert shown(f"switch-tab-{tab_b}")
+        # A non-activating middle press keeps Control held across driver commands.
+        window.command("down 8 8 middle mods=control")
+        window.command(f"move id:switch-tab-{oldest}")
+        until(lambda: switch_selected("tab", oldest))
+        window.command("key ctrl-shift-tab")
+        until(lambda: switch_selected("tab", recent))
+        window.command(f"move id:switch-tab-{oldest}")
+        assert switch_selected("tab", recent), "the stationary pointer reclaimed keyboard selection"
+        window.command(f"move id:switch-tab-{tab_b}")
+        until(lambda: switch_selected("tab", tab_b))
+        window.command(f"move id:switch-tab-{oldest}")
+        until(lambda: switch_selected("tab", oldest))
+        window.command("wait 130")
+        window.command("screenshot " + str(root / "tab-switcher-hover.png"))
+        window.command(f"up id:switch-tab-{oldest} middle")
+        until(lambda: workspace(a)["active_tab"] == oldest and not shown("navigation-switcher"))
+        oldest_surface = next(tab["left"] for tab in workspace(a)["tabs"] if tab["id"] == oldest)
+        until(lambda: any(element["focused"] for element in pane(oldest_surface)))
+        layout("activate_tab", workspace=a, tab=recent)
+        until(lambda: pane(recent_surface))
+        layout("activate_tab", workspace=a, tab=tab_a)
+        mark("before-keyboard-tab-switch", "Alpha", session)
+        window.command("key ctrl-tab")
+        until(lambda: switch_selected("tab", recent))
+        click_point = row_edge("tab", oldest)
+        window.command("key escape")
+        release_control()
+        window.command(f"move {click_point}")
+        window.command("key ctrl-tab")
+        until(lambda: switch_selected("tab", recent))
         window.command("key ctrl-tab")
         until(lambda: switch_selected("tab", oldest))
         window.command("key ctrl-shift-tab")
         until(lambda: switch_selected("tab", recent))
+        window.command(f"move id:switch-tab-{tab_b}")
+        until(lambda: switch_selected("tab", tab_b))
         window.command("key x cmd-t escape")
         release_control()
         mark("canceled-tab-switch", "Alpha", session)
         assert len(workspace(a)["tabs"]) == 3
+
+        window.command("key ctrl-tab")
+        until(lambda: switch_selected("tab", recent))
+        window.command(f"down {row_edge('tab', oldest)} mods=control")
+        until(lambda: not shown("navigation-switcher") and workspace(a)["active_tab"] == oldest)
+        until(lambda: any(element["focused"] for element in pane(oldest_surface)))
+        window.command(f"up {click_point}")
+        assert workspace(a)["active_tab"] == oldest
+        layout("activate_tab", workspace=a, tab=recent)
+        until(lambda: pane(recent_surface))
+        layout("activate_tab", workspace=a, tab=tab_a)
+        mark("after-pointer-tab-switch", "Alpha", session)
 
         window.command("key ctrl-tab")
         until(lambda: switch_selected("tab", recent))
@@ -227,7 +275,7 @@ def main():
         release_control()
         assert workspace(a)["active_tab"] == tab_a
         layout("close_tab", workspace=a, tab=oldest)
-        checked.append("tab switcher MRU, reverse traversal, input isolation, release and stale target cancellation")
+        checked.append("tab switcher hover, keyboard handoff, edge click, focus, Escape and stale target cancellation")
 
         window.command("screenshot " + str(root / "main-dark.png"))
         window.command("click id:toggle-sidebar")
@@ -507,8 +555,16 @@ def main():
         mark("workspace-switched", "Beta", second["session"]["id"])
         window.command("key ctrl-cmd-tab")
         until(lambda: switch_selected("workspace", a))
-        release_control()
+        point = row_edge("workspace", a)
+        # GPUI emits a Right press with Control cleared for macOS Control-primary.
+        window.command(f"down {point} right")
+        until(lambda: not shown("navigation-switcher"))
         mark("workspace-returned", "Alpha", session)
+        # If Control is released first, GPUI delivers a Left release.
+        release_control()
+        assert tree()["tree"]["active"] == a
+        assert any(element["focused"] for element in pane(surface))
+        assert not window.command("find role:menu")["elements"]
         window.command("key ctrl-tab")
         until(lambda: switch_selected("tab", workspace(b)["active_tab"]))
         release_control()
@@ -525,10 +581,24 @@ def main():
         assert workspace(a)["tabs"][0]["focus"] == surface
 
         extra_projects = [project(f"Project {index}") for index in range(9)]
+        layout("activate_workspace", workspace=b)
+        mark("seed-workspace-mru", "Beta", second["session"]["id"])
         layout("activate_workspace", workspace=a)
         layout("rename_tab", tab=original_tab, name="Workspace switcher test")
         until(lambda: any(row["label"] == "Workspace switcher test" for row in shown(f"tab-{original_tab}")))
         mark("before-workspace-wrap", "Alpha", session)
+        window.command("key ctrl-cmd-tab")
+        until(lambda: switch_selected("workspace", b))
+        offscreen = next(
+            id for id in extra_projects
+            if not any(row["visible"] for row in shown(f"switch-workspace-{id}"))
+        )
+        window.command(f"scroll id:switch-workspace-{b} 0 -500 line")
+        until(lambda: any(row["visible"] for row in shown(f"switch-workspace-{offscreen}")))
+        window.command(f"move id:switch-workspace-{offscreen}")
+        until(lambda: switch_selected("workspace", offscreen))
+        window.command("key escape")
+        release_control()
         window.command("key ctrl-cmd-shift-tab")
         until(lambda: any(switch_selected("workspace", id) for id in extra_projects))
         window.command("key escape")
@@ -538,7 +608,7 @@ def main():
             for tab in workspace(id)["tabs"]:
                 layout("close_tab", workspace=id, tab=tab["id"])
             layout("close_workspace", workspace=id)
-        checked.append("workspace switcher wraps and restores the previous live focused pane")
+        checked.append("workspace switcher accepts the mapped Control-click, scrolls, wraps and restores pane focus")
 
         layout("move", surface=surface, placement={"placement": "right", "tab": original_tab})
         until(lambda: workspace(a)["tabs"][0]["right"] == surface and pane(surface))
