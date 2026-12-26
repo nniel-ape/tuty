@@ -37,6 +37,7 @@ impl Setting {
             field: field.into_any_element(),
             extra: None,
             click: None,
+            reset: None,
         }
     }
 }
@@ -50,6 +51,13 @@ pub(super) struct Row {
     field: AnyElement,
     extra: Option<AnyElement>,
     click: Option<LabelClick>,
+    reset: Option<AnyElement>,
+}
+
+pub(super) enum ResetTarget {
+    Default,
+    Project,
+    Shortcut(&'static str),
 }
 
 impl Row {
@@ -60,7 +68,75 @@ impl Row {
             field: field.into_any_element(),
             extra: None,
             click: None,
+            reset: None,
         }
+    }
+
+    pub fn preference<T: Clone + PartialEq + 'static>(
+        self,
+        panel: &Panel,
+        field: Field<T>,
+        cx: &Context<Panel>,
+    ) -> Self {
+        let default = (field.get)(&panel.defaults);
+        if (field.get)(&panel.store.read(cx).appearance) == default {
+            return self;
+        }
+        let default = default.clone();
+        self.reset_with(ResetTarget::Default, cx, move |prefs| {
+            *(field.edit)(prefs) = default.clone()
+        })
+    }
+
+    pub fn reset_with(
+        mut self,
+        target: ResetTarget,
+        cx: &Context<Panel>,
+        edit: impl Fn(&mut Appearance) + 'static,
+    ) -> Self {
+        let Some(option) = self.setting else {
+            return self;
+        };
+        let id = match target {
+            ResetTarget::Default => format!("reset-{}", option.id()),
+            ResetTarget::Project => format!("inherit-{}", option.id()),
+            ResetTarget::Shortcut(key) => format!("reset-shortcut-{key}"),
+        };
+        let label = if matches!(target, ResetTarget::Project) {
+            format!("Remove {} override and inherit", option.label)
+        } else {
+            format!("Reset {} to default", option.label)
+        };
+        let panel = cx.weak_entity();
+        let reset = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+            let _ = panel.update(cx, |panel, cx| {
+                panel.cancel_recording();
+                panel
+                    .store
+                    .update(cx, |store, cx| store.change(window, cx, &edit));
+                panel.sync_selects(window, cx);
+                // The reset button disappears. Keep keyboard input in Settings.
+                panel.search.read(cx).focus_handle(cx).focus(window, cx);
+            });
+        });
+        let keyboard_reset = reset.clone();
+        self.reset = Some(
+            crate::hint(format!("hint-{id}"), label.clone())
+                // Return normally confirms the surrounding dialog.
+                .on_action(move |_: &gpui_kit::base::actions::Confirm, window, cx| {
+                    keyboard_reset(window, cx);
+                })
+                .child(
+                    Button::new(id)
+                        .small()
+                        .ghost()
+                        .label("↺")
+                        .accessibility_label(label)
+                        .on_click(move |_, window, cx| reset(window, cx)),
+                )
+                .into_any_element(),
+        );
+        self
     }
 
     pub fn keywords(mut self, text: &str) -> Self {
@@ -108,7 +184,7 @@ impl RenderOnce for Row {
             .aria_label(option.label)
             .aria_description(option.help)
             .min_w_0()
-            .when(!stacked, |d| d.flex_1())
+            .flex_1()
             .flex()
             .flex_col()
             .gap_1()
@@ -131,7 +207,16 @@ impl RenderOnce for Row {
                 .flex()
                 .when(stacked, |d| d.flex_col().gap_2())
                 .when(!stacked, |d| d.items_center().justify_between().gap_5())
-                .child(caption)
+                .child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1()
+                        .when(!stacked, |d| d.flex_1())
+                        .child(caption)
+                        .children(self.reset),
+                )
                 .child(
                     div()
                         .flex()

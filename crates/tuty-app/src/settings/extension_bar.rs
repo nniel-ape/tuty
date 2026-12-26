@@ -86,7 +86,7 @@ impl ExtensionItem {
     pub const Editor: Self = Self("editor");
     #[allow(non_upper_case_globals)]
     pub const Git: Self = Self("git");
-    const USAGE_LIMITS: Self = Self("usage-limits");
+    pub(crate) const USAGE_LIMITS: Self = Self("usage-limits");
 
     pub fn all() -> impl Iterator<Item = Self> {
         crate::workspace::registered_bar_items().map(|(_, item)| Self(item.id))

@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Check row defaults, personal overrides and filtered keyboard resets."""
+import os
+from pathlib import Path
+import tempfile
+import tomllib
+
+from smoke import AppProcess, Window, Wire, until
+
+
+def main():
+    root = Path(tempfile.mkdtemp(prefix="tuty-preferences-", dir="/tmp"))
+    print(f"Preferences screenshots: {root}", flush=True)
+    project = root / "Project"
+    project.mkdir()
+    settings = root / "settings.toml"
+    settings.write_text("""
+[appearance]
+theme = "light"
+dark = "Tuty Aubergine"
+[terminal]
+blink = true
+padding = 17
+[extensions]
+usage-limits = false
+[keybindings.commands]
+OpenEditor = "cmd-alt-7"
+NewTab = "cmd-alt-8"
+""")
+    server = AppProcess(root / "control.sock", env=dict(os.environ, CODEX_HOME=str(root / "codex")))
+    window = None
+    try:
+        wire = Wire(root / "control.sock")
+        try:
+            wire.request("layout", {"action": "create_workspace", "root": str(project)})
+        finally:
+            wire.close()
+        window = Window(root, None)
+        command = window.command
+
+        def shown(identifier):
+            return command(f'find id:"{identifier}"')["elements"]
+
+        def saved():
+            return tomllib.loads(settings.read_text())
+
+        def search(query):
+            command("key cmd-f")
+            command("type " + query)
+            command("frame 3")
+
+        def shot(name):
+            command("frame 3")
+            command(f"screenshot {root / name}.png")
+
+        command("resize 1080 800")
+        command("key cmd-,")
+        command("click id:Appearance")
+        until(lambda: shown("reset-theme"))
+        assert shown("reset-dark-theme") and not shown("reset-light-theme")
+        shot("appearance")
+        command("click id:reset-dark-theme")
+        until(lambda: saved()["appearance"]["dark"] == "Tuty Dark")
+        assert saved()["appearance"]["theme"] == "light"
+        assert not shown("reset-dark-theme")
+        shot("theme-reset")
+        command("click id:Workspaces")
+        assert not shown("inherit-git")
+        command("click id:project-git-Enabled")
+        command("click id:project-bar-Right")
+        until(lambda: shown("inherit-git") and shown("inherit-extension-bar"))
+        shot("overrides")
+        command("click id:inherit-git")
+        until(lambda: not shown("inherit-git"))
+
+        def personal():
+            return next(iter(saved()["projects"]["overrides"].values()))
+
+        until(lambda: personal().get("position") == "right" and "git" not in personal()["enabled"])
+        assert not saved()["extensions"]["usage-limits"]
+        search("action order")
+        command("click id:title-action-Dashboard-Later")
+        until(lambda: shown("reset-dashboard"))
+        command("click id:reset-dashboard")
+        until(lambda: not shown("reset-dashboard"))
+        search("status colors")
+        command("click id:agent-0-Colored")
+        command("click id:agent-1-Hidden")
+        command("click id:reset-working")
+        until(lambda: saved()["agents"]["modes"][:2] == ["neutral", "hidden"])
+        assert shown("reset-waiting-for-input")
+        shot("agent")
+        command("key cmd-f")
+        command("key backspace")
+        until(lambda: shown("Keybindings"))
+        command("click id:Keybindings")
+        search("Open editor")
+        command("click id:reset-shortcut-OpenEditor")
+        until(lambda: saved()["keybindings"]["commands"] == {"NewTab": "cmd-alt-8"})
+        command("key cmd-f")
+        command("key backspace")
+        until(lambda: shown("General"))
+        command("click id:General")
+        command("click id:scroll-speed-increase")
+        until(lambda: shown("reset-scroll-speed"))
+        command("click id:reset-scroll-speed")
+        until(lambda: saved()["general"]["scroll_speed"] == 1)
+        command("resize 320 520")
+        until(lambda: shown("settings-sections"))
+        search("blink")
+        reset = "reset-blink-cursor"
+        bounds = until(lambda: shown(reset))[0]["bounds"]
+        assert 0 <= bounds["x"] < bounds["x"] + bounds["width"] <= 320
+        shot("compact")
+        for _ in range(12):
+            if shown(reset)[0]["focused"]:
+                break
+            command("key tab")
+        assert shown(reset)[0]["focused"]
+        command("key enter")
+        until(lambda: not shown(reset) and not saved()["terminal"]["blink"])
+        assert saved()["terminal"]["padding"] == 17 and personal()["position"] == "right"
+        shot("compact-reset")
+        command("click id:reset-appearance")
+        until(lambda: shown("cancel-reset")[0]["focused"])
+        command("key escape")
+        assert saved()["terminal"]["padding"] == 17
+        command("click id:reset-appearance")
+        until(lambda: shown("cancel-reset")[0]["focused"])
+        command("key tab")
+        command("key enter")
+        until(lambda: saved()["terminal"]["padding"] == 8)
+        assert not saved()["projects"]["overrides"]
+        until(lambda: not shown("confirm-reset") and shown("help-blink-cursor"))
+        shot("reset-all")
+        command("key escape")
+        until(lambda: not shown("appearance-settings"))
+        print("Preferences smoke passed")
+    finally:
+        if window:
+            window.disconnect()
+        server.terminate()
+
+
+if __name__ == "__main__":
+    main()

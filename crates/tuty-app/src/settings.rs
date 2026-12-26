@@ -1,6 +1,5 @@
 //! User-wide presentation settings and their dialog.
 use crate::terminal::colors::TerminalColors;
-pub(crate) mod agents;
 mod dock_icon;
 pub(crate) mod extension_bar;
 pub(crate) mod projects;
@@ -8,7 +7,7 @@ use dock_icon::DockIcon;
 mod navigation;
 mod storage;
 use gpui_kit::component::input::{Input, InputState};
-use navigation::{Group, PAGES, Row, Setting, choice_button, group, setting};
+use navigation::{Group, PAGES, ResetTarget, Row, Setting, choice_button, group, setting};
 mod themes;
 use gpui_kit::{assets::IconName, component::switch::Switch};
 use gpui_kit::{
@@ -58,6 +57,7 @@ pub(crate) struct Appearance {
     pub extension_bar: extension_bar::ExtensionBar,
     pub projects: projects::Projects,
     pub extensions: projects::EnabledExtensions,
+    pub usage_limits: UsageLimits,
     pub dashboard: Dashboard,
     pub keybindings: Keybindings,
 }
@@ -129,6 +129,10 @@ pub(crate) struct Keybindings {
     pub current_workspace_only: bool,
     pub commands: BTreeMap<String, String>,
 }
+
+preferences!(UsageLimits {
+    warning_threshold: u16 = 0,
+});
 
 preferences!(Dashboard {
     current_workspace: bool = false,
@@ -634,7 +638,25 @@ pub(super) fn show_page(
 
 type FontSelect = SelectState<SearchableVec<SharedString>>;
 
+// Keep display, comparison and reset tied to the same preference.
+struct Field<T> {
+    get: fn(&Appearance) -> &T,
+    edit: fn(&mut Appearance) -> &mut T,
+}
+
+macro_rules! field {
+    ($section:ident.$key:ident) => {
+        Field {
+            get: |a| &a.$section.$key,
+            edit: |a| &mut a.$section.$key,
+        }
+    };
+}
+
+pub(crate) mod agents;
+
 struct Panel {
+    defaults: Appearance,
     pages: [FocusHandle; PAGES.len()],
     search: Entity<InputState>,
     query: String,
@@ -708,43 +730,22 @@ impl Panel {
                     } else {
                         ""
                     };
-                    setting(command.title(), "").row(
+                    let row = setting(command.title(), "").row(
                         div()
                             .flex()
                             .flex_col()
                             .items_end()
                             .gap_1()
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .justify_end()
-                                    .gap_1()
-                                    .child(
-                                        Button::new(format!("shortcut-{key}"))
-                                            .small()
-                                            .outline()
-                                            .label(label)
-                                            .selected(recording)
-                                            .on_click(cx.listener(move |panel, _, _, cx| {
-                                                panel.recording_shortcut = Some(command);
-                                                panel.shortcut_error = None;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .children(override_set.then(|| {
-                                        Button::new(format!("reset-shortcut-{key}"))
-                                            .small()
-                                            .outline()
-                                            .label("Reset")
-                                            .on_click(cx.listener(move |panel, _, window, cx| {
-                                                panel.store.update(cx, |store, cx| {
-                                                    store.change(window, cx, |appearance| {
-                                                        appearance.keybindings.commands.remove(key);
-                                                    })
-                                                });
-                                            }))
+                                Button::new(format!("shortcut-{key}"))
+                                    .small()
+                                    .outline()
+                                    .label(label)
+                                    .selected(recording)
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        panel.recording_shortcut = Some(command);
+                                        panel.shortcut_error = None;
+                                        cx.notify();
                                     })),
                             )
                             .when(recording, |d| {
@@ -759,7 +760,14 @@ impl Panel {
                                         .child(help.to_owned()),
                                 )
                             }),
-                    )
+                    );
+                    if override_set {
+                        row.reset_with(ResetTarget::Shortcut(key), cx, move |prefs| {
+                            prefs.keybindings.commands.remove(key);
+                        })
+                    } else {
+                        row
+                    }
                 }),
         )
     }
@@ -834,10 +842,14 @@ impl Panel {
         }
         self.store.update(cx, |store, cx| {
             store.change(window, cx, |appearance| {
-                appearance
-                    .keybindings
-                    .commands
-                    .insert(command.preference_key().into(), name);
+                let commands = &mut appearance.keybindings.commands;
+                if Keystroke::parse(command.default_key())
+                    .is_ok_and(|key| key.unparse(OperatingSystem::Mac) == name)
+                {
+                    commands.remove(command.preference_key());
+                } else {
+                    commands.insert(command.preference_key().into(), name);
+                }
             })
         });
         self.recording_shortcut = None;
@@ -983,6 +995,7 @@ impl Panel {
             agent_busy: false,
             agent_help: false,
             agent_error: None,
+            defaults: Appearance::default(),
             pages: std::array::from_fn(|_| cx.focus_handle()),
             workspace: None,
             project_root: None,
@@ -996,24 +1009,30 @@ impl Panel {
         }
     }
 
-    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let defaults = Appearance::default();
+    fn sync_selects(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let values = self.store.read(cx).appearance.clone();
         for (select, font) in [
-            (&self.themes[0], &defaults.appearance.dark),
-            (&self.themes[1], &defaults.appearance.light),
-            (&self.themes[2], &defaults.terminal.theme),
-            (&self.interface, &defaults.appearance.interface_font),
-            (&self.terminal, &defaults.terminal.terminal_font),
+            (&self.themes[0], &values.appearance.dark),
+            (&self.themes[1], &values.appearance.light),
+            (&self.themes[2], &values.terminal.theme),
+            (&self.interface, &values.appearance.interface_font),
+            (&self.terminal, &values.terminal.terminal_font),
         ] {
+            let font = font.clone().into();
             select.update(cx, |select, cx| {
-                select.set_selected_value(&font.clone().into(), window, cx)
+                select.set_selected_value(&font, window, cx)
             });
         }
+    }
+
+    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = Appearance::default();
         self.store.update(cx, |store, cx| {
             store.edit(window, cx, Some(Reset::All), |appearance| {
                 *appearance = defaults
             })
         });
+        self.sync_selects(window, cx);
     }
 }
 
@@ -1028,18 +1047,17 @@ impl Panel {
                     (index + 1 < TitleAction::DEFAULT.len()).then_some(index + 1),
                 ),
             ];
-            setting(
-                action.label(),
-                match index {
-                    0 => "First action in the title bar.",
-                    i if i + 1 == TitleAction::DEFAULT.len() => "Last action in the title bar.",
-                    _ => "Move this action in the title bar.",
-                },
-            )
-            .row(
-                div()
-                    .flex()
-                    .children(controls.into_iter().map(|(label, target)| {
+            let row =
+                setting(
+                    action.label(),
+                    match index {
+                        0 => "First action in the title bar.",
+                        i if i + 1 == TitleAction::DEFAULT.len() => "Last action in the title bar.",
+                        _ => "Move this action in the title bar.",
+                    },
+                )
+                .row(div().flex().children(controls.into_iter().map(
+                    |(label, target)| {
                         Button::new(format!("title-action-{}-{label}", action.label()))
                             .small()
                             .outline()
@@ -1059,22 +1077,33 @@ impl Panel {
                                     })
                                 });
                             }))
-                    })),
-            )
+                    },
+                )));
+            if action == TitleAction::DEFAULT[index] {
+                row
+            } else {
+                row.reset_with(ResetTarget::Default, cx, move |prefs| {
+                    let mut order = prefs.interface.title_actions();
+                    order.retain(|entry| *entry != action);
+                    order.insert(
+                        TitleAction::DEFAULT
+                            .iter()
+                            .position(|entry| *entry == action)
+                            .unwrap(),
+                        action,
+                    );
+                    prefs.interface.title_action_order = order;
+                })
+            }
         }))
     }
 
-    fn toggle(
-        &self,
-        option: Setting,
-        field: fn(&mut Appearance) -> &mut bool,
-        cx: &Context<Self>,
-    ) -> Row {
-        let checked = *field(&mut self.store.read(cx).appearance.clone());
+    fn toggle(&self, option: Setting, field: Field<bool>, cx: &Context<Self>) -> Row {
+        let checked = *(field.get)(&self.store.read(cx).appearance);
         let store = self.store.clone();
         let change = move |next, window: &mut Window, cx: &mut App| {
             store.update(cx, |store, cx| {
-                store.change(window, cx, |a| *field(a) = next)
+                store.change(window, cx, |a| *(field.edit)(a) = next)
             });
         };
         let click = change.clone();
@@ -1086,6 +1115,7 @@ impl Panel {
                     .on_change(move |next, w, cx| change(*next, w, cx)),
             )
             .on_label(move |w, cx| click(!checked, w, cx))
+            .preference(self, field, cx)
     }
 
     fn step(
@@ -1094,10 +1124,10 @@ impl Panel {
         range: std::ops::RangeInclusive<u16>,
         step: i16,
         unit: &'static str,
-        field: fn(&mut Appearance) -> &mut u16,
+        field: Field<u16>,
         cx: &Context<Self>,
     ) -> Row {
-        let value = *field(&mut self.store.read(cx).appearance.clone());
+        let value = *(field.get)(&self.store.read(cx).appearance);
         let button = |amount: i16| {
             let next = value
                 .saturating_add_signed(amount)
@@ -1120,25 +1150,27 @@ impl Panel {
                     .disabled(value == next)
                     .on_click(move |_, window, cx| {
                         store.update(cx, |store, cx| {
-                            store.change(window, cx, |a| *field(a) = next)
+                            store.change(window, cx, |a| *(field.edit)(a) = next)
                         })
                     }),
             )
         };
-        option.row(
-            div()
-                .flex()
-                .items_center()
-                .child(button(-step))
-                .child(
-                    div()
-                        .w(px(76.))
-                        .text_sm()
-                        .text_center()
-                        .child(format!("{value}{unit}")),
-                )
-                .child(button(step)),
-        )
+        option
+            .row(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(button(-step))
+                    .child(
+                        div()
+                            .w(px(76.))
+                            .text_sm()
+                            .text_center()
+                            .child(format!("{value}{unit}")),
+                    )
+                    .child(button(step)),
+            )
+            .preference(self, field, cx)
     }
 }
 impl Panel {
@@ -1194,22 +1226,26 @@ impl Panel {
                     "Theme",
                     "System follows the light or dark appearance of macOS.",
                 )
-                .row(mode_control),
+                .row(mode_control)
+                .preference(self, field!(appearance.theme), cx),
             )
             .child(
                 setting("Dark theme", "The interface palette used in dark mode.")
-                    .row(self.theme_picker(0, "dark-theme")),
+                    .row(self.theme_picker(0, "dark-theme"))
+                    .preference(self, field!(appearance.dark), cx),
             )
             .child(
                 setting("Light theme", "The interface palette used in light mode.")
-                    .row(self.theme_picker(1, "light-theme")),
+                    .row(self.theme_picker(1, "light-theme"))
+                    .preference(self, field!(appearance.light), cx),
             )
             .child(
                 setting(
                     "Dock icon",
                     "Follow Theme uses Plum in dark mode and Orange in light mode.",
                 )
-                .row(dock_control),
+                .row(dock_control)
+                .preference(self, field!(appearance.dock_icon), cx),
             )
             .child(
                 setting(
@@ -1220,7 +1256,8 @@ impl Panel {
                     Select::new(&self.interface)
                         .id("interface-font")
                         .accessibility_label("Interface font"),
-                ),
+                )
+                .preference(self, field!(appearance.interface_font), cx),
             )
             .child(self.step(
                 setting(
@@ -1230,7 +1267,7 @@ impl Panel {
                 MIN_SIZE..=MAX_SIZE,
                 1,
                 " px",
-                |a| &mut a.appearance.interface_size,
+                field!(appearance.interface_size),
                 cx,
             ));
         let sidebar = group("Sidebar and panes")
@@ -1239,7 +1276,7 @@ impl Panel {
                         10..=22,
                         1,
                         " px",
-                        |a| &mut a.appearance.sidebar_size,
+                        field!(appearance.sidebar_size),
                         cx,
                     ))
                     .child(self.step(
@@ -1247,12 +1284,12 @@ impl Panel {
                         22..=40,
                         2,
                         " px",
-                        |a| &mut a.appearance.row_height,
+                        field!(appearance.row_height),
                         cx,
                     ))
                     .child(toggle(
                         setting("Bold workspace names", "Use a heavier weight for project names in the sidebar."),
-                        |a| &mut a.appearance.bold,
+                        field!(appearance.bold),
                     ))
                     .child(self.step(
                         setting(
@@ -1262,7 +1299,7 @@ impl Panel {
                         0..=80,
                         5,
                         "%",
-                        |a| &mut a.appearance.inactive_mute,
+                        field!(appearance.inactive_mute),
                         cx,
                     ));
         vec![appearance_group, sidebar]
@@ -1336,14 +1373,14 @@ impl Panel {
         let terminals = group("Terminal display")
             .child(
                 setting("Terminal font", "Choose a monospaced font for the terminal grid.")
-                    .row(Select::new(&self.terminal).id("terminal-font").accessibility_label("Terminal font")),
+                    .row(Select::new(&self.terminal).id("terminal-font").accessibility_label("Terminal font")).preference(self, field!(terminal.terminal_font), cx),
             )
             .child(self.step(
                 setting("Terminal size", "Change the size of terminal cells. Programs receive the updated window size."),
                 MIN_SIZE..=MAX_SIZE,
                 1,
                 " px",
-                |a| &mut a.terminal.terminal_size,
+                field!(terminal.terminal_size),
                 cx,
             ))
             .child(
@@ -1351,7 +1388,7 @@ impl Panel {
                     "Colors",
                     "Inherit follows the interface theme. Choose a separate palette to keep the same terminal colors.",
                 )
-                .row(self.theme_picker(2, "terminal-theme")).append(
+                .row(self.theme_picker(2, "terminal-theme")).preference(self, field!(terminal.theme), cx).append(
                 div()
                     .rounded_md()
                     .px_3()
@@ -1375,7 +1412,7 @@ impl Panel {
                 100..=200,
                 5,
                 "%",
-                |a| &mut a.terminal.line_height,
+                field!(terminal.line_height),
                 cx,
             ))
             .child(self.step(
@@ -1383,21 +1420,23 @@ impl Panel {
                 0..=32,
                 1,
                 " px",
-                |a| &mut a.terminal.padding,
+                field!(terminal.padding),
                 cx,
             ))
-            .child(setting("Cursor", "Auto follows the cursor shape requested by the running program.").row(cursor_control))
+            .child(setting("Cursor", "Auto follows the cursor shape requested by the running program.").row(cursor_control).preference(self, field!(terminal.cursor), cx))
             .child(toggle(
                 setting("Blink cursor", "Allow the terminal cursor to blink in the focused pane."),
-                |a| &mut a.terminal.blink,
+                field!(terminal.blink),
             ));
-        let scratch =
-            setting("Scope", "Choose where Scratch Terminal keeps its shell.").row(scratch_scope);
+        let scratch = setting("Scope", "Choose where Scratch Terminal keeps its shell.")
+            .row(scratch_scope)
+            .preference(self, field!(terminal.scratch_scope), cx);
         let mut quick = setting(
             "Global shortcut",
             "Open Quick Terminal while Tuty is running.",
         )
-        .row(quick_shortcut);
+        .row(quick_shortcut)
+        .preference(self, field!(terminal.quick_shortcut), cx);
         if let Some(error) = crate::quick::error(cx) {
             quick = quick.append(
                 div()
@@ -1422,79 +1461,77 @@ impl Panel {
                     "Sidebar toggle",
                     "Show the button above the sidebar. You can also press ⌃⌘S.",
                 ),
-                |a| &mut a.interface.sidebar_toggle,
+                field!(interface.sidebar_toggle),
             ))
             .child(toggle(
                 setting(
                     "Workspace name",
                     "Show the active project name in the title bar.",
                 ),
-                |a| &mut a.interface.workspace_name,
+                field!(interface.workspace_name),
             ))
             .child(toggle(
                 setting(
                     "Session name",
                     "Show the current tab name or live terminal title in the title bar.",
                 ),
-                |a| &mut a.interface.session_name,
+                field!(interface.session_name),
             ))
             .child(toggle(
                 setting(
                     "Split view",
                     "Show the button to split a tab or switch between its two panes.",
                 ),
-                |a| &mut a.interface.split,
+                field!(interface.split),
             ))
             .child(toggle(
                 setting("Dashboard button", "Show Dashboard in the title bar."),
-                |a| &mut a.interface.dashboard_button,
+                field!(interface.dashboard_button),
             ))
             .child(toggle(
                 setting("Scratch button", "Show Scratch Terminal in the title bar."),
-                |a| &mut a.interface.scratch_button,
+                field!(interface.scratch_button),
             ))
             .child(toggle(
                 setting(
                     "Tool action buttons",
                     "Show placement and close actions for fullscreen tools.",
                 ),
-                |a| &mut a.interface.tool_buttons,
+                field!(interface.tool_buttons),
             ))
             .child(toggle(
                 setting(
                     "Tool transitions",
                     "Animate opening fullscreen tools and returning to the workspace.",
                 ),
-                |a| &mut a.interface.tool_animations,
+                field!(interface.tool_animations),
             ));
         let sidebar = group("Sidebar")
             .child(toggle(
                 setting("New workspace", "Show the button to open a workspace in the sidebar."),
-                |a| &mut a.interface.new_workspace,
+                field!(interface.new_workspace),
             ))
             .child(toggle(
                 setting(
                     "New tab",
                     "Show terminal options in the sidebar footer and a plus button on hovered workspaces.",
                 ),
-                |a| &mut a.interface.new_tab,
+                field!(interface.new_tab),
             ))
             .child(toggle(
                 setting(
                     "Workspace icons",
                     "Show project icons beside the disclosure arrows. Click an icon to expand or collapse.",
                 ),
-                |a| &mut a.interface.workspace_icons,
+                field!(interface.workspace_icons),
             ))
-            .child(toggle(setting("Session icons", "Show terminal and split icons beside tab names."), |a| {
-                &mut a.interface.session_icons
-            }))
+            .child(toggle(setting("Session icons", "Show terminal and split icons beside tab names."), field!(interface.session_icons)))
             .child(toggle(
                 setting(
                     "Activity indicators",
                     "Show session status, progress and notifications in the sidebar.",
                 ),
-                |a| &mut a.interface.activity,
+                field!(interface.activity),
             ));
         vec![titlebar, self.title_action_order(cx), sidebar]
     }
@@ -1513,7 +1550,7 @@ impl Panel {
                 })
             };
             let click = change.clone();
-            setting(
+            let row = setting(
                 title,
                 "Allow this extension by default in newly opened projects.",
             )
@@ -1523,13 +1560,28 @@ impl Panel {
                     .checked(enabled)
                     .on_change(move |value, w, cx| change(*value, w, cx)),
             )
-            .on_label(move |w, cx| click(!enabled, w, cx))
+            .on_label(move |w, cx| click(!enabled, w, cx));
+            if enabled {
+                row
+            } else {
+                row.reset_with(ResetTarget::Default, cx, move |prefs| {
+                    prefs.extensions.0.remove(id);
+                })
+            }
         });
         vec![
             group("Built-in extensions").children(extensions),
+            group("Usage Limits").child(self.step(
+                setting("Low quota warning", "Mark Usage Limits for attention at or below this remaining percentage. Applies to inline displays only."),
+                0..=100,
+                5,
+                "%",
+                field!(usage_limits.warning_threshold),
+                cx,
+            )),
             group("Git").child(toggle(
                 setting("Show Git popup on click", "Show quick actions instead of opening Git directly from the Extension Bar or title bar."),
-                |a| &mut a.interface.show_git_popup_on_click,
+                field!(interface.show_git_popup_on_click),
             )),
         ]
     }
@@ -1543,14 +1595,14 @@ impl Panel {
                         "Show status indicators",
                         "Display each agent’s state in the sidebar.",
                     ),
-                    |a| &mut a.agents.show,
+                    field!(agents.show),
                 ))
                 .child(toggle(
                     setting(
                         "Animate indicators",
                         "Gently pulse the fill while agents work or wait for input.",
                     ),
-                    |a| &mut a.agents.animate,
+                    field!(agents.animate),
                 )),
             self.integration(cx),
             self.agent_options(cx).child(toggle(
@@ -1558,7 +1610,7 @@ impl Panel {
                     "Focus agent waiting for input",
                     "Select the waiting pane when opening a split from the sidebar.",
                 ),
-                |a| &mut a.agents.focus,
+                field!(agents.focus),
             )),
         ]
     }
@@ -1577,7 +1629,7 @@ impl Panel {
                         1..=10,
                         1,
                         "×",
-                        |a| &mut a.general.scroll_speed,
+                        field!(general.scroll_speed),
                         cx,
                     ))
                     .child(toggle(
@@ -1585,14 +1637,14 @@ impl Panel {
                             "Right-click pastes",
                             "Paste instead of opening the terminal menu. When a program handles the mouse, hold Shift for the local action.",
                         ),
-                        |a| &mut a.general.right_click_paste,
+                        field!(general.right_click_paste),
                     ))
                     .child(toggle(
                         setting(
                             "Click workspace row to expand",
                             "Click the active workspace name to collapse or expand its tabs. The disclosure arrow always works.",
                         ),
-                        |a| &mut a.general.click_to_expand,
+                        field!(general.click_to_expand),
                     ));
                 let sessions = group("Sessions")
                     .child(toggle(
@@ -1600,7 +1652,7 @@ impl Panel {
                             "Confirm before terminating",
                             "Ask before using Terminate Session. Closing a tab or pane always checks for running processes.",
                         ),
-                        |a| &mut a.general.confirm_terminate,
+                        field!(general.confirm_terminate),
                     ))
                     .child(Row::note(SESSION_HELP, div().text_sm().text_color(theme.muted_foreground).child(SESSION_HELP)));
                 vec![mouse, sessions]
@@ -1619,7 +1671,7 @@ impl Panel {
                     "Current Workspace",
                     "Start Dashboard with the current workspace selected.",
                 ),
-                |a| &mut a.dashboard.current_workspace,
+                field!(dashboard.current_workspace),
             ))],
             7 => self.terminal_groups(cx),
             8 => vec![
@@ -1628,7 +1680,7 @@ impl Panel {
                         "Current workspace only",
                         "Turn off to switch across all workspaces with Control-Tab.",
                     ),
-                    |a| &mut a.keybindings.current_workspace_only,
+                    field!(keybindings.current_workspace_only),
                 )),
                 self.keybinding_settings(cx),
             ],

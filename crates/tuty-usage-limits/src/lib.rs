@@ -19,6 +19,13 @@ use tuty_extension::{
 
 pub struct UsageLimits;
 
+impl UsageLimits {
+    /// Apply the current warning policy to a cached inline reading.
+    pub fn needs_attention(remaining: Option<u8>, threshold: u16) -> bool {
+        remaining.is_some_and(|percent| u16::from(percent) <= threshold)
+    }
+}
+
 impl Contribution for UsageLimits {
     const KEY: &'static str = "usage-limits";
     const TITLE: &'static str = "Usage Limits";
@@ -195,11 +202,11 @@ fn inline_status(result: &ReadResult) -> BarStatus {
         relevant: true,
         ..Default::default()
     };
-    let Some(group) = result
-        .as_ref()
-        .ok()
-        .and_then(|groups| groups.iter().find(|group| group.is_main_quota))
-    else {
+    let Some(group) = result.as_ref().ok().and_then(|groups| {
+        groups
+            .iter()
+            .find(|group| group.is_main_quota && !group.windows.is_empty())
+    }) else {
         status.text = "Codex limits unavailable".into();
         status.detail = result.as_ref().err().map_or_else(
             || "Codex returned no subscription limits.".into(),
@@ -222,7 +229,6 @@ fn inline_status(result: &ReadResult) -> BarStatus {
     status.detail = format!("{} · {} remaining", group.name, status.text);
     status.badge_text = Some(format!("{remaining}%"));
     status.progress = Some(remaining);
-    status.attention = remaining == 0;
     status
 }
 
@@ -429,6 +435,23 @@ fn duration_label(minutes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{InlineStatus, Limit, LimitGroup, ReadError, inline_status};
+
+    #[test]
+    fn warning_uses_known_remaining_quota_inclusively() {
+        use super::UsageLimits;
+        assert!(UsageLimits::needs_attention(Some(0), 0));
+        assert!(!UsageLimits::needs_attention(Some(1), 0));
+        assert!(UsageLimits::needs_attention(Some(10), 10));
+        assert!(UsageLimits::needs_attention(Some(9), 10));
+        assert!(!UsageLimits::needs_attention(Some(11), 10));
+        assert!(!UsageLimits::needs_attention(None, 100));
+        let empty = Ok(vec![LimitGroup {
+            is_main_quota: true,
+            name: "Codex".into(),
+            windows: vec![],
+        }]);
+        assert_eq!(inline_status(&empty).progress, None);
+    }
 
     #[test]
     fn inline_status_shows_both_windows_and_uses_the_lower_balance_for_compact_modes() {

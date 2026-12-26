@@ -348,7 +348,7 @@ impl WorkspaceView {
         let focused = instance.is_some_and(|id| Some(id) == self.presented_focus());
         let preference = self.effective_bar(cx).item(item);
         let registration = item.registration().1;
-        let status = if registration.read_status.is_some()
+        let mut status = if registration.read_status.is_some()
             && (preference.display != ItemDisplay::Icon || registration.read_status_in_icon_mode)
         {
             self.bar
@@ -369,6 +369,12 @@ impl WorkspaceView {
                     ..Default::default()
                 })
         };
+        if item == ExtensionItem::USAGE_LIMITS {
+            status.attention = tuty_usage_limits::UsageLimits::needs_attention(
+                status.progress,
+                settings::current(cx).usage_limits.warning_threshold,
+            );
+        }
         visible_status(
             status,
             if self.bar_is_editing() {

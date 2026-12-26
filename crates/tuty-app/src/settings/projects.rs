@@ -353,6 +353,24 @@ pub(crate) fn refresh(root: &Path, previous: Loaded) -> Loaded {
     }
 }
 
+fn override_row(
+    row: Row,
+    root: &str,
+    overridden: bool,
+    cx: &Context<Panel>,
+    reset: impl Fn(&mut PersonalOverride) + 'static,
+) -> Row {
+    if !overridden {
+        return row;
+    }
+    let root = root.to_owned();
+    row.reset_with(super::ResetTarget::Project, cx, move |prefs| {
+        if let Some(personal) = prefs.projects.overrides.get_mut(&root) {
+            reset(personal);
+        }
+    })
+}
+
 pub(super) fn project_controls(
     appearance: &Appearance,
     root: Option<&Path>,
@@ -402,13 +420,21 @@ pub(super) fn project_controls(
                 });
             }))
         });
-        setting(title, "Set this project's extension availability.").row(
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .gap_1()
-                .children(controls),
+        override_row(
+            setting(title, "Set this project's extension availability.").row(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_1()
+                    .children(controls),
+            ),
+            &root,
+            value.is_some(),
+            cx,
+            move |personal| {
+                personal.enabled.remove(id);
+            },
         )
     });
     let roots = root.clone();
@@ -472,14 +498,19 @@ pub(super) fn project_controls(
             div().truncate().child(root.clone()),
         ))
         .children(editors)
-        .child(
+        .child(override_row(
             setting(
                 "Extension Bar",
                 "Override the panel position in this project.",
             )
             .row(div().flex().flex_wrap().justify_end().gap_1().children(bar)),
-        )
+            &root,
+            personal.position.is_some(),
+            cx,
+            |p| p.position = None,
+        ))
         .children(personal.panel.is_some().then(|| {
+            let root = root.clone();
             Row::note(
                 "Use Inherited Panel Layout",
                 Button::new("reset-personal-panel")
@@ -500,7 +531,7 @@ pub(super) fn project_controls(
                     })),
             )
         }))
-        .child(
+        .child(override_row(
             setting(
                 "Scratch Terminal",
                 "Override the Scratch scope in this project.",
@@ -513,7 +544,11 @@ pub(super) fn project_controls(
                     .gap_1()
                     .children(scratch),
             ),
-        )
+            &root,
+            personal.scratch_scope.is_some(),
+            cx,
+            |p| p.scratch_scope = None,
+        ))
 }
 
 #[cfg(test)]

@@ -403,7 +403,7 @@ impl Panel {
         let prefs = &self.store.read(cx).appearance.agents;
         group("Status colors")
             .children(STATES.into_iter().enumerate().map(|(i, (state, name))| {
-                setting(name, "Choose a hidden, neutral or colored indicator.").row(
+                let row = setting(name, "Choose a hidden, neutral or colored indicator.").row(
                     div()
                         .flex()
                         .justify_end()
@@ -483,7 +483,17 @@ impl Panel {
                                     })),
                             )
                         }),
-                )
+                );
+                let defaults = &self.defaults.agents;
+                if prefs.modes[i] == defaults.modes[i] && prefs.colors[i] == defaults.colors[i] {
+                    row
+                } else {
+                    row.reset_with(ResetTarget::Default, cx, move |prefs| {
+                        let defaults = Agents::default();
+                        prefs.agents.modes[i] = defaults.modes[i];
+                        prefs.agents.colors[i] = defaults.colors[i];
+                    })
+                }
             }))
             .child(Row::note(
                 "Restore default indicators",
@@ -523,6 +533,7 @@ impl Panel {
                         }),
                     ),
                 )
+                .preference(self, field!(agents.clear), cx)
                 .keywords("On typing On visit Manually"),
             )
     }

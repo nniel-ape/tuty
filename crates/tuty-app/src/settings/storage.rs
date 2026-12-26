@@ -25,6 +25,7 @@ pub(super) fn requires_confirmation(path: &Path) -> bool {
 
 fn parse(source: &str) -> Result<Appearance> {
     let mut appearance: Appearance = toml::from_str(source).context("parse settings.toml")?;
+    appearance.usage_limits.warning_threshold = appearance.usage_limits.warning_threshold.min(100);
     let style = &mut appearance.appearance;
     style.interface_size = style.interface_size.clamp(MIN_SIZE, MAX_SIZE);
     style.sidebar_size = style.sidebar_size.clamp(10, 22);
@@ -249,6 +250,29 @@ mod tests {
         fs,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn warning_threshold_round_trips_and_resets_independently() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.toml");
+        fs::write(&path, "[extensions]\nusage-limits = false").unwrap();
+        let before = load(&path).unwrap();
+        assert_eq!(before.usage_limits.warning_threshold, 0);
+        let mut next = before.clone();
+        next.usage_limits.warning_threshold = 15;
+        save(&path, &Edit::between(&before, &next, false)).unwrap();
+        assert_eq!(load(&path).unwrap().usage_limits.warning_threshold, 15);
+        let mut concurrent = next.clone();
+        concurrent.terminal.padding = 17;
+        save(&path, &Edit::between(&next, &concurrent, false)).unwrap();
+        save(&path, &Edit::between(&next, &before, false)).unwrap();
+        let reset = load(&path).unwrap();
+        assert_eq!(reset.usage_limits.warning_threshold, 0);
+        assert_eq!(reset.terminal.padding, 17);
+        assert!(!reset.extensions.0["usage-limits"]);
+        fs::write(&path, "[usage_limits]\nwarning_threshold = 150").unwrap();
+        assert_eq!(load(&path).unwrap().usage_limits.warning_threshold, 100);
+    }
 
     #[test]
     fn signature_theme_storage_system_override_and_reset() {
