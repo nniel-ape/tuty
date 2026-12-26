@@ -1,25 +1,30 @@
 //! Application contribution for subscription limits.
 mod codex;
+mod service;
 
 use gpui_kit::{
     assets::IconName,
     base::StyledExt,
     component::{ActiveTheme, Disableable, Sizable, button::Button, scroll::ScrollableElement},
+    prelude::FluentBuilder,
     *,
 };
 use std::{
     path::PathBuf,
-    time::{Duration, Instant, SystemTime},
+    time::{Instant, SystemTime},
 };
-use tokio::sync::oneshot;
 use tuty_extension::{
-    BarAction, BarDisplay, BarItem, BarStatus, BarStatusReader, BarWorkspace, Contribution,
-    ContributionScope,
+    BarAction, BarDisplay, BarItem, BarStatus, BarWorkspace, Contribution, ContributionScope,
 };
 
 pub struct UsageLimits;
 
 impl UsageLimits {
+    /// Stop reads immediately when the host disables the application contribution.
+    pub fn set_enabled(enabled: bool, cx: &mut App) {
+        service::set_enabled(enabled, cx);
+    }
+
     /// Apply the current warning policy to a cached inline reading.
     pub fn needs_attention(remaining: Option<u8>, threshold: u16) -> bool {
         remaining.is_some_and(|percent| u16::from(percent) <= threshold)
@@ -41,7 +46,7 @@ impl Contribution for UsageLimits {
         indicator: true,
         custom: None,
         read_status_in_icon_mode: false,
-        read_status: Some(bar_reader),
+        read_status: None,
     }];
 
     fn new(_: Option<PathBuf>, _: &mut Context<Self>) -> Self {
@@ -70,7 +75,7 @@ struct Limit {
     resets_at: Option<SystemTime>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadError {
     MissingCodex,
     SignIn,
@@ -80,6 +85,10 @@ enum ReadError {
 }
 
 impl ReadError {
+    fn is_transient(self) -> bool {
+        matches!(self, Self::TimedOut | Self::Unavailable)
+    }
+
     fn message(&self) -> &'static str {
         match self {
             Self::MissingCodex => "Install the Codex CLI, then refresh.",
@@ -93,108 +102,43 @@ impl ReadError {
 
 type ReadResult = Result<Vec<LimitGroup>, ReadError>;
 
-struct Provider {
-    name: &'static str,
-    read: fn(oneshot::Sender<ReadResult>),
+/// Holds a window's inline subscription while its Usage Limits status is visible.
+pub struct InlineUsage {
+    lifetime: Entity<InlineConsumer>,
+    _subscription: Subscription,
 }
 
-const PROVIDERS: &[Provider] = &[Provider {
-    name: "Codex",
-    read: codex::read,
-}];
+struct InlineConsumer(Entity<service::Service>);
 
-const INLINE_REFRESH: Duration = Duration::from_secs(60);
-
-fn start_read(provider: &Provider) -> oneshot::Receiver<ReadResult> {
-    let (send, receive) = oneshot::channel();
-    let read = provider.read;
-    // A failed spawn drops the sender and resolves the receiver with an error.
-    let _ = std::thread::Builder::new()
-        .name("tuty-usage-limits".into())
-        .spawn(move || read(send));
-    receive
-}
-
-#[derive(Default)]
-struct InlineStatus {
-    status: BarStatus,
-    requested_at: Option<Instant>,
-    last_started: u64,
-    last_published: u64,
-    pending: Option<(u64, Task<()>)>,
-}
-
-struct SharedStatus(Entity<InlineStatus>);
-impl Global for SharedStatus {}
-
-fn shared_status(cx: &mut App) -> Entity<InlineStatus> {
-    if !cx.has_global::<SharedStatus>() {
-        let state = cx.new(|_| InlineStatus::default());
-        cx.set_global(SharedStatus(state));
-    }
-    cx.global::<SharedStatus>().0.clone()
-}
-
-fn bar_reader() -> Option<BarStatusReader> {
-    Some(Box::new(|_, cx| {
-        Task::ready(shared_status(cx).update(cx, |state, cx| {
-            if state.pending.is_none()
-                && state
-                    .requested_at
-                    .is_none_or(|last| last.elapsed() >= INLINE_REFRESH)
-            {
-                state.requested_at = Some(Instant::now());
-                let request = state.begin_request();
-                let receive = start_read(&PROVIDERS[0]);
-                let task = cx.spawn(async move |entity, cx| {
-                    let result = receive.await.unwrap_or(Err(ReadError::Unavailable));
-                    let _ = entity.update(cx, |state, _| state.publish(request, &result));
-                });
-                state.pending = Some((request, task));
-            }
-            if state.requested_at.is_some() && state.status.text.is_empty() {
-                return BarStatus {
-                    text: "Loading Codex limits…".into(),
-                    relevant: true,
-                    ..BarStatus::default()
-                };
-            }
-            state.status.clone()
-        }))
-    }))
-}
-
-impl InlineStatus {
-    fn begin_request(&mut self) -> u64 {
-        self.last_started += 1;
-        self.last_started
-    }
-
-    fn publish_from_panel(&mut self, request: u64, result: &ReadResult) {
-        if matches!(
-            result,
-            Ok(_) | Err(ReadError::SignIn | ReadError::NoSubscription)
-        ) {
-            self.publish(request, result);
+impl InlineUsage {
+    pub fn new<T: 'static>(
+        window: &mut Window,
+        cx: &mut Context<T>,
+        mut notify: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+    ) -> Self {
+        let lifetime =
+            cx.new(|cx| InlineConsumer(service::subscribe(service::Consumer::Inline, cx)));
+        let service = lifetime.read(cx).0.clone();
+        let subscription = cx.observe_in(&service, window, move |view, _, window, cx| {
+            notify(view, window, cx);
+        });
+        Self {
+            lifetime,
+            _subscription: subscription,
         }
     }
 
-    fn publish(&mut self, request: u64, result: &ReadResult) {
-        if request <= self.last_published {
-            return;
-        }
-        // Keep newer inline reads alive when an older panel request finishes first.
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(pending, _)| *pending <= request)
-        {
-            self.pending = None;
-        }
-        self.last_published = request;
-        self.requested_at = Some(Instant::now());
-        self.status = inline_status(result);
+    pub fn status(&self, cx: &App) -> BarStatus {
+        self.lifetime.read(cx).0.read(cx).status()
     }
+}
+
+fn primary_quota(result: &ReadResult) -> Option<&LimitGroup> {
+    result
+        .as_ref()
+        .ok()?
+        .iter()
+        .find(|group| group.is_main_quota && !group.windows.is_empty())
 }
 
 fn inline_status(result: &ReadResult) -> BarStatus {
@@ -202,11 +146,7 @@ fn inline_status(result: &ReadResult) -> BarStatus {
         relevant: true,
         ..Default::default()
     };
-    let Some(group) = result.as_ref().ok().and_then(|groups| {
-        groups
-            .iter()
-            .find(|group| group.is_main_quota && !group.windows.is_empty())
-    }) else {
+    let Some(group) = primary_quota(result) else {
         status.text = "Codex limits unavailable".into();
         status.detail = result.as_ref().err().map_or_else(
             || "Codex returned no subscription limits.".into(),
@@ -252,51 +192,26 @@ fn popover(
 ) -> AnyElement {
     window
         .use_keyed_state("usage-limits-panel", cx, |_, cx| {
-            let mut panel = Panel {
-                requests: Vec::new(),
-                results: Vec::new(),
-            };
-            panel.refresh(cx);
-            panel
+            let service = service::subscribe(service::Consumer::Panel, cx);
+            cx.observe(&service, |_, _, cx| cx.notify()).detach();
+            Panel { service }
         })
         .into_any_element()
 }
 
 struct Panel {
-    requests: Vec<Option<Task<()>>>,
-    results: Vec<Option<ReadResult>>,
-}
-
-impl Panel {
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.requests.clear();
-        self.results = PROVIDERS.iter().map(|_| None).collect();
-        for (index, provider) in PROVIDERS.iter().enumerate() {
-            let inline = (index == 0).then(|| {
-                let state = shared_status(cx);
-                let request = state.update(cx, |state, _| state.begin_request());
-                (state, request)
-            });
-            let receive = start_read(provider);
-            self.requests.push(Some(cx.spawn(async move |panel, cx| {
-                let result = receive.await.unwrap_or(Err(ReadError::Unavailable));
-                let _ = panel.update(cx, |panel, cx| {
-                    if let Some((inline, request)) = inline {
-                        inline.update(cx, |inline, _| inline.publish_from_panel(request, &result));
-                    }
-                    panel.results[index] = Some(result);
-                    panel.requests[index] = None;
-                    cx.notify();
-                });
-            })));
-        }
-        cx.notify();
-    }
+    service: Entity<service::Service>,
 }
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let service = self.service.read(cx);
+        let busy = service.busy();
+        let stale = service.cache.stale();
+        let can_refresh = service.cache.can_refresh(Instant::now());
+        let status = service.status();
+        let groups = service.cache.groups();
         div()
             .id("usage-limits-panel")
             .test_support()
@@ -317,8 +232,10 @@ impl Render for Panel {
                             .small()
                             .outline()
                             .label("Refresh")
-                            .disabled(self.requests.iter().any(Option::is_some))
-                            .on_click(cx.listener(|panel, _, _, cx| panel.refresh(cx))),
+                            .disabled(busy || !can_refresh)
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.service.update(cx, |service, cx| service.refresh(cx));
+                            })),
                     ),
             )
             .child(
@@ -328,52 +245,48 @@ impl Render for Panel {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .children(
-                        PROVIDERS.iter().zip(&self.results).map(
-                            |(provider, result)| match result {
-                                Some(Ok(groups)) if !groups.is_empty() => {
-                                    div().flex().flex_col().gap_3().children(groups.iter().map(
-                                        |group| {
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_semibold()
-                                                        .child(group.name.clone()),
-                                                )
-                                                .children(
-                                                    group
-                                                        .windows
-                                                        .iter()
-                                                        .map(|limit| limit_row(limit, cx)),
-                                                )
-                                        },
-                                    ))
-                                }
-                                Some(Ok(_)) => div().text_sm().text_color(muted).child(format!(
-                                    "{} returned no subscription limits.",
-                                    provider.name
-                                )),
-                                Some(Err(error)) => {
-                                    div().text_sm().text_color(muted).child(error.message())
-                                }
-                                None => div()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child(format!("Loading {} limits…", provider.name)),
-                            },
-                        ),
-                    ),
+                    .when(stale || status.progress.is_none(), |panel| {
+                        let message = if status.detail.is_empty() {
+                            status.text
+                        } else {
+                            status.detail
+                        };
+                        panel.child(
+                            div()
+                                .id("usage-limits-status")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(message.clone())
+                                .text_sm()
+                                .text_color(muted)
+                                .child(message),
+                        )
+                    })
+                    .children(groups.iter().map(|group| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_sm().font_semibold().child(group.name.clone()))
+                            .children(
+                                group
+                                    .windows
+                                    .iter()
+                                    .map(|limit| limit_row(limit, stale, cx)),
+                            )
+                    })),
             )
     }
 }
 
-fn limit_row(limit: &Limit, cx: &App) -> impl IntoElement {
+fn limit_row(limit: &Limit, stale: bool, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let remaining = limit.remaining();
+    let balance = if stale {
+        format!("~{remaining}% left")
+    } else {
+        format!("{remaining}% left")
+    };
     let label = limit.window_label();
     let resets_in = limit
         .resets_at
@@ -388,7 +301,7 @@ fn limit_row(limit: &Limit, cx: &App) -> impl IntoElement {
         .id(limit.label)
         .test_support()
         .role(Role::Group)
-        .aria_label(format!("{label}, {remaining}% left"))
+        .aria_label(format!("{label}, {balance}"))
         .flex()
         .flex_col()
         .gap_1()
@@ -398,7 +311,7 @@ fn limit_row(limit: &Limit, cx: &App) -> impl IntoElement {
                 .justify_between()
                 .text_sm()
                 .child(label)
-                .child(format!("{remaining}% left")),
+                .child(balance),
         )
         .child(
             div()
@@ -434,7 +347,7 @@ fn duration_label(minutes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{InlineStatus, Limit, LimitGroup, ReadError, inline_status};
+    use super::{Limit, LimitGroup, ReadError, inline_status};
 
     #[test]
     fn warning_uses_known_remaining_quota_inclusively() {
@@ -495,56 +408,5 @@ mod tests {
         let status = inline_status(&limits);
         assert!(status.progress.is_none());
         assert!(status.badge_text.is_none());
-    }
-
-    #[test]
-    fn confirmed_auth_changes_clear_the_inline_quota_but_temporary_panel_errors_do_not() {
-        let limits = Ok(vec![LimitGroup {
-            is_main_quota: true,
-            name: "Codex".into(),
-            windows: vec![Limit {
-                label: "Primary",
-                used_percent: 75.,
-                duration_minutes: Some(300),
-                resets_at: None,
-            }],
-        }]);
-        let mut inline = InlineStatus::default();
-        for auth_error in [ReadError::SignIn, ReadError::NoSubscription] {
-            let request = inline.begin_request();
-            inline.publish(request, &limits);
-            let request = inline.begin_request();
-            inline.publish_from_panel(request, &Err(ReadError::Unavailable));
-            assert_eq!(inline.status.progress, Some(25));
-            let request = inline.begin_request();
-            inline.publish_from_panel(request, &Err(auth_error));
-            assert!(inline.status.progress.is_none());
-            assert!(inline.status.badge_text.is_none());
-        }
-    }
-
-    #[test]
-    fn delayed_panel_result_cannot_replace_newer_auth_state_or_extend_its_ttl() {
-        let limits = Ok(vec![LimitGroup {
-            is_main_quota: true,
-            name: "Codex".into(),
-            windows: vec![Limit {
-                label: "Primary",
-                used_percent: 25.,
-                duration_minutes: Some(300),
-                resets_at: None,
-            }],
-        }]);
-        let mut inline = InlineStatus::default();
-        let initial = inline.begin_request();
-        inline.publish(initial, &limits);
-        let panel = inline.begin_request();
-        let newer = inline.begin_request();
-        inline.publish(newer, &Err(ReadError::SignIn));
-        let requested_at = inline.requested_at;
-        inline.publish_from_panel(panel, &limits);
-        assert!(inline.status.badge_text.is_none());
-        assert_eq!(inline.status.detail, ReadError::SignIn.message());
-        assert_eq!(inline.requested_at, requested_at);
     }
 }

@@ -74,6 +74,7 @@ impl Render for DragLabel {
 #[derive(Default)]
 pub(super) struct Bar {
     statuses: HashMap<ExtensionItem, (Origin, BarStatus)>,
+    usage_limits: Option<tuty_usage_limits::InlineUsage>,
     pub(super) popover: Option<(Origin, PopoverTrigger)>,
     overflow_item: Option<ExtensionItem>,
     dragging: Option<BarDrag>,
@@ -176,6 +177,45 @@ fn visible_status(
 }
 
 impl WorkspaceView {
+    fn reads_bar_status(&self, item: ExtensionItem, cx: &App) -> bool {
+        let preference = self.effective_bar(cx).item(item);
+        let shown = preference.location == ItemLocation::TitleBar
+            || (self.effective_bar(cx).position != BarPosition::Hidden
+                && preference.location != ItemLocation::Hidden);
+        let registration = item.registration().1;
+        shown
+            && (preference.display != ItemDisplay::Icon || registration.read_status_in_icon_mode)
+            && preference.visibility != ItemVisibility::Hidden
+            && self.bar_item_enabled(item, cx)
+    }
+
+    pub(super) fn sync_usage_limits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let item = ExtensionItem::USAGE_LIMITS;
+        // A missing project entry can still override the global display or placement.
+        let preferences_ready = self.layout.is_some()
+            && self
+                .active()
+                .is_none_or(|workspace| self.project_settings.contains_key(&workspace.id));
+        if preferences_ready && self.zoomed.is_none() && self.reads_bar_status(item, cx) {
+            self.bar.usage_limits.get_or_insert_with(|| {
+                tuty_usage_limits::InlineUsage::new(window, cx, move |host, window, cx| {
+                    if host.item_status(item, cx).is_none()
+                        && host.bar.close_item_popover(item)
+                        && !settings::is_open(window, cx)
+                    {
+                        host.restore_focus(window, cx);
+                    }
+                    cx.notify();
+                })
+            });
+        } else {
+            self.bar.usage_limits = None;
+        }
+        if !self.bar_item_enabled(item, cx) {
+            self.bar.close_item_popover(item);
+        }
+    }
+
     pub(super) fn observe_bar_status(window: &mut Window, cx: &mut Context<Self>) {
         for item in ExtensionItem::all() {
             let Some(reader) = item.registration().1.read_status.and_then(|start| start()) else {
@@ -184,18 +224,7 @@ impl WorkspaceView {
             cx.spawn_in(window, async move |view, cx| {
                 loop {
                     let query = view.update_in(cx, |host, _, cx| {
-                        let preference = host.effective_bar(cx).item(item);
-                        let shown = preference.location == ItemLocation::TitleBar
-                            || (host.effective_bar(cx).position != BarPosition::Hidden
-                                && preference.location != ItemLocation::Hidden);
-                        let registration = item.registration().1;
-                        let reads_status = preference.display != ItemDisplay::Icon
-                            || registration.read_status_in_icon_mode;
-                        (shown
-                            && reads_status
-                            && preference.visibility != ItemVisibility::Hidden
-                            && host.bar_item_enabled(item, cx))
-                        .then(|| {
+                        host.reads_bar_status(item, cx).then(|| {
                             let origin = host.bar_item_origin(item);
                             let root = host
                                 .active()
@@ -348,7 +377,11 @@ impl WorkspaceView {
         let focused = instance.is_some_and(|id| Some(id) == self.presented_focus());
         let preference = self.effective_bar(cx).item(item);
         let registration = item.registration().1;
-        let mut status = if registration.read_status.is_some()
+        let mut status = if item == ExtensionItem::USAGE_LIMITS
+            && let Some(limits) = &self.bar.usage_limits
+        {
+            limits.status(cx)
+        } else if registration.read_status.is_some()
             && (preference.display != ItemDisplay::Icon || registration.read_status_in_icon_mode)
         {
             self.bar

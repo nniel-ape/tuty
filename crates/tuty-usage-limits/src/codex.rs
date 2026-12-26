@@ -1,5 +1,5 @@
 //! Read subscription limits from the user's installed Codex app server.
-use super::{Limit, LimitGroup, ReadError};
+use super::{Limit, LimitGroup, ReadError, ReadResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -20,16 +20,13 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(10);
 const RESPONSE_LIMIT: u64 = 4 * 1024 * 1024;
 
-pub(super) fn read(mut reply: oneshot::Sender<Result<Vec<LimitGroup>, ReadError>>) {
-    let result = match tokio::runtime::Builder::new_current_thread()
+pub(super) fn read(mut cancel: oneshot::Receiver<()>) -> Option<ReadResult> {
+    match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
-        Ok(runtime) => runtime.block_on(run(&mut reply, command(), DEADLINE)),
+        Ok(runtime) => runtime.block_on(run(&mut cancel, command(), DEADLINE)),
         Err(_) => Some(Err(ReadError::Unavailable)),
-    };
-    if let Some(result) = result {
-        let _ = reply.send(result);
     }
 }
 
@@ -54,11 +51,11 @@ fn command() -> Command {
 }
 
 async fn run(
-    reply: &mut oneshot::Sender<Result<Vec<LimitGroup>, ReadError>>,
+    cancel: &mut oneshot::Receiver<()>,
     mut command: Command,
     deadline: Duration,
 ) -> Option<Result<Vec<LimitGroup>, ReadError>> {
-    if reply.is_closed() {
+    if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return None;
     }
     let mut child = match command
@@ -75,12 +72,12 @@ async fn run(
         Err(_) => return Some(Err(ReadError::Unavailable)),
     };
     let result = tokio::select! {
-        _ = reply.closed() => None,
+        _ = cancel => None,
         result = tokio::time::timeout(deadline, request(&mut child)) => {
             Some(result.unwrap_or(Err(ReadError::TimedOut)))
         }
     };
-    // Always reap the child, including when a closed popover cancels a read.
+    // Always reap the child, before acknowledging cancellation to the shared service.
     let _ = child.start_kill();
     let _ = child.wait().await;
     result
@@ -257,7 +254,7 @@ mod tests {
 
     #[tokio::test]
     async fn reads_multiple_buckets_and_skips_missing_windows() {
-        let (mut send, _receive) = oneshot::channel();
+        let (_send, mut receive) = oneshot::channel();
         let command = fake_server(
             r#"{"type":"chatgpt"}"#,
             r#"{"rateLimits":{},"rateLimitsByLimitId":{
@@ -266,7 +263,7 @@ mod tests {
                 "unavailable":{"primary":null}
             }}"#,
         );
-        let groups = run(&mut send, command, DEADLINE).await.unwrap().unwrap();
+        let groups = run(&mut receive, command, DEADLINE).await.unwrap().unwrap();
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].name, "Codex");
         assert!(groups[0].is_main_quota);
@@ -300,14 +297,14 @@ mod tests {
 
     #[tokio::test]
     async fn reads_single_bucket_or_reports_missing_account() {
-        let (mut send, _receive) = oneshot::channel();
+        let (_send, mut receive) = oneshot::channel();
         let command = fake_server(
             r#"{"type":"chatgpt"}"#,
             r#"{"rateLimits":{"secondary":{"usedPercent":5}}}"#,
         );
-        let groups = run(&mut send, command, DEADLINE).await.unwrap().unwrap();
+        let groups = run(&mut receive, command, DEADLINE).await.unwrap().unwrap();
         assert_eq!(groups[0].windows[0].used_percent, 5.);
-        let result = run(&mut send, fake_server("null", "{}"), DEADLINE).await;
+        let result = run(&mut receive, fake_server("null", "{}"), DEADLINE).await;
         assert!(matches!(result, Some(Err(ReadError::SignIn))));
     }
 
@@ -352,18 +349,18 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let timeout_pid = root.path().join("timeout");
         let cancel_pid = root.path().join("cancel");
-        let (mut timeout_sender, _timeout_receiver) = oneshot::channel();
-        let (mut cancel_sender, cancel_receiver) = oneshot::channel();
+        let (_timeout_sender, mut timeout_receiver) = oneshot::channel();
+        let (cancel_sender, mut cancel_receiver) = oneshot::channel();
         let (timed_out, cancelled, cancel_pid) = tokio::join!(
             run(
-                &mut timeout_sender,
+                &mut timeout_receiver,
                 stalled_server(&timeout_pid),
                 Duration::from_secs(1)
             ),
-            run(&mut cancel_sender, stalled_server(&cancel_pid), DEADLINE),
+            run(&mut cancel_receiver, stalled_server(&cancel_pid), DEADLINE),
             async {
                 let pid = wait_for_pid(&cancel_pid).await;
-                drop(cancel_receiver);
+                drop(cancel_sender);
                 pid
             },
         );

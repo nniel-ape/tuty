@@ -231,6 +231,12 @@ impl WorkspaceView {
     }
 
     pub(crate) fn sync_contributions(&mut self, cx: &mut Context<Self>) {
+        let usage_limits_enabled = self.contribution_allowed(
+            crate::settings::extension_bar::ExtensionItem::USAGE_LIMITS.owner(),
+            Owner::Application,
+            cx,
+        );
+        tuty_usage_limits::UsageLimits::set_enabled(usage_limits_enabled, cx);
         if CONTRIBUTIONS.is_empty() {
             return;
         }

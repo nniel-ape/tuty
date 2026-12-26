@@ -1869,6 +1869,7 @@ impl Render for WorkspaceView {
             self.zoomed = None;
         }
         let zoomed = self.zoomed.is_some();
+        self.sync_usage_limits(window, cx);
         let theme = cx.theme();
         let fullscreen_id = self
             .fullscreen_surface()
