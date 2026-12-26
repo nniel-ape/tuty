@@ -75,7 +75,11 @@ Use **Quick Terminal** in the Command Palette to open the shell. `tuty quick typ
 
 ## Session mail
 
-Each live terminal session has a mailbox. **Send Message** in Command Palette opens a recipient picker and a multiline composer. **Open Inbox** shows the current terminal's pending messages. Copying leaves the message pending. Acknowledging removes the message from the same queue that CLI readers see. Send to an explicit session ID, use `--peer` for the other terminal in the sender's split, or use `--workspace ID` to queue a copy for each other live terminal in that workspace. The sender defaults to `TUTY_SESSION_ID`. Outside a session, explicit sends and broadcasts can be anonymous.
+Each live terminal session has a mailbox. **Send Message** in Command Palette opens a recipient picker and a multiline composer. **Open Inbox** shows the current terminal's pending messages. Each tab shows one count across its panes while messages are pending. Hovering, opening the inbox, copying, jumping to the sender and replying all leave the message pending. Acknowledging removes it from the same queue that CLI readers see. The count clears when a reader consumes the last message, including an automatic listener. Queueing and acknowledgement give no evidence that an agent finished processing the message.
+
+The inbox shows the enqueue time in UTC. JSON read batches include `queued_at` keyed by message ID in Unix seconds. The payload sent to an adapter stays unchanged. **Go to sender** focuses the sender’s current pane. **Reply** targets that exact live session, even if the split peer has changed. A detached live sender can receive a reply without a jump target. Anonymous and unavailable senders have neither action.
+
+Send to an explicit session ID, use `--peer` for the other terminal in the sender's split, or use `--workspace ID` to queue a copy for each other live terminal in that workspace. The sender defaults to `TUTY_SESSION_ID`. Outside a session, explicit sends and broadcasts can be anonymous.
 
 Use `tuty msg send --all TEXT` to send to every other live local terminal session, including detached sessions. Combine `--all` with `--workspace ID` to restrict the broadcast. `tuty tree --json` includes `pending_messages` on terminal surfaces with queued mail.
 
@@ -170,7 +174,7 @@ title = "Codex + Pi"
 program = "/absolute/path/to/my-script"
 ```
 
-For adapter checks build with `cargo build --workspace --features tuty-app/ui-driver`. Run `python3 -B scripts/codex_mail_smoke.py` for the hidden palette workflow and `python3 -B scripts/agent_mail_smoke.py` for mixed delivery with local model fixtures.
+For adapter checks build with `cargo build --workspace --features tuty-app/ui-driver`. Run `python3 -B scripts/inbox_smoke.py` for the hidden multi-session inbox, `python3 -B scripts/codex_mail_smoke.py` for the hidden palette workflow and `python3 -B scripts/agent_mail_smoke.py` for mixed delivery with local model fixtures.
 
 `tuty msg read --ack` reads and removes a batch atomically and is silent on success. With `--json`, the response includes the batch and `acked` lists the removed message IDs. This mode delivers at most once. A lost response can lose the batch. Use separate read and ack calls when an adapter needs to acknowledge after processing.
 

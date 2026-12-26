@@ -179,9 +179,12 @@ pub struct Message {
     pub body: String,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct MessageBatch {
     pub messages: Vec<Message>,
+    /// Unix seconds at enqueue, kept separate from the adapter's message payload.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub queued_at: std::collections::BTreeMap<MessageId, u64>,
     pub remaining: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acked: Option<Vec<MessageId>>,

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use std::time::{SystemTime, UNIX_EPOCH};
 use tuty_protocol::{ErrorCode, Message, MessageBatch, MessageId, SessionId};
 
 const MAX_MESSAGES: usize = 256;
@@ -9,7 +10,7 @@ pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 struct Inbox {
-    messages: VecDeque<Message>,
+    messages: VecDeque<(Message, u64)>,
     bytes: usize,
 }
 
@@ -23,20 +24,27 @@ impl Mailboxes {
         if inbox.messages.len() == MAX_MESSAGES || inbox.bytes + size > MAX_PENDING_BYTES {
             return Err(ErrorCode::QueueFull);
         }
-        inbox.messages.push_back(message);
+        let queued_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        inbox.messages.push_back((message, queued_at));
         inbox.bytes += size;
         Ok(())
     }
 
     pub(crate) fn read(&self, session: SessionId) -> MessageBatch {
         let inbox = self.0.get(&session);
+        let batch = inbox
+            .into_iter()
+            .flat_map(|inbox| &inbox.messages)
+            .take(BATCH_SIZE);
         MessageBatch {
-            messages: inbox
-                .into_iter()
-                .flat_map(|inbox| &inbox.messages)
-                .take(BATCH_SIZE)
-                .cloned()
+            queued_at: batch
+                .clone()
+                .map(|(message, time)| (message.id, *time))
                 .collect(),
+            messages: batch.map(|(message, _)| message.clone()).collect(),
             remaining: inbox.map_or(0, |inbox| inbox.messages.len().saturating_sub(BATCH_SIZE)),
             acked: None,
         }
@@ -59,7 +67,7 @@ impl Mailboxes {
         };
         let ids = ids.iter().copied().collect::<HashSet<_>>();
         let mut removed = Vec::new();
-        inbox.messages.retain(|message| {
+        inbox.messages.retain(|(message, _)| {
             if ids.contains(&message.id) {
                 inbox.bytes -= message.body.len();
                 removed.push(message.id);
@@ -113,11 +121,15 @@ mod tests {
             Err(ErrorCode::QueueFull)
         );
         let first = messages[0].id;
-        assert_eq!(mailboxes.read(session).messages[0].id, first);
+        let batch = mailboxes.read(session);
+        assert_eq!(batch.messages[0].id, first);
+        assert!(batch.queued_at[&first] > 0);
+        assert_eq!(batch.queued_at, mailboxes.read(session).queued_at);
         assert!(mailboxes.acknowledge(SessionId::new(), &[first]).is_empty());
         assert_eq!(mailboxes.acknowledge(session, &[first, first]), [first]);
         assert!(mailboxes.acknowledge(session, &[first]).is_empty());
         assert_eq!(mailboxes.read(session).messages[0].id, messages[1].id);
+        assert!(!mailboxes.read(session).queued_at.contains_key(&first));
         mailboxes.enqueue(another).unwrap();
     }
 }

@@ -1,5 +1,5 @@
 //! Present the workspace mailbox without sending input to a terminal.
-use super::{Builtin, WorkspaceView};
+use super::{Builtin, LayoutAction, WorkspaceView};
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, WindowExt,
@@ -9,16 +9,32 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 use tuty_client::{Client, RemoteError};
-use tuty_protocol::{Message, MessageBatch, MessageTarget, Request, Response, SessionId, Status};
+use tuty_protocol::{
+    ErrorCode, Message, MessageBatch, MessageTarget, Request, Response, SessionId, Status,
+};
 
 const MESSAGE_LIMIT: usize = 64 * 1024;
 
-#[derive(Default)]
 struct Inbox {
-    messages: Vec<Message>,
-    remaining: usize,
+    host: WeakEntity<WorkspaceView>,
+    _subscription: Subscription,
+    batch: MessageBatch,
+    live: HashSet<SessionId>,
+    refresh_pending: bool,
+}
+
+fn queued_time(seconds: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02} UTC",
+        seconds / 3600 % 24,
+        seconds / 60 % 60,
+        seconds % 60
+    )
 }
 
 struct Compose {
@@ -26,6 +42,7 @@ struct Compose {
     _subscription: Subscription,
     recipients: Vec<(SessionId, String)>,
     recipient: Option<SessionId>,
+    reply_to: Option<SessionId>,
 }
 
 enum Content {
@@ -50,30 +67,7 @@ impl WorkspaceView {
             .session
     }
 
-    pub(super) fn open_mail(
-        &mut self,
-        command: Builtin,
-        owner: SessionId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.connected || window.has_active_dialog(cx) {
-            return;
-        }
-        let Some(layout) = &self.layout else {
-            return;
-        };
-        if !layout
-            .surfaces
-            .iter()
-            .any(|surface| surface.session == Some(owner))
-        {
-            self.message = "This terminal session is no longer available.".into();
-            self.restore_focus(window, cx);
-            cx.notify();
-            return;
-        }
-        command.record(cx);
+    fn mail_labels(&self, layout: &tuty_protocol::Layout, cx: &App) -> HashMap<SessionId, String> {
         let mut labels = HashMap::new();
         for workspace in &layout.tree.workspaces {
             let project = self.effective_workspace_name(workspace);
@@ -95,6 +89,45 @@ impl WorkspaceView {
                 }
             }
         }
+        labels
+    }
+
+    pub(super) fn open_mail(
+        &mut self,
+        command: Builtin,
+        owner: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_mail_to(command, owner, None, window, cx);
+    }
+
+    fn open_mail_to(
+        &mut self,
+        command: Builtin,
+        owner: SessionId,
+        reply_to: Option<SessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.connected || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(layout) = &self.layout else {
+            return;
+        };
+        if !layout
+            .surfaces
+            .iter()
+            .any(|surface| surface.session == Some(owner))
+        {
+            self.message = "This terminal session is no longer available.".into();
+            self.restore_focus(window, cx);
+            cx.notify();
+            return;
+        }
+        command.record(cx);
+        let labels = self.mail_labels(layout, cx);
         let sending = command == Builtin::SendMessage;
         let input = sending.then(|| {
             cx.new(|cx| {
@@ -103,6 +136,8 @@ impl WorkspaceView {
                     .auto_grow(3, 5)
             })
         });
+        let host = cx.entity();
+        let mut revisions = (layout.tree.revision, layout.activity_revision);
         let panel = cx.new(|cx: &mut Context<Mailbox>| {
             let content = match &input {
                 Some(body) => Content::Compose(Compose {
@@ -110,8 +145,32 @@ impl WorkspaceView {
                     _subscription: cx.observe(body, |_, _, cx| cx.notify()),
                     recipients: Vec::new(),
                     recipient: None,
+                    reply_to,
                 }),
-                None => Content::Inbox(Inbox::default()),
+                None => Content::Inbox(Inbox {
+                    host: host.downgrade(),
+                    batch: MessageBatch::default(),
+                    live: HashSet::new(),
+                    refresh_pending: false,
+                    _subscription: cx.observe_in(&host, window, move |panel, host, window, cx| {
+                        let view = host.read(cx);
+                        let Some(layout) = &view.layout else { return };
+                        let next = (layout.tree.revision, layout.activity_revision);
+                        if next != revisions {
+                            if revisions.0 != next.0 {
+                                panel.labels = view.mail_labels(layout, cx);
+                            }
+                            revisions = next;
+                            if panel.busy {
+                                if let Content::Inbox(inbox) = &mut panel.content {
+                                    inbox.refresh_pending = true;
+                                }
+                            } else {
+                                panel.refresh(window, cx);
+                            }
+                        }
+                    }),
+                }),
             };
             Mailbox {
                 socket: self.socket.clone(),
@@ -128,7 +187,9 @@ impl WorkspaceView {
             let host = host.clone();
             let width = (window.viewport_size().width - px(36.)).clamp(px(240.), px(570.));
             dialog
-                .title(if sending {
+                .title(if reply_to.is_some() {
+                    "Reply"
+                } else if sending {
                     "Send Message"
                 } else {
                     "Open Inbox"
@@ -202,23 +263,52 @@ impl Mailbox {
                 .background_executor()
                 .spawn(async move {
                     let mut client = Client::connect(&socket)?;
-                    client.request(request)
+                    let response = client.request(request)?;
+                    let live = if matches!(response, Response::Messages(_)) {
+                        let Response::Sessions(sessions) = client.request(Request::List)? else {
+                            anyhow::bail!("Expected live sessions");
+                        };
+                        Some(
+                            sessions
+                                .into_iter()
+                                .filter(|s| s.status == Status::Running)
+                                .map(|s| s.id)
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    };
+                    Ok::<_, anyhow::Error>((response, live))
                 })
                 .await;
             let _ = panel.update_in(cx, |panel, window, cx| {
                 panel.busy = false;
                 match result {
-                    Ok(response) => panel.apply_reply(response, sent_body.as_deref(), window, cx),
+                    Ok((response, live)) => {
+                        if let (Content::Inbox(inbox), Some(live)) = (&mut panel.content, live) {
+                            inbox.live = live;
+                        }
+                        panel.apply_reply(response, sent_body.as_deref(), window, cx);
+                    }
                     Err(error) => {
                         let message = if sent_body.is_some()
                             && error.downcast_ref::<RemoteError>().is_none()
                         {
-                            format!("Could not confirm delivery. {error:#}")
+                            format!("Could not confirm queueing. {error:#}")
                         } else {
                             format!("{error:#}")
                         };
+                        if let Content::Inbox(inbox) = &mut panel.content {
+                            inbox.batch = MessageBatch::default();
+                        }
                         panel.notice = Some((message, true));
                     }
+                }
+                if !panel.busy
+                    && let Content::Inbox(inbox) = &mut panel.content
+                    && std::mem::take(&mut inbox.refresh_pending)
+                {
+                    panel.refresh(window, cx);
                 }
                 cx.notify();
             });
@@ -239,6 +329,7 @@ impl Mailbox {
                 compose.recipients = sessions
                     .into_iter()
                     .filter(|session| session.id != self.owner && session.status == Status::Running)
+                    .filter(|session| compose.reply_to.is_none_or(|id| id == session.id))
                     .map(|session| {
                         let label = self.labels.get(&session.id).cloned().unwrap_or_else(|| {
                             if session.title.is_empty() {
@@ -253,14 +344,28 @@ impl Mailbox {
                 compose
                     .recipients
                     .sort_by(|left, right| left.1.cmp(&right.1).then(left.0.cmp(&right.0)));
-                if compose.recipients.len() == 1 {
-                    compose.recipient = Some(compose.recipients[0].0);
-                }
+                compose.recipient = match compose.recipients.as_slice() {
+                    [(id, _)] => Some(*id),
+                    _ => None,
+                };
             }
             (Content::Compose(compose), Response::MessageDelivery(delivery)) => {
                 if let Some((_, error)) = delivery.rejected.first() {
-                    self.notice =
-                        Some((format!("Recipient rejected the message: {error:?}"), true));
+                    let reason = match error {
+                        ErrorCode::Exited
+                        | ErrorCode::UnknownSession
+                        | ErrorCode::SessionUnavailable => {
+                            compose.recipient = None;
+                            "Recipient is no longer available.".into()
+                        }
+                        ErrorCode::QueueFull => "Recipient’s inbox is full.".into(),
+                        _ => format!("Message rejected: {error:?}"),
+                    };
+                    self.notice = Some((reason, true));
+                } else if delivery.queued.as_slice() != compose.recipient.as_slice()
+                    || delivery.queued.is_empty()
+                {
+                    self.notice = Some(("Could not confirm queueing.".into(), true));
                 } else {
                     compose.body.update(cx, |body, cx| {
                         if !body.is_composing()
@@ -272,19 +377,15 @@ impl Mailbox {
                     self.notice = Some(("Message queued.".into(), false));
                 }
             }
-            (
-                Content::Inbox(inbox),
-                Response::Messages(MessageBatch {
-                    messages,
-                    remaining,
-                    ..
-                }),
-            ) => {
-                inbox.messages = messages;
-                inbox.remaining = remaining;
+            (Content::Inbox(inbox), Response::Messages(batch)) => {
+                inbox.batch = batch;
             }
             (Content::Inbox(inbox), Response::AcknowledgedMessages(ids)) => {
-                inbox.messages.retain(|message| !ids.contains(&message.id));
+                inbox
+                    .batch
+                    .messages
+                    .retain(|message| !ids.contains(&message.id));
+                inbox.refresh_pending = false;
                 self.refresh(window, cx);
             }
             _ => self.notice = Some(("Unexpected mailbox response.".into(), true)),
@@ -314,7 +415,7 @@ impl Mailbox {
                     .children(compose.recipients.iter().map(|(id, label)| {
                         let id = *id;
                         let selected = compose.recipient == Some(id);
-                        let label = format!("{label} · {}", &id.to_string()[..8]);
+                        let label = format!("{} · {label}", &id.to_string()[..8]);
                         Button::new(format!("mail-to-{id}"))
                             .label(label)
                             .when(selected, |button| button.primary())
@@ -331,10 +432,28 @@ impl Mailbox {
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child("No other live terminals.")
+                            .child(if compose.reply_to.is_some() {
+                                "Sender is no longer available."
+                            } else {
+                                "No other live terminals."
+                            })
                     })),
             )
+            .children(compose.recipient.map(|id| {
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(id.to_string())
+            }))
             .child(Textarea::new(&compose.body))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "Queued means the message entered the inbox. Processing is unconfirmed.",
+                    ),
+            )
             .children((body.len() > MESSAGE_LIMIT).then(|| {
                 div()
                     .text_sm()
@@ -353,6 +472,139 @@ impl Mailbox {
             .into_any_element()
     }
 
+    fn sender_action(
+        &mut self,
+        from: SessionId,
+        reply: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Content::Inbox(inbox) = &self.content else {
+            return;
+        };
+        let owner = self.owner;
+        let _ = inbox.host.update(cx, |view, cx| {
+            if reply {
+                window.close_dialog(cx);
+                view.open_mail_to(Builtin::SendMessage, owner, Some(from), window, cx);
+            } else if let Some(surface) = view.layout.as_ref().and_then(|layout| {
+                layout
+                    .tree
+                    .workspaces
+                    .iter()
+                    .flat_map(|workspace| workspace.tabs())
+                    .flat_map(|tab| tab.surfaces())
+                    .find(|id| layout.surface(*id).is_some_and(|s| s.session == Some(from)))
+            }) {
+                window.close_dialog(cx);
+                view.navigate(Request::Layout(LayoutAction::Focus { surface }), window, cx);
+            } else {
+                self.notice = Some(("Sender is no longer in a tab.".into(), true));
+            }
+        });
+        cx.notify();
+    }
+
+    fn message_row(
+        &self,
+        inbox: &Inbox,
+        message: &Message,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = message.id;
+        let body = message.body.clone();
+        let sender = message.from.filter(|id| inbox.live.contains(id));
+        let from = match message.from {
+            None => "Outside Tuty".into(),
+            Some(id) if sender.is_none() => format!("Unavailable · {id}"),
+            Some(id) => self.labels.get(&id).map_or_else(
+                || id.to_string(),
+                |label| format!("{label} · {}", &id.to_string()[..8]),
+            ),
+        };
+        let time = inbox
+            .batch
+            .queued_at
+            .get(&id)
+            .copied()
+            .map(queued_time)
+            .unwrap_or_else(|| "Time unknown".into());
+        div()
+            .id(format!("mail-message-{id}"))
+            .test_support()
+            .role(Role::Group)
+            .aria_label(format!("{from} · {time}"))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .pb_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().truncate().child(from))
+                    .child(div().flex_shrink_0().child(time)),
+            )
+            .child(div().text_sm().child(message.body.clone()))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .children(
+                        sender
+                            .filter(|from| self.labels.contains_key(from))
+                            .map(|from| {
+                                Button::new(format!("mail-jump-{id}"))
+                                    .label("Go to sender")
+                                    .ghost()
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
+                                        panel.sender_action(from, false, window, cx)
+                                    }))
+                            }),
+                    )
+                    .children(sender.filter(|from| *from != self.owner).map(|from| {
+                        Button::new(format!("mail-reply-{id}"))
+                            .label("Reply")
+                            .ghost()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                panel.sender_action(from, true, window, cx)
+                            }))
+                    }))
+                    .child(
+                        Button::new(format!("mail-copy-{id}"))
+                            .label("Copy")
+                            .ghost()
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(body.clone()))
+                            }),
+                    )
+                    .child(
+                        Button::new(format!("mail-ack-{id}"))
+                            .label("Acknowledge")
+                            .ghost()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                panel.exchange(
+                                    Request::AcknowledgeMessages {
+                                        id: panel.owner,
+                                        messages: vec![id],
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+            )
+    }
+
     fn inbox(&self, inbox: &Inbox, cx: &Context<Self>) -> AnyElement {
         div()
             .flex()
@@ -366,81 +618,22 @@ impl Mailbox {
                     .gap_3()
                     .max_h(px(280.))
                     .overflow_y_scroll()
-                    .children(inbox.messages.iter().map(|message| {
-                        let id = message.id;
-                        let body = message.body.clone();
-                        let from = message.from.map_or_else(
-                            || "Outside Tuty".into(),
-                            |from| {
-                                self.labels
-                                    .get(&from)
-                                    .cloned()
-                                    .unwrap_or_else(|| from.to_string())
-                            },
-                        );
-                        div()
-                            .id(format!("mail-message-{id}"))
-                            .test_support()
-                            .role(Role::Group)
-                            .aria_label(from.clone())
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .pb_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(from),
-                            )
-                            .child(div().text_sm().child(message.body.clone()))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new(format!("mail-copy-{id}"))
-                                            .label("Copy")
-                                            .ghost()
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    body.clone(),
-                                                ))
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new(format!("mail-ack-{id}"))
-                                            .label("Acknowledge")
-                                            .ghost()
-                                            .disabled(self.busy)
-                                            .on_click(cx.listener(move |panel, _, window, cx| {
-                                                panel.exchange(
-                                                    Request::AcknowledgeMessages {
-                                                        id: panel.owner,
-                                                        messages: vec![id],
-                                                    },
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            )
-                    }))
-                    .children((inbox.messages.is_empty() && !self.busy).then(|| {
+                    .children(inbox.batch.messages.iter().map(|message| self.message_row(inbox, message, cx)))
+                    .children((inbox.batch.messages.is_empty() && !self.busy && self.notice.is_none()).then(|| {
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
                             .child("No pending messages.")
                     })),
             )
-            .children((inbox.remaining > 0).then(|| {
+            .children((inbox.batch.remaining > 0).then(|| {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("{} more pending", inbox.remaining))
+                    .child(format!("{} more pending", inbox.batch.remaining))
             }))
+            .child(div().text_sm().text_color(cx.theme().muted_foreground)
+                .child("Acknowledging removes mail from the queue. It does not confirm processing."))
             .child(
                 div().flex().justify_end().child(
                     Button::new("mail-refresh")
@@ -498,9 +691,16 @@ mod tests {
     use std::{collections::HashMap, path::PathBuf};
     use tuty_protocol::{MessageDelivery, MessageId, Response, SessionId};
 
+    #[test]
+    fn queue_time_uses_the_server_clock_in_utc() {
+        assert_eq!(super::queued_time(86_399), "23:59:59 UTC");
+        assert_eq!(super::queued_time(86_400), "00:00:00 UTC");
+    }
+
     #[gpui_kit::test]
     fn sent_response_preserves_a_new_draft(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        let recipient = SessionId::new();
         let mut panel = None;
         let window = cx.add_window(|window, cx| {
             let body = cx.new(|cx| TextareaState::new(window, cx).default_value("outgoing"));
@@ -512,7 +712,8 @@ mod tests {
                     _subscription: cx.observe(&body, |_, _, cx| cx.notify()),
                     body,
                     recipients: Vec::new(),
-                    recipient: None,
+                    recipient: Some(recipient),
+                    reply_to: None,
                 }),
                 busy: false,
                 notice: None,
@@ -525,7 +726,7 @@ mod tests {
             let accepted = || {
                 Response::MessageDelivery(MessageDelivery {
                     id: MessageId::new(),
-                    queued: vec![SessionId::new()],
+                    queued: vec![recipient],
                     rejected: Vec::new(),
                 })
             };
@@ -537,6 +738,19 @@ mod tests {
                 body.update(cx, |body, cx| {
                     body.set_value("outgoing\nnext draft", window, cx)
                 });
+
+                panel.apply_reply(
+                    Response::MessageDelivery(MessageDelivery {
+                        id: MessageId::new(),
+                        queued: vec![SessionId::new()],
+                        rejected: Vec::new(),
+                    }),
+                    Some("outgoing\nnext draft"),
+                    window,
+                    cx,
+                );
+                assert!(matches!(panel.notice, Some((_, true))));
+                assert_eq!(body.read(cx).value().as_ref(), "outgoing\nnext draft");
 
                 panel.apply_reply(accepted(), Some("outgoing"), window, cx);
                 assert_eq!(body.read(cx).value().as_ref(), "outgoing\nnext draft");

@@ -886,6 +886,16 @@ impl WorkspaceView {
             "Close tab and stop the session"
         };
         let icon = self.tab_icon(tab, exited, selected, cx);
+        let pending: usize = tab
+            .surfaces()
+            .filter_map(|surface| self.layout.as_ref()?.surface(surface)?.pending_messages)
+            .sum();
+        let badge_width = match pending {
+            0 => 0.,
+            1..=9 => 18.,
+            10..=99 => 24.,
+            _ => 32.,
+        };
         let size = px(f32::from(style.sidebar_size));
         let (label, height) = match titles {
             TabTitle::Single(name) => (
@@ -901,6 +911,7 @@ impl WorkspaceView {
             TabTitle::Pair(pair) => {
                 let available = width
                     - px(TAB_INDENT + TAB_LEFT + TAB_RIGHT + super::ICON_BUTTON_SIZE)
+                    - px(if pending > 0 { badge_width + GAP } else { 0. })
                     - px(if icon.is_some() { ICON_SIZE + GAP } else { 0. });
                 let (label, minimum) = split_label(pair, target, available, size, window, cx);
                 (label, height.max(minimum))
@@ -951,6 +962,27 @@ impl WorkspaceView {
                                 .items_center()
                                 .flex_1()
                                 .child(label)
+                                .children((pending > 0).then(|| {
+                                    let hint = format!(
+                                        "{pending} pending message{}",
+                                        if pending == 1 { "" } else { "s" }
+                                    );
+                                    div()
+                                        .id(format!("tab-mail-{id}"))
+                                        .test_support()
+                                        .role(Role::Status)
+                                        .aria_label(hint.clone())
+                                        .w(px(badge_width))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .text_center()
+                                        .text_size(px(11.))
+                                        .line_height(px(16.))
+                                        .bg(theme.sidebar_foreground.opacity(0.10))
+                                        .text_color(theme.sidebar_foreground)
+                                        .child(pending.to_string())
+                                        .child(self.hint(hint.clone(), hint).absolute().inset_0())
+                                }))
                                 .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                                 .on_click(cx.listener(move |view, e: &ClickEvent, window, cx| {
                                     if e.click_count() == 2 {
