@@ -628,6 +628,11 @@ def main():
         assert Path(duplicate_info["cwd"]).samefile(saved)
         checked.append("palette duplicates a tab as a new shell in its focused pane's directory")
 
+        window.command("key cmd-w")
+        until(lambda: not shown(f"tab-{duplicate['id']}"))
+        window.command("key cmd-shift-t")
+        until(lambda: any(element["focused"] for element in pane(duplicate["left"])))
+        assert session_for(duplicate["left"]) == duplicate_session
         deferred = json.loads(cli("session", "close", "--target", duplicate_session, "--undoable", "--force"))
         assert deferred["undoable"]
         until(lambda: not shown(f"tab-{duplicate['id']}"))

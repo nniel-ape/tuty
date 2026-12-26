@@ -319,6 +319,12 @@ impl Model {
             .collect()
     }
 
+    pub(super) fn latest_recent_tab(&self) -> Option<RecentId> {
+        self.recent_closes
+            .iter()
+            .find(|entry| entry.tab.is_some())
+            .map(|entry| entry.item.id)
+    }
     pub(super) fn latest_recent_close(&self) -> Option<RecentId> {
         self.recent_closes.first().map(|entry| entry.item.id)
     }

@@ -56,7 +56,7 @@ Right-click a workspace in the sidebar and choose **Close Workspace** to close i
 
 | Action | Result |
 | --- | --- |
-| Click **×**, middle-click a tab or choose **Close Tab** | Remove the tab from the saved layout and stop its sessions, including both sides of a split |
+| Click **×**, middle-click a tab or choose **Close Tab** | Remove the tab. Live terminal-only tabs have a 10-second undo period before their sessions stop |
 | Choose **Close Pane** in a split | Stop only the selected pane's session and expand the remaining pane |
 | Choose **Terminate Session…** | Stop the session and keep its last screen in place with a **Restart Shell** action |
 | Hide a fullscreen tool, switch tabs or close the window | Keep the tabs and their processes available |
@@ -65,7 +65,11 @@ On macOS, the session owner checks the shell, its foreground process group, pend
 
 The workspace service validates the workspace, placement, surface IDs and bound session IDs again on confirmation. Changing targets or failing to save the layout cancels the close before any stop signal is sent. Moving or hiding a terminal preserves its identity.
 
+Command-W closes the focused pane or a single-pane tab. Option-Command-W closes the entire tab. Shift-Command-W closes the window without stopping sessions. Inside a tool or overlay, Command-W dismisses the active item first.
+
 ## Reopen and restore
+
+Shift-Command-T restores a closed terminal tab with its live sessions during the 10-second grace period. Afterwards it starts new shells in the saved directories. Closing an individual pane does not have a grace period.
 
 When the window closes, its terminal attachments are released. Reopening the window reconnects to the saved workspace and live sessions. The split ratio, selected tab, and focused pane are stored by the workspace service.
 

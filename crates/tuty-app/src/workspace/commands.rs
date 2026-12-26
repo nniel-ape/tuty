@@ -147,8 +147,8 @@ commands! {
     RenameTab => Pencil, "Rename tab";
     UseTerminalTitle => Terminal, "Use terminal title";
     ClosePane => X, "Close pane";
-    CloseTab => X, "Close tab";
-    ReopenClosedTab => ArrowLeft, "Reopen Closed Tab";
+    CloseTab => X, "Close tab", "cmd-alt-w", "⌥⌘W";
+    ReopenClosedTab => ArrowLeft, "Reopen Closed Tab", "cmd-shift-t", "⇧⌘T";
     ReopenRecent => ArrowLeft, "Reopen Recent Item";
     RestartShell => RefreshCw, "Restart shell";
     Terminate => CircleStop, "Terminate session";
@@ -191,10 +191,10 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::separator(),
                 Item::action("Close Pane", ClosePane),
                 Item::action("Close Tab", CloseTab),
-                Item::action("Reopen Closed Tab", ReopenClosedTab),
+                Item::action("Reopen Closed Tab (New Shell After 10s)", ReopenClosedTab),
                 Item::action("Reopen Recent Item", ReopenRecent),
                 Item::action("Close Workspace", CloseProject),
-                Item::action("Close File or Window", CloseWindow),
+                Item::action("Close Active Item", CloseWindow),
                 Item::action("Close Workspace Window", crate::CloseWorkspaceWindow),
             ])
         },
@@ -358,10 +358,16 @@ impl WorkspaceView {
             return self.mail_session().is_some();
         }
         if command == ReopenClosedTab {
-            return self
-                .layout
-                .as_ref()
-                .is_some_and(|layout| layout.undoable_close.is_some());
+            if self
+                .presented_focus()
+                .and_then(|id| self.extensions.get(&id))
+                .is_some()
+            {
+                return false;
+            }
+            return self.layout.as_ref().is_some_and(|layout| {
+                layout.undoable_close.is_some() || layout.recent_tab.is_some()
+            });
         }
         if command == ReopenRecent {
             return self
@@ -535,6 +541,14 @@ impl WorkspaceView {
                     .and_then(|layout| layout.undoable_close)
                 {
                     self.navigate(Request::UndoClose { id }, window, cx);
+                } else if let Some(id) = self.layout.as_ref().and_then(|l| l.recent_tab) {
+                    self.navigate(
+                        Request::OpenRecent {
+                            target: Some(id.to_string()),
+                        },
+                        window,
+                        cx,
+                    );
                 }
                 return;
             }

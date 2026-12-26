@@ -406,7 +406,7 @@ impl WorkspaceView {
         let id = self.next_navigation;
         let progress_delay = if matches!(
             request,
-            Request::CloseTerminals {
+            Request::CloseRestorableTab {
                 confirmed: false,
                 ..
             } | Request::CloseWorkspace {

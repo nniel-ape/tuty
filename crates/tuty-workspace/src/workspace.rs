@@ -401,6 +401,7 @@ impl Model {
             sidebar_reveal: None,
             undoable_close: self.latest_undoable_close(),
             recent_close: self.latest_recent_close(),
+            recent_tab: self.latest_recent_tab(),
             surfaces: self
                 .surfaces
                 .iter()

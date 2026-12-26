@@ -525,6 +525,7 @@ mod tests {
                                     sidebar_reveal: None,
                                     undoable_close: None,
                                     recent_close: None,
+                                    recent_tab: None,
                                 }),
                                 ..Update::default()
                             },

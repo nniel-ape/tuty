@@ -142,6 +142,13 @@ impl WorkspaceView {
                     && builtin.title().starts_with("Move terminal")
                 {
                     builtin.title().replace("terminal", "pane")
+                } else if builtin == Builtin::ReopenClosedTab
+                    && self
+                        .layout
+                        .as_ref()
+                        .is_some_and(|l| l.undoable_close.is_none())
+                {
+                    "Reopen Tab with New Shell".to_owned()
                 } else {
                     builtin.title().to_owned()
                 };

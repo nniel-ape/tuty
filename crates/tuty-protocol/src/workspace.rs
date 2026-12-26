@@ -218,6 +218,8 @@ pub struct Layout {
     pub undoable_close: Option<UndoId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_close: Option<RecentId>,
+    #[serde(default)]
+    pub recent_tab: Option<RecentId>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

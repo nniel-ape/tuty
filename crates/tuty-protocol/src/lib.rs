@@ -442,6 +442,10 @@ pub enum Request {
         target: WorkspaceClose,
         confirmed: bool,
     },
+    CloseRestorableTab {
+        target: CloseTarget,
+        confirmed: bool,
+    },
     CloseTerminals {
         target: CloseTarget,
         confirmed: bool,

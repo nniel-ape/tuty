@@ -950,7 +950,21 @@ impl WorkspaceView {
             && view.content.available("close", cx)
         {
             self.extension_command(id, "close", window, cx);
-        } else {
+        } else if self.fullscreen_surface().is_some() {
+            self.perform(super::Builtin::ReturnFromTool, window, cx);
+        } else if self.origin().tab.is_some() {
+            let command = if self.available(super::Builtin::ClosePane, cx) {
+                super::Builtin::ClosePane
+            } else {
+                super::Builtin::CloseTab
+            };
+            self.perform(command, window, cx);
+        } else if self.layout.as_ref().is_some_and(|l| {
+            l.tree
+                .workspaces
+                .iter()
+                .all(|w| w.tabs.is_empty() && w.fullscreen_tools.is_empty())
+        }) {
             self.close_with_extensions(None, window, cx);
         }
     }
@@ -1153,6 +1167,7 @@ mod tests {
             sidebar_reveal: None,
             undoable_close: None,
             recent_close: None,
+            recent_tab: None,
         };
         let mut host = None;
         let window = cx.add_window(|w, cx| {

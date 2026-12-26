@@ -191,7 +191,7 @@ impl Worker {
                 .iter()
                 .flat_map(|t| t.bindings.iter().map(|(id, _)| *id))
                 .collect(),
-            Request::CloseTerminals { target, .. } => {
+            Request::CloseRestorableTab { target, .. } => {
                 target.bindings.iter().map(|(id, _)| *id).collect()
             }
             _ => vec![],

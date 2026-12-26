@@ -37,7 +37,7 @@ impl PendingClose {
 
     pub(super) fn request(self, confirmed: bool) -> Request {
         match self {
-            Self::Single(target) => Request::CloseTerminals { target, confirmed },
+            Self::Single(target) => Request::CloseRestorableTab { target, confirmed },
             Self::Workspace(target) => Request::CloseWorkspace { target, confirmed },
         }
     }

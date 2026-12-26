@@ -723,6 +723,7 @@ enum CloseScope {
     Single {
         target: CloseTarget,
         split_only: bool,
+        defer_tab: bool,
     },
     Tabs {
         targets: Vec<CloseTarget>,
@@ -814,6 +815,7 @@ impl Connection {
                     if let CloseScope::Single {
                         target,
                         split_only: true,
+                        ..
                     } = &scope
                     {
                         store.model.check_split_close(target).map_err(invalid)?;
@@ -884,7 +886,14 @@ impl Connection {
                         }
                     }
                     let (tabs, undoable) = match scope {
-                        CloseScope::Single { .. } => (None, false),
+                        CloseScope::Single {
+                            defer_tab, target, ..
+                        } => (
+                            None,
+                            defer_tab
+                                && target.pane.is_none()
+                                && target.bindings.iter().all(|(_, session)| session.is_some()),
+                        ),
                         CloseScope::Workspace(target) => {
                             actions.push(LayoutAction::CloseWorkspace {
                                 workspace: target.workspace,
@@ -930,7 +939,7 @@ impl Connection {
                 next.remember_detached_targets(&store.model);
                 store.commit(next).map_err(internal)?;
                 // Never terminate a process before its exact binding was committed.
-                if closed_tabs.is_none() {
+                if closed_tabs.is_none() && undo_id.is_none() {
                     let completed: Vec<_> = stop
                         .iter()
                         .filter(|session| session.discard() == Ok(true))
@@ -1511,14 +1520,19 @@ impl Connection {
                         scope: CloseScope::Workspace(target), confirmed,
                     }).await?
                 }
+                Request::CloseRestorableTab { target, confirmed } => {
+                    self.change_layout(LayoutEdit::Close {
+                        scope: CloseScope::Single { target, split_only: false, defer_tab: true }, confirmed,
+                    }).await?
+                }
                 Request::CloseTerminals { target, confirmed } => {
                     self.change_layout(LayoutEdit::Close {
-                        scope: CloseScope::Single { target, split_only: false }, confirmed,
+                        scope: CloseScope::Single { target, split_only: false, defer_tab: false }, confirmed,
                     }).await?
                 }
                 Request::CloseSplit { target, confirmed } => {
                     self.change_layout(LayoutEdit::Close {
-                        scope: CloseScope::Single { target, split_only: true }, confirmed,
+                        scope: CloseScope::Single { target, split_only: true, defer_tab: false }, confirmed,
                     }).await?
                 }
                 Request::CloseTabs { sessions, confirmed, undoable } => {
