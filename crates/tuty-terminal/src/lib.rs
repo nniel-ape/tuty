@@ -96,6 +96,31 @@ impl Terminal {
     pub fn title(&self) -> &str {
         &self.title
     }
+    /// Clear output without sending anything to the child or erasing its input line.
+    pub fn clear_output(&mut self) {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let grid = self.term.grid_mut();
+        let cursor = grid.cursor.point.line;
+        let mut start = cursor;
+        while start > Line(0)
+            && grid[Line(start.0 - 1)][Column(usize::from(self.size.columns) - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            start.0 -= 1;
+        }
+        if start.0 > 0 {
+            grid.reset_region(..start);
+        }
+        if cursor.0 + 1 < i32::from(self.size.rows) {
+            grid.reset_region(Line(cursor.0 + 1)..);
+        }
+        grid.clear_history();
+        self.display_base = None;
+        self.changed();
+    }
     pub fn changed(&mut self) {
         self.revision += 1;
     }
@@ -542,6 +567,21 @@ mod tests {
     use super::*;
     use tuty_protocol::Key;
 
+    #[test]
+    fn clear_keeps_prompt_and_respects_alternate() {
+        let mut t = Terminal::new(Size {
+            columns: 8,
+            rows: 3,
+            ..Size::default()
+        });
+        t.advance(b"one\r\ntwo\r\nthree\r\n$ abcdefgh");
+        t.clear_output();
+        assert_eq!(t.buffer_text(None).unwrap().trim(), "$ abcdefgh");
+        t.advance(b"\x1b[?1049hvim");
+        let before = t.visible_text(0);
+        t.clear_output();
+        assert_eq!(before, t.visible_text(0));
+    }
     #[test]
     fn buffer_text_reads_wrapped_history_and_excludes_inactive_alternate_buffer() {
         let mut terminal = Terminal::new(Size {

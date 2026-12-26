@@ -13,6 +13,7 @@ use tuty_protocol::{
 
 use tuty_session::{Frame as Screen, LiveCommand};
 pub(super) enum Command {
+    Clear(SessionId),
     Wheel(SessionId, Input, u16),
     Attach(SessionId),
     New,
@@ -279,6 +280,7 @@ impl Connection {
                                     Command::Request(Request::Input { id, input }) => {
                                         (id, LiveCommand::InputBatch(vec![(input, 1)]))
                                     }
+                                    Command::Clear(id) => (id, LiveCommand::Clear),
                                     Command::Wheel(id, input, n) => {
                                         (id, LiveCommand::InputBatch(vec![(input, n)]))
                                     }

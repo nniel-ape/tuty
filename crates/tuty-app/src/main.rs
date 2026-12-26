@@ -207,6 +207,7 @@ fn main() -> Result<()> {
         let startup = settings::Startup::load();
         workspace::contributions::start(path.clone(), startup.enabled_extensions(), cx);
         cx.set_global(terminals);
+        cx.set_global(terminal::Zoom::default());
         cx.set_global(LocalApp {
             path,
             requests,

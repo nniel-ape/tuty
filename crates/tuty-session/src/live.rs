@@ -10,6 +10,7 @@ use std::{
 
 #[derive(Serialize, Deserialize)]
 pub enum Command {
+    Clear,
     InputBatch(Vec<(Input, u16)>),
     Resize(Size),
     Palette(TerminalPalette),
@@ -133,6 +134,16 @@ pub(super) fn serve(
             let result = match read_message(&mut socket)? {
                 Command::InputBatch(inputs) => session.input_batch(inputs),
                 Command::Resize(size) => session.resize(size),
+                Command::Clear => {
+                    session
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .terminal
+                        .clear_output();
+                    session.changes.notify();
+                    Ok(())
+                }
                 Command::Palette(p) => {
                     session.set_view_palette(Some(p));
                     Ok(())

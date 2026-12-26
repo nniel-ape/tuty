@@ -113,3 +113,5 @@ A project file configures presentation and capabilities. User commands and hooks
 Control-Tab visits recent tabs across all workspaces. In Settings → Keybindings, enable **Current workspace only** to limit the list. Control-Command-Tab selects workspaces. Hold Control, use Shift to reverse, then release Control to switch or press Escape to cancel.
 
 Command-D creates a right pane or toggles the existing split. Option-Command-Left/Right focuses a side. Shift-Command-Return temporarily zooms the focused pane. Shift-Command-[ and ] step through tabs, Command-1 through 9 picks a tab in the current project, and Control-Command-Up/Down cycles projects.
+
+Command-Plus, Command-Minus and Command-0 adjust or reset the temporary terminal font size in this window. Command-K clears output and scrollback, retaining the current input line. Alternate-screen programs are unaffected.

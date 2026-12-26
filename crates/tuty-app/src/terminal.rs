@@ -70,7 +70,44 @@ pub(super) struct TerminalView {
     palette: Option<TerminalPalette>,
     shapes: HashMap<(String, u32, bool, bool, bool), ShapedLine>,
 }
+#[derive(Default)]
+pub(crate) struct Zoom(HashMap<WindowId, i16>);
+impl Global for Zoom {}
 impl TerminalView {
+    pub(crate) fn terminal_action(
+        &mut self,
+        action: crate::workspace::Builtin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::workspace::Builtin::*;
+        if action == ClearOutput {
+            if self
+                .screen
+                .as_ref()
+                .is_some_and(|s| !s.modes.alternate_screen)
+                && let Some(id) = self.active.as_ref().map(|s| s.id)
+            {
+                self.clear_selection();
+                self.scroll(0, cx);
+                self.command(Command::Clear(id), cx);
+            }
+            return;
+        }
+        let base = settings::current(cx).terminal.terminal_size as i16;
+        let zoom = cx
+            .global_mut::<Zoom>()
+            .0
+            .entry(window.window_handle().window_id())
+            .or_default();
+        let size = (base + *zoom).clamp(10, 32);
+        *zoom = match action {
+            LargerFont => (size + 1).min(32) - base,
+            SmallerFont => (size - 1).max(10) - base,
+            _ => 0,
+        };
+        window.refresh();
+    }
     pub fn new(
         path: PathBuf,
         id: Option<SessionId>,
@@ -792,7 +829,12 @@ impl TerminalView {
         self.bounds = bounds;
         let theme = cx.theme();
         let family = theme.mono_font_family.clone();
-        let font_size = theme.mono_font_size;
+        let shift = cx
+            .try_global::<Zoom>()
+            .and_then(|z| z.0.get(&window.window_handle().window_id()))
+            .copied()
+            .unwrap_or(0);
+        let font_size = (theme.mono_font_size + px(f32::from(shift))).clamp(px(10.), px(32.));
         let prefs = settings::current(cx).terminal.clone();
         let palette = settings::colors(cx).terminal_palette();
         if self.palette != Some(palette) && self.connection.send(Command::Palette(palette)).is_ok()

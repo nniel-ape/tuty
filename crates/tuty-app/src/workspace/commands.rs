@@ -127,6 +127,10 @@ commands! {
     NewTab => SquareTerminal, "New terminal tab", "cmd-t", "⌘T";
     DuplicateSession => Copy, "Duplicate Session";
     SplitRight => Columns2, "Split right or toggle split", "cmd-d", "⌘D";
+    LargerFont => Maximize, "Increase terminal font", "cmd-=", "⌘+";
+    SmallerFont => ArrowDown, "Decrease terminal font", "cmd--", "⌘−";
+    ResetFont => SquareTerminal, "Reset terminal font", "cmd-0", "⌘0";
+    ClearOutput => X, "Clear terminal output", "cmd-k", "⌘K";
     BalanceSplit => Columns2, "Balance panes";
     SendMessage => Send, "Send Message";
     OpenInbox => Inbox, "Open Inbox";
@@ -263,6 +267,12 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
     let mut terminal = vec![Item::action("Reconnect", Reconnect)];
     if !single_session {
         terminal.push(Item::action("Restart Shell", RestartShell));
+        terminal.extend([
+            Item::action("Increase Font", LargerFont),
+            Item::action("Decrease Font", SmallerFont),
+            Item::action("Reset Font", ResetFont),
+            Item::action("Clear Output", ClearOutput),
+        ]);
     }
     terminal.push(Item::separator());
     terminal.push(Item::action("Terminate Session…", Terminate));
@@ -374,6 +384,11 @@ impl WorkspaceView {
         }
         if !self.connected || self.navigation.as_ref().is_some_and(|n| n.show_progress) {
             return false;
+        }
+        if matches!(command, LargerFont | SmallerFont | ResetFont | ClearOutput) {
+            return self
+                .presented_focus()
+                .is_some_and(|id| self.panes.contains_key(&id));
         }
         if command == EditExtensionBar {
             return true;
@@ -600,6 +615,14 @@ impl WorkspaceView {
                 if let Some(owner) = self.mail_session() {
                     self.open_mail(command, owner, window, cx);
                 }
+                return;
+            }
+            LargerFont | SmallerFont | ResetFont | ClearOutput => {
+                if let Some(pane) = self.presented_focus().and_then(|id| self.panes.get(&id)) {
+                    pane.view
+                        .update(cx, |v, cx| v.terminal_action(command, window, cx));
+                }
+                self.restore_focus(window, cx);
                 return;
             }
             QuickTerminal => return crate::quick::toggle(cx),
