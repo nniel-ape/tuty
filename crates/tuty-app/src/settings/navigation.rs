@@ -503,6 +503,7 @@ impl Render for Panel {
             .flex_col()
             .gap_4()
             .when(!narrow, |d| d.px_5())
+            .when(narrow, |d| d.pr(px(16.)))
             .py_2()
             .child(
                 div()
