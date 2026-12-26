@@ -1568,7 +1568,7 @@ impl Panel {
         let theme = cx.theme();
 
         let toggle = |label, field| self.toggle(label, field, cx);
-        const SESSION_HELP: &str = "Closing the window keeps sessions running. After a server restart, visible terminals start new shells in their saved folders.";
+        const SESSION_HELP: &str = "Closing the window keeps sessions running. Reopening Tuty reconnects to running sessions. If a session is lost, a new shell may start in its saved folder.";
         match page {
             0 => {
                 let mouse = group("Mouse")
