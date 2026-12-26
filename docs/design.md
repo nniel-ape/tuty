@@ -42,13 +42,13 @@ The 32 px title bar combines native macOS window controls, workspace and tab nam
 | Sidebar | Click the icon above the right edge of the workspace list or press **⌃⌘S**. Drag the divider to resize or pull it to the left edge to collapse. The icon follows the divider and the title aligns with the terminal’s first column, including its padding. When collapsed, the icon moves next to the window controls and the terminal spans the window. Reopening restores the previous width. Narrow windows temporarily hide the sidebar. |
 | New terminal | Use the **+** on a workspace row to add a tab there. The **+** at the bottom of the sidebar offers a new tab and a right split. **⌘T** adds a tab to the current workspace. |
 | Workspace and tab rows | Right-click for actions on the clicked row. Double-click the name to edit it. Enter saves and Escape cancels. **Use Terminal Title** resumes following a live title after a manual rename. |
-| Split | **⌘D** opens a right pane. The filled half of the title bar icon indicates the focused pane. Click it or press **⌥⌘↑** to switch sides. Drag the divider, press Escape to cancel a drag or double-click to balance the panes. |
-| Navigation | **⌥⌘←** and **⌥⌘→** cycle through tabs. **⌥⌘↓** changes workspace. |
+| Split | **⌘D** opens a right pane or toggles an existing split. The filled half of the title bar icon indicates the focused pane. Click it or press **⌥⌘←** or **⌥⌘→** to switch sides. Drag the divider, press Escape to cancel a drag or double-click to balance the panes. |
+| Navigation | **⇧⌘[** and **⇧⌘]** cycle through tabs. **⌃⌘↑** and **⌃⌘↓** change workspace. |
 | Terminal | Double-click for a word, triple-click for a line or press **⌘A** to select visible text. Right-click for the local menu. When a program handles the mouse, hold Shift for local interaction. |
 
 During navigation, keep the grid at its final position. Guard the old input target immediately, delay visible progress on slow changes and restore focus once the new target is ready. See [closing terminals](workspace.md#closing-terminals) for close buttons, confirmation and restart behavior.
 
-**⌃Tab** opens a switcher for the current workspace's tabs. **⌃⌘Tab** opens the workspace switcher. Both highlight the previous item first and cycle through recent items while Control is held. Add Shift to cycle backwards, release Control to switch, or press Escape to return to the original pane. Each window tracks its own recent visits. Workspaces reopen with their selected tab and focused pane. With fewer than two choices, the shortcut follows normal key handling.
+**⌃Tab** switches recent tabs across all projects by default. Settings → Keybindings can restrict it to the current workspace. **⌃⌘Tab** opens the workspace switcher. Both highlight the previous item first and cycle through recent items while Control is held. Add Shift to cycle backwards, release Control to switch, or press Escape to return to the original pane. Each window tracks its own recent visits. Workspaces reopen with their selected tab and focused pane. With fewer than two choices, the shortcut follows normal key handling.
 
 **Tuty → Settings…** or **⌘,** opens a modal in the current window. **Done** or **Escape** returns focus to the active surface. Changes apply immediately. **Reset to Defaults** resets application preferences.
 

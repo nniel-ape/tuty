@@ -200,7 +200,7 @@ program = "/absolute/path/to/record-exit"
 
 Invoke a user command from the command palette, its shortcut, or `tuty run user.build-release --workspace <workspace-id>`. Each starts the program with its arguments at the originating project's root. `tuty commands` lists the configured commands. Each shortcut uses one Command-key chord. Reload rejects conflicting chords before replacing the active configuration. Setting `palette_shortcut` replaces its default chord.
 
-The built-in shortcuts include `cmd-a` for selecting visible terminal text, `cmd-ctrl-s` for the sidebar and `cmd-alt-left` for the previous tab. Reassign conflicting user shortcuts before reloading the configuration.
+The built-in shortcuts include `cmd-a` for selecting visible terminal text, `cmd-ctrl-s` for the sidebar and `cmd-alt-left` for the left pane. Reassign conflicting user shortcuts before reloading the configuration.
 
 ### Hooks
 

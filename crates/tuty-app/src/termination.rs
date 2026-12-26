@@ -23,6 +23,15 @@ thread_local! {
     static PHASE: Cell<Phase> = const { Cell::new(Phase::Running) };
 }
 
+/// Menu actions have no repeat flag. Ask AppKit only for real key-down events.
+pub(crate) fn repeated_key() -> bool {
+    MainThreadMarker::new()
+        .and_then(|main| NSApplication::sharedApplication(main).currentEvent())
+        .is_some_and(|event| {
+            event.r#type() == objc2_app_kit::NSEventType::KeyDown && event.isARepeat()
+        })
+}
+
 /// Install before GPUI sets its delegate, so AppKit sees the optional method.
 /// Never replace an existing implementation on a future platform version.
 pub fn install() -> Result<mpsc::Receiver<()>> {

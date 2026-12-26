@@ -40,6 +40,7 @@ impl EventEmitter<PaneEvent> for TerminalView {}
 pub(super) struct TerminalView {
     find: Option<find::Panel>,
     connection: Connection,
+    pub(crate) separate_window: bool,
     embedded: bool,
     bound: Option<SessionId>,
     polling: Option<Task<()>>,
@@ -189,6 +190,7 @@ impl TerminalView {
         .detach();
         let mut view = Self {
             connection,
+            separate_window: !embedded,
             embedded,
             bound,
             polling: None,
@@ -1291,6 +1293,9 @@ impl Render for TerminalView {
             })
             .when(self.running(), |d| d.on_action(cx.listener(Self::paste)))
             .on_action(cx.listener(Self::select_screen))
+            .when(self.separate_window, |root| {
+                crate::workspace::terminal_keys(root, cx)
+            })
             .when(!self.embedded, |view| {
                 view.on_action(|_: &CloseWindow, window, _| window.remove_window())
                     .on_action(cx.listener(|view, _: &NewSession, _, cx| view.new_session(cx)))

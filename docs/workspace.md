@@ -114,6 +114,8 @@ Editor exclusion paths are relative to the project and apply to the tree, Quick 
 
 A project file configures presentation and capabilities. User commands and hooks come from the separate user configuration described in [Automation](automation.md). Disabling an extension prevents new instances from opening. An existing instance remains available until its normal checked close.
 
+## Keyboard navigation
+
 Control-Tab visits recent tabs across all workspaces. In Settings → Keybindings, enable **Current workspace only** to limit the list. Control-Command-Tab selects workspaces. Hold Control, use Shift to reverse, then release Control to switch or press Escape to cancel.
 
 Command-D creates a right pane or toggles the existing split. Option-Command-Left/Right focuses a side. Shift-Command-Return temporarily zooms the focused pane. Shift-Command-[ and ] step through tabs, Command-1 through 9 picks a tab in the current project, and Control-Command-Up/Down cycles projects.

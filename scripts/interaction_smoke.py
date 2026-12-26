@@ -590,7 +590,8 @@ def main():
         until(lambda: not ui.by_id("activity-" + left))
         ui.click(f"tab-{second}", "middle")
         until(lambda: not ui.by_id(f"tab-{second}"))
-        until(lambda: state(other_session) == "exited")
+        assert state(other_session) == "running"
+        until(lambda: state(other_session) == "exited", timeout=16)
         assert not ui.by_id("confirm-close")
         ui.command("scroll 96 304 0 -500 line")
         ui.frame()
@@ -661,7 +662,7 @@ def main():
         ui.type("close tab")
         until(lambda: ui.by_id("confirm-close"))
         ui.click("confirm-close")
-        until(lambda: not ui.by_id(f"tab-{build}") and state(left_id) == state(right_id) == "exited")
+        until(lambda: not ui.by_id(f"tab-{build}") and state(left_id) == state(right_id) == "exited", timeout=16)
         survivor = first()["left"]
         saved = session(survivor)
         until(lambda: ui.ready(survivor))

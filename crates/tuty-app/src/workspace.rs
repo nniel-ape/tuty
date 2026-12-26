@@ -28,7 +28,9 @@ use crate::{
     terminal::{PaneEvent, TerminalView},
 };
 use commands::Origin;
-pub(crate) use commands::{Builtin, NewTab, OpenSettings, Reconnect, Terminate, bind, menus};
+pub(crate) use commands::{
+    Builtin, NewTab, OpenSettings, Reconnect, Terminate, bind, menus, terminal_keys,
+};
 use connection::{Command, Connection, ShellRestore, Update};
 use gpui_kit::{
     assets::IconName,

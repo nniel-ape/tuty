@@ -198,7 +198,7 @@ impl Switcher {
         }
         self.candidates
             .retain(|target| target.action(tree, origin).is_some());
-        if self.candidates.len() < 2 {
+        if self.candidates.len() < 2 && (origin.tab.is_some() || !matches!(self.mode, Mode::All)) {
             return None;
         }
         self.selected = self
@@ -230,6 +230,15 @@ impl WorkspaceView {
         // GPUI resolves bound actions before raw key listeners. While choosing,
         // suppress unrelated bindings as well as ordinary terminal input.
         cx.intercept_keystrokes(move |event, window, cx| {
+            #[cfg(target_os = "macos")]
+            if window.window_handle().window_id() == id
+                && event.keystroke.modifiers.platform
+                && event.keystroke.key == "w"
+                && crate::termination::repeated_key()
+            {
+                cx.stop_propagation();
+                return;
+            }
             if window.window_handle().window_id() == id
                 && !matches!(event.keystroke.key.as_str(), "tab" | "escape" | "control")
                 && view
@@ -508,6 +517,57 @@ impl WorkspaceView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn global_and_local_lists_follow_confirmed_visits() {
+        use super::{History, Mode, Origin, Target};
+        use tuty_protocol::{SurfaceId, Tab, TabId, Workspace};
+        let [a, b] = [WorkspaceId::new(), WorkspaceId::new()];
+        let mut tree = Tree {
+            active: Some(a),
+            workspaces: [a, b]
+                .into_iter()
+                .map(|id| {
+                    let focus = SurfaceId::new();
+                    let tab = Tab {
+                        id: TabId::new(),
+                        name: "same".into(),
+                        automatic_title: false,
+                        context: None,
+                        left: focus,
+                        right: None,
+                        split_axis: Default::default(),
+                        split_hidden: false,
+                        focus,
+                        ratio: 500,
+                    };
+                    Workspace {
+                        id,
+                        name: String::new(),
+                        root: Default::default(),
+                        active_tab: Some(tab.id),
+                        tabs: vec![tab],
+                        fullscreen_tools: vec![],
+                        collapsed: None,
+                    }
+                })
+                .collect(),
+            ..Tree::default()
+        };
+        let mut history = History::default();
+        for id in [a, b, a] {
+            tree.active = Some(id);
+            history.observe(&tree);
+        }
+        let origin = Origin::workspace(a);
+        let all = history.candidates(&tree, origin, Mode::All).unwrap();
+        assert!(
+            matches!(all.as_slice(),[Target::Tab(first,_),Target::Tab(second,_)] if *first==a && *second==b)
+        );
+        assert_eq!(
+            history.candidates(&tree, origin, Mode::Tabs).unwrap().len(),
+            1
+        );
+    }
     #[test]
     fn visit_back_then_branch() {
         let mut history = super::History::default();

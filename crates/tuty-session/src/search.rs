@@ -130,6 +130,17 @@ impl Scan {
 mod tests {
     use super::*;
     #[test]
+    fn long_history_limits_results_to_the_viewport() {
+        let mut scan = Scan::default();
+        for row in 0..10_000 {
+            scan.row("а", false, "А".into(), vec![0, 0], row * 80, false);
+        }
+        let result = scan.finish(5000, 42, 10_000, 24, 80);
+        assert_eq!(result.count, 10_000);
+        assert_eq!(result.spans.len(), 24);
+        assert_eq!(result.spans[12], (960, 960, true));
+    }
+    #[test]
     fn wraps_and_unicode() {
         let mut scan = Scan::default();
         scan.row("界a", false, "界".into(), vec![0; 3], 0, true);

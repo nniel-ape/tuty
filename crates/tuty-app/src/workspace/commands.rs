@@ -69,6 +69,10 @@ macro_rules! commands {
         }
 
         pub(crate) fn bind(cx: &mut App) {
+            cx.bind_keys([
+                KeyBinding::new("cmd-shift-=", native::LargerFont, Some("DefaultLargerFont")),
+                KeyBinding::new("cmd-+", native::LargerFont, Some("DefaultLargerFont")),
+            ]);
             $($(
                 let command = Builtin::$name;
                 let context = match command {
@@ -187,6 +191,27 @@ impl Builtin {
 
 pub(crate) use native::{NewTab, Reconnect, Settings as OpenSettings, Terminate};
 
+pub(crate) fn terminal_keys(mut root: Div, cx: &Context<TerminalView>) -> Div {
+    let mut defaults = KeyContext::default();
+    macro_rules! key {
+        ($name:ident) => {{
+            let command = Builtin::$name;
+            defaults.add(command.default_context());
+            root = root.on_action(cx.listener(move |view, _: &native::$name, window, cx| {
+                view.terminal_action(command, window, cx)
+            }));
+        }};
+    }
+    key!(FindTerminal);
+    key!(FindNext);
+    key!(FindPrevious);
+    key!(LargerFont);
+    key!(SmallerFont);
+    key!(ResetFont);
+    key!(ClearOutput);
+    root.key_context(defaults)
+}
+
 pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
     use MenuItem as Item;
     use native::*;
@@ -274,16 +299,16 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
     let mut terminal = vec![Item::action("Reconnect", Reconnect)];
     if !single_session {
         terminal.push(Item::action("Restart Shell", RestartShell));
-        terminal.extend([
-            Item::action("Find in Terminal", FindTerminal),
-            Item::action("Find Next", FindNext),
-            Item::action("Find Previous", FindPrevious),
-            Item::action("Increase Font", LargerFont),
-            Item::action("Decrease Font", SmallerFont),
-            Item::action("Reset Font", ResetFont),
-            Item::action("Clear Output", ClearOutput),
-        ]);
     }
+    terminal.extend([
+        Item::action("Find in Terminal", FindTerminal),
+        Item::action("Find Next", FindNext),
+        Item::action("Find Previous", FindPrevious),
+        Item::action("Increase Font", LargerFont),
+        Item::action("Decrease Font", SmallerFont),
+        Item::action("Reset Font", ResetFont),
+        Item::action("Clear Output", ClearOutput),
+    ]);
     terminal.push(Item::separator());
     terminal.push(Item::action("Terminate Session…", Terminate));
     menus.push(Menu::new("Terminal").items(terminal));
@@ -611,20 +636,20 @@ impl WorkspaceView {
                 return;
             }
             ReopenClosedTab => {
-                if let Some(id) = self
-                    .layout
-                    .as_ref()
-                    .and_then(|layout| layout.undoable_close)
-                {
-                    self.navigate(Request::UndoClose { id }, window, cx);
-                } else if let Some(id) = self.layout.as_ref().and_then(|l| l.recent_tab) {
-                    self.navigate(
-                        Request::OpenRecent {
-                            target: Some(id.to_string()),
-                        },
-                        window,
-                        cx,
-                    );
+                // Resolve expiry in the service. A cached undo ID can expire between
+                // the last rendered frame and a key press.
+                if let Some(layout) = &self.layout {
+                    if let Some(id) = layout.recent_tab {
+                        self.navigate(
+                            Request::OpenRecent {
+                                target: Some(id.to_string()),
+                            },
+                            window,
+                            cx,
+                        );
+                    } else if let Some(id) = layout.undoable_close {
+                        self.navigate(Request::UndoClose { id }, window, cx);
+                    }
                 }
                 return;
             }

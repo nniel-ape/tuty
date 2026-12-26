@@ -179,7 +179,15 @@ impl TerminalView {
                         .flex_1()
                         .child(Field::new(&panel.input).small()),
                 )
-                .child(div().text_xs().child(label))
+                .child(
+                    div()
+                        .id("terminal-find-count")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(label.clone())
+                        .text_xs()
+                        .child(label),
+                )
                 .child(
                     Button::new("match-case")
                         .small()

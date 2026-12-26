@@ -170,8 +170,11 @@ pub fn toggle(cx: &mut App) {
                             } else {
                                 settings::apply_theme(window, cx);
                             }
-                            let terminal =
-                                cx.new(|cx| TerminalView::pane(socket, session, window, cx));
+                            let terminal = cx.new(|cx| {
+                                let mut view = TerminalView::pane(socket, session, window, cx);
+                                view.separate_window = true;
+                                view
+                            });
                             terminal.read(cx).focus_handle(cx).focus(window, cx);
                             window.on_window_should_close(cx, |window, cx| {
                                 cx.global_mut::<Quick>().window = None;
