@@ -92,13 +92,24 @@ impl Agents {
         state: AgentState,
         theme: &Theme,
     ) -> Option<(&'static str, Hsla)> {
-        let i = STATES.iter().position(|entry| entry.0 == state)?;
+        // Goal activity follows Working visibility without adding a preference row.
+        let goal = state == AgentState::GoalActive;
+        let mode = if goal { AgentState::Working } else { state };
+        let i = STATES.iter().position(|entry| entry.0 == mode)?;
         let color = match self.modes[i] {
             DisplayMode::Hidden => return None,
             DisplayMode::Neutral => theme.muted_foreground,
+            DisplayMode::Colored if goal => {
+                let fill = if self.colors[i] == PALETTE[0] {
+                    PALETTE[7]
+                } else {
+                    PALETTE[0]
+                };
+                rgb(fill).into()
+            }
             DisplayMode::Colored => rgb(self.colors[i]).into(),
         };
-        Some((STATES[i].1, color))
+        Some((if goal { "Goal active" } else { STATES[i].1 }, color))
     }
 }
 
@@ -658,7 +669,7 @@ mod tests {
         assert_eq!(prefs.colors[0], 0xa083e7);
         assert!(prefs.motion(Working, false) == Motion::Sweep);
         assert!(prefs.motion(Waiting, false) == Motion::Pulse);
-        for state in [Completed, Failed, Idle] {
+        for state in [Completed, Failed, Idle, GoalActive] {
             assert!(prefs.motion(state, false) == Motion::None);
         }
         prefs.working_motion = Motion::None;

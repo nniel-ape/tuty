@@ -7871,6 +7871,7 @@ dependencies = [
  "tokio-tungstenite",
  "tuty-client",
  "tuty-protocol",
+ "tuty-session",
  "uuid",
 ]
 

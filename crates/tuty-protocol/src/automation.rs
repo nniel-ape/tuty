@@ -7,6 +7,7 @@ pub enum AgentState {
     #[default]
     Idle,
     Working,
+    GoalActive,
     Waiting,
     Completed,
     Failed,

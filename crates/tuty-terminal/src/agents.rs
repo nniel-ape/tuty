@@ -8,6 +8,7 @@ pub struct Reports {
     revision: u64,
     acknowledged: Option<u64>,
     resume: Option<String>,
+    goal_active: bool,
 }
 impl Reports {
     pub fn status(&self) -> AgentStatus {
@@ -21,9 +22,30 @@ impl Reports {
         if self.acknowledged == Some(self.revision) {
             status.state = AgentState::Idle;
         }
+        if self.goal_active && self.dialogs.is_empty() && status.state == AgentState::Working {
+            status.state = AgentState::GoalActive;
+        }
         status.revision = self.revision;
         status
     }
+    /// Only refine a live root report. Scoped dialogs and native transitions win.
+    pub fn set_goal_active(&mut self, active: bool) -> bool {
+        let root = self.root.as_ref().map(|s| s.state);
+        // Activating a goal after success can reach the private observer before
+        // the TUI redraws Completed as Working. Keep completion visible until then.
+        if self.goal_active == active
+            || (active && !matches!(root, Some(AgentState::Working | AgentState::Completed)))
+        {
+            return false;
+        }
+        self.goal_active = active;
+        if self.dialogs.is_empty() && root == Some(AgentState::Working) {
+            self.revision += 1;
+            return true;
+        }
+        false
+    }
+
     /// Hide only the completion the user saw. Keep the raw report for deduplication.
     pub fn acknowledge(&mut self, expected: &AgentStatus) -> AgentStatus {
         if expected.state == AgentState::Completed && self.status() == *expected {
@@ -39,6 +61,7 @@ impl Reports {
         if self.root.take().is_some() || !self.dialogs.is_empty() {
             self.revision += 1;
         }
+        self.goal_active = false;
         self.dialogs.clear();
         self.resume = None;
     }
@@ -103,6 +126,12 @@ impl Reports {
                 self.dialogs.push((id.into(), status))
             }
         } else {
+            if status
+                .as_ref()
+                .is_none_or(|s| s.state != AgentState::Working)
+            {
+                self.goal_active = false;
+            }
             if self.root == status {
                 return;
             }
@@ -162,4 +191,60 @@ fn fragmented_status_and_scoped_clear() {
     );
     t.advance(format!("\x1b]7577;{}\x07", "a".repeat(4096)).as_bytes());
     assert!(t.reports().take_resume().is_none());
+}
+
+#[test]
+fn goal_activity_refines_only_native_root_work_and_expires_on_clear() {
+    let mut r = Reports::default();
+    let working = b"7501;state=working:app=codex";
+    r.report(working);
+    assert_eq!(r.status().state, AgentState::Working);
+    let revision = r.status().revision;
+    assert!(r.set_goal_active(true));
+    assert_eq!(r.status().state, AgentState::GoalActive);
+    assert_eq!(r.status().revision, revision + 1);
+    r.report(working);
+    assert!(!r.set_goal_active(true));
+    assert_eq!(r.status().revision, revision + 1);
+    r.report(b"7501;state=blocked:app=codex:id=auth:kind=auth");
+    assert_eq!(r.status().state, AgentState::Waiting);
+    r.report(b"7501;state=clear:id=auth");
+    assert_eq!(r.status().state, AgentState::GoalActive);
+    assert!(r.set_goal_active(false));
+    assert_eq!(r.status().state, AgentState::Working);
+    for (state, expected) in [
+        ("error", AgentState::Failed),
+        ("blocked", AgentState::Waiting),
+        ("done", AgentState::Completed),
+        ("clear", AgentState::Idle),
+    ] {
+        r.set_goal_active(true);
+        r.report(format!("7501;state={state}:app=codex").as_bytes());
+        assert_eq!(r.status().state, expected);
+        if expected != AgentState::Completed {
+            assert!(!r.set_goal_active(true));
+        }
+        r.report(working);
+        assert_eq!(r.status().state, AgentState::Working);
+    }
+    r.set_goal_active(true);
+    r.reset();
+    r.report(working);
+    assert_eq!(r.status().state, AgentState::Working);
+}
+
+#[test]
+fn goal_update_can_precede_the_tui_redrawing_a_completed_turn() {
+    let mut r = Reports::default();
+    r.report(b"7501;state=done:app=codex");
+    let done = r.status();
+    assert!(!r.set_goal_active(true));
+    assert_eq!(r.status(), done);
+    r.report(b"7501;state=working:app=codex");
+    assert_eq!(r.status().state, AgentState::GoalActive);
+    r.report(b"7501;state=idle:app=codex");
+    assert_eq!(r.status().state, AgentState::Idle);
+    assert!(!r.set_goal_active(true));
+    r.report(b"7501;state=working:app=codex");
+    assert_eq!(r.status().state, AgentState::Working);
 }

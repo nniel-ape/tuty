@@ -36,6 +36,8 @@ pub enum CloseState {
 pub(super) struct Session {
     pub id: SessionId,
     pub pid: u32,
+    pub token: String,
+    pub goal_monitor: Mutex<()>,
     pub state: Arc<Mutex<State>>,
     interactive: bool,
     tx: SyncSender<Action>,
@@ -81,6 +83,7 @@ impl Session {
         reader.set_nonblocking(true)?;
         let changes = Arc::new(super::live::Changes::default());
         let signal = changes.clone();
+        let session_token = token.clone();
         let worker = thread::Builder::new()
             .name(format!("pty-{id}"))
             .spawn(move || {
@@ -246,6 +249,8 @@ impl Session {
         Ok(Self {
             id,
             pid,
+            token: session_token,
+            goal_monitor: Mutex::new(()),
             // A shell invoked with a script or -c can itself be the job.
             interactive: create.args.iter().all(|arg| {
                 matches!(

@@ -85,7 +85,10 @@ pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
             continue;
         };
         let reply = match operation {
-            Operation::Interactive(_) | Operation::Display(_) | Operation::Watch => {
+            Operation::Interactive(_)
+            | Operation::Display(_)
+            | Operation::Watch
+            | Operation::GoalMonitor(..) => {
                 if std::sync::Arc::strong_count(&session) < 16 {
                     let session = session.clone();
                     std::thread::Builder::new()

@@ -7,6 +7,7 @@ pub use registration::Binding;
 mod frame;
 mod live;
 pub use frame::Frame;
+pub use live::goal_monitor;
 pub use live::{Command as LiveCommand, Display, Interactive};
 mod terminal;
 
@@ -48,6 +49,7 @@ enum Operation {
     Interactive(SessionId),
     Display(SessionId),
     Watch,
+    GoalMonitor(SessionId, u32, String),
     Acknowledge(tuty_protocol::AgentStatus),
     Progress(Option<tuty_protocol::Progress>),
     Preview(Option<u64>),

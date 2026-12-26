@@ -20,6 +20,7 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tuty-client.workspace = true
 tuty-protocol.workspace = true
+tuty-session.workspace = true
 uuid.workspace = true
 
 [[bin]]

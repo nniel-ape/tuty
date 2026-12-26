@@ -127,6 +127,47 @@ pub(super) fn serve(
 ) -> Result<()> {
     socket.set_read_timeout(None)?;
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+    if let Operation::GoalMonitor(id, pid, token) = op {
+        anyhow::ensure!(session.id == id && token == session.token, "wrong terminal");
+        let _owner = session
+            .goal_monitor
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("already monitored"))?;
+        let started = registration::identity(pid, session.pid).context("not foreground")?;
+        write_message(&mut socket, &Reply::Done)?;
+        let update = |active| {
+            let changed = session
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .terminal
+                .reports()
+                .set_goal_active(active);
+            if changed {
+                session.changes.notify();
+            }
+        };
+        // This stream owns the refinement. Drop it on EOF or loss of the same
+        // foreground process, including when a shell job is suspended.
+        while session.status() == Status::Running {
+            let mut pending = [PollFd::new(socket.as_fd(), PollFlags::POLLIN)];
+            let Ok(count) = poll(&mut pending, 500u16) else {
+                break;
+            };
+            if registration::identity(pid, session.pid) != Some(started) {
+                break;
+            }
+            if count > 0 {
+                let mut byte = [0];
+                if socket.read_exact(&mut byte).is_err() || byte[0] > 1 {
+                    break;
+                }
+                update(byte[0] == 1);
+            }
+        }
+        update(false);
+        return Ok(());
+    }
     if let Operation::Interactive(id) = op {
         anyhow::ensure!(session.id == id, "wrong session");
         write_message(&mut socket, &Reply::Done)?;
@@ -322,4 +363,21 @@ impl Session {
             })?;
         Ok(())
     }
+}
+
+/// Open a session-local goal status stream for the foreground agent launched
+/// by this process. Send 1 for an active goal between turns, 0 to withdraw it.
+/// Closing the stream also withdraws the report, independently of GUI lifetime.
+pub fn goal_monitor(control: &Path, id: SessionId, pid: u32) -> Result<UnixStream> {
+    let token = std::env::var("OSC7577_TOKEN")?;
+    let mut socket = UnixStream::connect(session_endpoint(control, id)?)?;
+    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+    write_message(&mut socket, &Operation::GoalMonitor(id, pid, token))?;
+    anyhow::ensure!(
+        matches!(read_message(&mut socket)?, Reply::Done),
+        "monitor rejected"
+    );
+    socket.set_nonblocking(true)?;
+    Ok(socket)
 }

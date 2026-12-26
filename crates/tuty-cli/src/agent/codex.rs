@@ -1,4 +1,5 @@
 //! Connect the Tuty inbox to the first thread of a private, local Codex app server.
+mod status;
 use super::Options;
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
@@ -48,7 +49,7 @@ pub(super) async fn launch(codex: &Path, tuty_socket: &Path, options: &Options) 
     };
     tokio::pin!(stopping);
     // The supervisor owns the server even when the PTY kills this launcher before it can clean up.
-    let (lifetime, supervisor_stdin) = LocalSocket::pair()?;
+    let (mut lifetime, supervisor_stdin) = LocalSocket::pair()?;
     let supervisor_stdin = OwnedFd::from(supervisor_stdin);
     let mut supervisor = Command::new(std::env::current_exe()?);
     supervisor
@@ -82,6 +83,7 @@ pub(super) async fn launch(codex: &Path, tuty_socket: &Path, options: &Options) 
         &tuty_socket,
         inbox,
         &mut supervisor,
+        &mut lifetime,
         stopping.as_mut(),
     )
     .await;
@@ -96,6 +98,7 @@ async fn run_terminal(
     tuty_socket: &Path,
     inbox: SessionId,
     supervisor: &mut Child,
+    lifetime: &mut LocalSocket,
     mut stopping: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<()> {
     let stdout = supervisor
@@ -124,6 +127,10 @@ async fn run_terminal(
         .kill_on_drop(true)
         .spawn()
         .context("start the Codex terminal UI")?;
+    // Only the launcher knows which process owns the visible TUI.
+    if let Some(pid) = terminal.id() {
+        let _ = lifetime.write_all(&pid.to_be_bytes());
+    }
     let result = tokio::select! {
         _ = stopping.as_mut() => Ok(()),
         status = terminal.wait() => status.map_err(Into::into).and_then(terminal_result),
@@ -143,7 +150,11 @@ pub(super) async fn serve(codex: &Path, tuty_socket: &Path, options: &Options) -
         .context("missing Codex supervisor lifetime socket")?;
     lifetime.set_nonblocking(true)?;
     let mut lifetime = UnixStream::from_std(lifetime)?;
-    let stopping = async {
+    let (send_pid, pid) = tokio::sync::oneshot::channel();
+    let stopping = async move {
+        if let Ok(pid) = lifetime.read_u32().await {
+            let _ = send_pid.send(pid);
+        }
         let _ = lifetime.read(&mut [0_u8; 1]).await;
     };
     tokio::pin!(stopping);
@@ -173,6 +184,7 @@ pub(super) async fn serve(codex: &Path, tuty_socket: &Path, options: &Options) -
         inbox,
         options.peer,
         &mut server,
+        pid,
         stopping.as_mut(),
     )
     .await;
@@ -239,6 +251,7 @@ async fn serve_inbox(
     inbox: SessionId,
     peer: Option<SessionId>,
     server: &mut Child,
+    pid: tokio::sync::oneshot::Receiver<u32>,
     mut stopping: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<()> {
     let mut rpc = tokio::select! {
@@ -272,18 +285,28 @@ async fn serve_inbox(
         .stdout(Stdio::null())
         .spawn()
         .context("start the Codex mailbox listener")?;
-    let result = tokio::select! {
-        _ = stopping.as_mut() => Ok(()),
-        status = server.wait() => status.map_err(Into::into).and_then(|status| bail!("Codex app server stopped: {status}")),
-        status = listener.wait() => {
-            // The Tuty service can restart without owning the Codex agent's lifetime.
-            match status {
-                Ok(status) => eprintln!("Tuty mailbox listener exited with {status}."),
-                Err(error) => eprintln!("Tuty mailbox listener failed: {error}"),
-            }
-            tokio::select! {
-                _ = stopping.as_mut() => Ok(()),
-                status = server.wait() => bail!("Codex app server stopped: {}", status?),
+    // The registration connection is now free to observe broadcasts. Mail
+    // delivery uses its own short-lived RPCs and never waits on status.
+    let mut listening = true;
+    let observe = async {
+        if let Ok(pid) = pid.await {
+            status::observe(endpoint, tuty_socket, inbox, pid, rpc, thread).await;
+        }
+    };
+    tokio::pin!(observe);
+    let mut observing = true;
+    let result = loop {
+        tokio::select! {
+            _ = stopping.as_mut() => break Ok(()),
+            status = server.wait() => break status.map_err(Into::into).and_then(|status| bail!("Codex app server stopped: {status}")),
+            _ = observe.as_mut(), if observing => observing = false,
+            status = listener.wait(), if listening => {
+                // A service restart doesn't own the agent's lifetime.
+                listening = false;
+                match status {
+                    Ok(status) => eprintln!("Tuty mailbox listener exited with {status}."),
+                    Err(error) => eprintln!("Tuty mailbox listener failed: {error}"),
+                }
             }
         }
     };
@@ -359,6 +382,7 @@ pub(super) async fn deliver(endpoint: &Path, thread: Uuid, peer: Option<SessionI
 struct Rpc {
     socket: WebSocketStream<UnixStream>,
     id: u64,
+    registration: status::Registration,
 }
 
 impl Rpc {
@@ -392,7 +416,11 @@ impl Rpc {
         let (socket, _) = client_async("ws://localhost/", stream)
             .await
             .context("open Codex RPC transport")?;
-        let mut rpc = Self { socket, id: 0 };
+        let mut rpc = Self {
+            socket,
+            id: 0,
+            registration: status::Registration::default(),
+        };
         rpc.call(
             "initialize",
             json!({
@@ -432,7 +460,13 @@ impl Rpc {
         while let Some(frame) = self.socket.next().await {
             let Frame::Text(text) = frame? else { continue };
             let reply: Value = serde_json::from_str(text.as_str())?;
-            if reply.get("method").is_some() || reply["id"].as_u64() != Some(self.id) {
+            if reply.get("method").is_some() {
+                if method == "thread/loaded/list" {
+                    self.registration.record(&reply);
+                }
+                continue;
+            }
+            if reply["id"].as_u64() != Some(self.id) {
                 continue;
             }
             if let Some(error) = reply.get("error") {

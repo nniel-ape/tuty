@@ -126,6 +126,7 @@ fn state_label(state: AgentState) -> &'static str {
     match state {
         AgentState::Waiting => "Waiting",
         AgentState::Working => "Working",
+        AgentState::GoalActive => "Goal active",
         AgentState::Failed => "Failed",
         AgentState::Completed => "Completed",
         AgentState::Idle => "Idle",
@@ -525,7 +526,8 @@ impl WorkspaceView {
                 Some(AgentState::Waiting) => 0,
                 Some(AgentState::Failed) => 1,
                 Some(AgentState::Working) => 2,
-                _ => 3,
+                Some(AgentState::GoalActive) => 3,
+                _ => 4,
             });
         }
         tiles
@@ -689,6 +691,7 @@ impl WorkspaceView {
                 (Filter::All, "All"),
                 (Filter::Agent(AgentState::Waiting), "Waiting"),
                 (Filter::Agent(AgentState::Working), "Working"),
+                (Filter::Agent(AgentState::GoalActive), "Goal active"),
                 (Filter::Agent(AgentState::Failed), "Failed"),
                 (Filter::Agent(AgentState::Completed), "Completed"),
                 (Filter::Agent(AgentState::Idle), "Idle"),
@@ -1295,6 +1298,7 @@ mod tests {
         for (state, expected) in [
             (AgentState::Idle, false),
             (AgentState::Working, false),
+            (AgentState::GoalActive, false),
             (AgentState::Completed, false),
             (AgentState::Failed, true),
             (AgentState::Waiting, true),

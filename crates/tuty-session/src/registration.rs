@@ -19,7 +19,7 @@ impl Binding {
 }
 
 #[cfg(target_os = "macos")]
-fn identity(pid: u32, shell: u32) -> Option<(u64, u64)> {
+pub(super) fn identity(pid: u32, shell: u32) -> Option<(u64, u64)> {
     use nix::libc::{PROC_PIDTBSDINFO, proc_bsdinfo, proc_pidinfo};
     use nix::unistd::{Pid, getsid};
     let process = Pid::from_raw(i32::try_from(pid).ok()?);
@@ -48,7 +48,7 @@ fn identity(pid: u32, shell: u32) -> Option<(u64, u64)> {
         .then_some((info.pbi_start_tvsec, info.pbi_start_tvusec))
 }
 #[cfg(not(target_os = "macos"))]
-fn identity(_: u32, _: u32) -> Option<(u64, u64)> {
+pub(super) fn identity(_: u32, _: u32) -> Option<(u64, u64)> {
     None
 }
 

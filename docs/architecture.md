@@ -49,7 +49,7 @@ See [keyboard interaction](design.md#keyboard-interaction) for focus and selecti
 
 ## Terminal boundary
 
-The helper tracks OSC 7501 status and verifies OSC 7577 resume reports against a per-PTY token and foreground process identity. Metadata subscribers receive the latest status revision and live conversation binding even without a display. Only the workspace service resolves a thread to a unique session. The binding is transient and never grants control. See [agent status](automation.md#agent-status).
+The helper tracks OSC 7501 status and verifies OSC 7577 resume reports against a per-PTY token and foreground process identity. A managed launcher can refine a native Working report with a between-turn flag over a private connection bound to the session ID, PTY token and live foreground process identity. The helper owns the flag and withdraws it on disconnect. Metadata subscribers receive the latest status revision and live conversation binding even without a display. Only the workspace service resolves a thread to a unique session. The binding is transient and never grants control. See [agent status](automation.md#agent-status).
 
 Each helper owns one instance of [alacritty_terminal](https://github.com/alacritty/alacritty/tree/master/alacritty_terminal). Keep engine-specific grid, parser and event types inside the terminal module. Expose Tuty-owned screen data, input, resize and terminal events. GPUI draws the cells. Handle terminal protocol replies in the session helper so programs can run unattended.
 

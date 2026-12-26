@@ -148,7 +148,7 @@ def main():
             command("click id:dashboard-agents")
             until(lambda: shown("dashboard-filter-Waiting"))
             command("screenshot " + str(root / "dashboard-small.png"))
-            for status in ("Waiting", "Working", "Completed", "Idle", "Failed", "Needs Attention", "All"):
+            for status in ("Waiting", "Working", "Goal active", "Completed", "Idle", "Failed", "Needs Attention", "All"):
                 button = "dashboard-filter-" + status
                 bounds = command(f'find id:"{button}"')["elements"][0]["bounds"]
                 assert 0 <= bounds["x"] and bounds["x"] + bounds["width"] <= 360, (status, bounds)
