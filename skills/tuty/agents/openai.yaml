@@ -1,0 +1,4 @@
+interface:
+  display_name: "Tuty"
+  short_description: "Control Tuty terminals and coordinate Codex sessions"
+  default_prompt: "Use $tuty to show my current tab and nearby terminal sessions."
