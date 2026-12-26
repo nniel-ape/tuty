@@ -1,4 +1,5 @@
 //! Agent display preferences, native integrations and legacy hook cleanup.
+pub(super) mod codex_title;
 use super::*;
 use anyhow::{Context as _, Result, ensure};
 use serde_json::Value;
@@ -270,6 +271,9 @@ impl Panel {
         if self.agent_busy {
             return;
         }
+        if action == HookAction::Check {
+            self.load_codex_title(cx);
+        }
         self.agent_busy = true;
         self.agent_error = None;
         cx.notify();
@@ -396,6 +400,7 @@ impl Panel {
                 .row(section)
                 .keywords("Check Remove legacy Codex hooks Retry"),
             )
+            .child(self.codex_title_row(cx))
             .child(setting("Session identification (experimental)", identification).row(div()))
             .child(
                 setting(

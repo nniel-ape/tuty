@@ -27,6 +27,10 @@ usage-limits = false
 OpenEditor = "cmd-alt-7"
 NewTab = "cmd-alt-8"
 """)
+    codex = root / "codex" / "config.toml"
+    codex.parent.mkdir()
+    original = b'[tui]\nterminal_title = ["thread-name", "project"] # keep\n'
+    codex.write_bytes(original)
     server = AppProcess(root / "control.sock", env=dict(os.environ, CODEX_HOME=str(root / "codex")))
     window = None
     try:
@@ -65,6 +69,7 @@ NewTab = "cmd-alt-8"
         assert not shown("reset-dark-theme")
         shot("theme-reset")
         command("click id:Workspaces")
+        until(lambda: shown("project-git-Enabled"))
         assert not shown("inherit-git")
         command("click id:project-git-Enabled")
         command("click id:project-bar-Right")
@@ -83,7 +88,26 @@ NewTab = "cmd-alt-8"
         until(lambda: shown("reset-dashboard"))
         command("click id:reset-dashboard")
         until(lambda: not shown("reset-dashboard"))
+        search("terminal_title")
+        until(lambda: shown("codex-title-spinner"))
+        assert codex.read_bytes() == original
+        shot("codex-title")
+        command("click id:codex-title-spinner")
+        until(lambda: codex.read_bytes() == original.replace(b'["thread', b'["spinner", "thread'))
+        until(lambda: shown("codex-title-spinner"))
+        command("click id:codex-title-spinner")
+        until(lambda: codex.read_bytes() == original)
+        until(lambda: shown("codex-title-spinner"))
+        external = original + b"# external edit\n"
+        codex.write_bytes(external)
+        command("click id:codex-title-spinner")
+        until(lambda: shown("codex-title-error"))
+        shot("codex-conflict")
+        assert codex.read_bytes() == external
+        command("click id:reload-codex-title")
+        until(lambda: shown("codex-title-spinner"))
         search("motion")
+        until(lambda: shown("working-motion-None"))
         command("click id:working-motion-None")
         command("click id:waiting-motion-Sweep")
         until(lambda: saved()["agents"]["waiting_motion"] == "sweep")
@@ -162,6 +186,7 @@ NewTab = "cmd-alt-8"
         until(lambda: saved()["terminal"]["padding"] == 8)
         assert not saved()["projects"]["overrides"]
         until(filtered_settings_ready)
+        assert codex.read_bytes() == external
         shot("reset-all")
         command("key escape")
         until(lambda: not shown("appearance-settings"))
