@@ -21,20 +21,32 @@ use tokio::{
 use tuty_client::Client;
 use tuty_protocol::{Message, Request, Response, SessionId};
 
+type Disconnect = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
+
 struct StopState {
     requested: watch::Receiver<bool>,
-    in_request: Mutex<bool>,
+    in_request: Mutex<Option<Disconnect>>,
 }
 
 impl StopState {
     fn request(&self, client: &mut Client, request: Request) -> Result<Response> {
+        self.interruptible(Box::new(client.shutdown_handle()?), || {
+            client.request(request)
+        })
+    }
+
+    fn interruptible<T>(
+        &self,
+        disconnect: Disconnect,
+        call: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         {
             let mut in_request = self.in_request.lock().unwrap_or_else(|e| e.into_inner());
             ensure!(!*self.requested.borrow(), "mailbox listener is stopping");
-            *in_request = true;
+            *in_request = Some(disconnect);
         }
-        let response = client.request(request);
-        *self.in_request.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        let response = call();
+        *self.in_request.lock().unwrap_or_else(|e| e.into_inner()) = None;
         response
     }
 
@@ -60,14 +72,13 @@ pub(super) fn run(
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let disconnect = client.shutdown_handle()?;
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
         let mut hangup = signal(SignalKind::hangup())?;
         let (stop, requested) = watch::channel(false);
         let stopping = Arc::new(StopState {
             requested,
-            in_request: Mutex::new(false),
+            in_request: Mutex::new(None),
         });
         let stopping_for_signals = stopping.clone();
         // The worker can disconnect the socket while the calling thread waits on a blocking RPC.
@@ -78,15 +89,15 @@ pub(super) fn run(
                 _ = hangup.recv() => (),
             }
             let in_request = {
-                let in_request = stopping_for_signals
+                let mut in_request = stopping_for_signals
                     .in_request
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 stop.send_replace(true);
-                *in_request
+                in_request.take()
             };
             // Keep the mailbox claimed during adapter cancellation and cleanup.
-            if in_request {
+            if let Some(disconnect) = in_request {
                 let _ = disconnect();
             }
         });
@@ -109,13 +120,9 @@ async fn listen(
     handler_timeout: Duration,
     stopping: &StopState,
 ) -> Result<()> {
-    ensure!(
-        matches!(
-            stopping.request(client, Request::ClaimMailbox { id })?,
-            Response::Ok
-        ),
-        "expected a mailbox claim"
-    );
+    if let Err(error) = claim(client, id, stopping) {
+        reconnect(client, socket, id, stopping, error).await?;
+    }
     let (program, args) = handler
         .split_first()
         .context("missing adapter executable")?;
@@ -135,17 +142,34 @@ async fn listen(
     }
     command.env("TUTY_SESSION_ID", session);
 
+    let mut accepted_id = None;
     loop {
-        let Response::Messages(batch) = stopping.request(
+        let batch = match stopping.request(
             client,
             Request::ReadMessages {
                 id,
                 acknowledge: false,
             },
-        )?
-        else {
-            bail!("expected mailbox contents");
+        ) {
+            Ok(Response::Messages(batch)) => batch,
+            Ok(_) => bail!("expected mailbox contents"),
+            Err(error) => {
+                reconnect(client, socket, id, stopping, error).await?;
+                continue;
+            }
         };
+        // A lost acknowledgement may have succeeded. Only acknowledge again if
+        // the same letter is still at the head of this service's FIFO.
+        let pending = accepted_id.take();
+        let already_delivered = pending.is_some_and(|key| {
+            batch
+                .messages
+                .first()
+                .is_some_and(|m| key == (client.server, m.id))
+        });
+        if once && pending.is_some() && !already_delivered {
+            return Ok(());
+        }
         let Some(message) = batch.messages.first() else {
             tokio::select! {
                 _ = stopping.wait() => return Ok(()),
@@ -155,39 +179,114 @@ async fn listen(
         if *stopping.requested.borrow() {
             return Ok(());
         }
-        let accepted = handoff(&mut command, message, handler_timeout, stopping.wait())
-            .await
-            .with_context(|| format!("adapter did not accept message {}", message.id))?;
-        if !accepted {
-            return Ok(());
+        if !already_delivered {
+            let accepted = handoff(&mut command, message, handler_timeout, stopping.wait())
+                .await
+                .with_context(|| format!("adapter did not accept message {}", message.id))?;
+            if !accepted {
+                return Ok(());
+            }
         }
-        let Response::AcknowledgedMessages(acked) = stopping
-            .request(
-                client,
-                Request::AcknowledgeMessages {
-                    id,
-                    messages: vec![message.id],
-                },
-            )
-            .with_context(|| {
-                format!(
-                    "adapter accepted message {} but acknowledgement failed",
-                    message.id
-                )
-            })?
-        else {
-            bail!(
-                "unexpected acknowledgement response for message {}",
-                message.id
-            );
-        };
-        // A manual acknowledgement can race a successful handoff.
-        ensure!(
-            acked.is_empty() || acked == [message.id],
-            "unexpected acknowledged message IDs"
-        );
+        if let Err(error) = acknowledge(client, id, message.id, stopping) {
+            accepted_id = Some((client.server, message.id));
+            reconnect(client, socket, id, stopping, error).await?;
+            continue;
+        }
         if once {
             return Ok(());
+        }
+    }
+}
+
+fn acknowledge(
+    client: &mut Client,
+    id: SessionId,
+    message: tuty_protocol::MessageId,
+    stopping: &StopState,
+) -> Result<()> {
+    let Response::AcknowledgedMessages(acked) = stopping
+        .request(
+            client,
+            Request::AcknowledgeMessages {
+                id,
+                messages: vec![message],
+            },
+        )
+        .with_context(|| {
+            format!("adapter accepted message {message} but acknowledgement failed")
+        })?
+    else {
+        bail!("unexpected acknowledgement response for message {message}")
+    };
+    ensure!(
+        acked.is_empty() || acked == [message],
+        "unexpected acknowledged message IDs"
+    );
+    Ok(())
+}
+
+fn claim(client: &mut Client, id: SessionId, stopping: &StopState) -> Result<()> {
+    ensure!(
+        matches!(
+            stopping.request(client, Request::ClaimMailbox { id })?,
+            Response::Ok
+        ),
+        "expected a mailbox claim"
+    );
+    Ok(())
+}
+
+async fn reconnect(
+    client: &mut Client,
+    socket: &Path,
+    id: SessionId,
+    stopping: &StopState,
+    mut error: anyhow::Error,
+) -> Result<()> {
+    use std::io::ErrorKind;
+    let mut delay = Duration::from_millis(100);
+    loop {
+        if !tuty_client::app_absent(&error)
+            && !error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    ErrorKind::BrokenPipe
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::UnexpectedEof
+                        | ErrorKind::NotConnected
+                )
+            })
+        {
+            return Err(error);
+        }
+        tokio::select! {
+            _ = stopping.wait() => return Err(error),
+            _ = sleep(delay) => (),
+        }
+        delay = (delay * 2).min(Duration::from_secs(2));
+        let stream = tokio::select! {
+            _ = stopping.wait() => return Err(error),
+            result = tokio::net::UnixStream::connect(socket) => match result {
+                Ok(stream) => stream.into_std()?,
+                Err(e) => { error = e.into(); continue; }
+            },
+        };
+        stream.set_nonblocking(false)?;
+        let cancel = stream.try_clone()?;
+        let connected = stopping.interruptible(
+            Box::new(move || cancel.shutdown(std::net::Shutdown::Both)),
+            || Client::from_socket(stream),
+        );
+        match connected.and_then(|mut next| {
+            claim(&mut next, id, stopping)?;
+            Ok(next)
+        }) {
+            Ok(next) => {
+                *client = next;
+                return Ok(());
+            }
+            Err(e) => error = e,
         }
     }
 }

@@ -19,7 +19,8 @@ impl Client {
     pub fn connect(path: &Path) -> Result<Self> {
         Self::from_socket(UnixStream::connect(path).context("connect to Tuty server")?)
     }
-    fn from_socket(socket: UnixStream) -> Result<Self> {
+    /// Perform the control handshake on an already connected blocking stream.
+    pub fn from_socket(socket: UnixStream) -> Result<Self> {
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         let mut client = Self {
