@@ -86,7 +86,10 @@ args = [{json.dumps(str(hook))}]
         config.write_text(original + '\n[[commands]]\nid="user.print-root"\ntitle="Duplicate"\nprogram="/bin/pwd"\n')
         assert "duplicate command" in cli("reload-config", invalid=True)
         assert cli("commands", json_result=True) == commands
-        for chord in ("secondary-q", "cmd-a", "cmd-alt-left", "cmd-ctrl-s", "cmd-alt-w", "cmd-shift-enter", "cmd-9", "cmd-f", "cmd-ctrl-up"):
+        for chord in (
+            "secondary-q", "cmd-a", "cmd-alt-left", "cmd-alt-right", "cmd-alt-up", "cmd-alt-down",
+            "cmd-ctrl-s", "cmd-alt-w", "cmd-shift-enter", "cmd-9", "cmd-f", "cmd-ctrl-up",
+        ):
             config.write_text(original.replace("cmd-shift-r", chord))
             assert "conflicts" in cli("reload-config", invalid=True)
             assert cli("commands", json_result=True) == commands

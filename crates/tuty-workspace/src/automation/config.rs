@@ -276,6 +276,8 @@ fn shortcut(value: &str) -> Result<String> {
                 | "cmd-ctrl-s"
                 | "cmd-alt-left"
                 | "cmd-alt-right"
+                | "cmd-alt-up"
+                | "cmd-alt-down"
                 | "cmd-ctrl-down"
                 | "cmd-ctrl-up"
         ),
@@ -292,4 +294,18 @@ fn validate_program(program: &str, args: &[String]) -> Result<()> {
         "invalid command program or arguments"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pane_focus_shortcuts_are_reserved() {
+        for direction in ["left", "right", "up", "down"] {
+            for modifier in ["cmd", "secondary"] {
+                let chord = format!("{modifier}-alt-{direction}");
+                let error = super::shortcut(&chord).unwrap_err();
+                assert!(error.to_string().contains("conflicts"), "{chord}: {error}");
+            }
+        }
+    }
 }
