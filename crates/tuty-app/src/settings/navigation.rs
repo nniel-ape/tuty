@@ -218,6 +218,64 @@ impl Panel {
         self.shortcut_error = None;
     }
 
+    fn confirm_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_recording();
+        let cancel = cx.focus_handle();
+        let initial_focus = cancel.clone();
+        let confirm = cx.focus_handle();
+        let panel = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let panel = panel.clone();
+            let reset = move |window: &mut Window, cx: &mut App| {
+                let _ = panel.update(cx, |panel, cx| panel.reset(window, cx));
+            };
+            let keyboard_reset = reset.clone();
+            let focus = confirm.clone();
+            dialog
+                .title("Reset all settings?")
+                .width(px(420.))
+                .centered()
+                .close_button(false)
+                .overlay_closable(false)
+                .entrance(gpui_kit::component::dialog::DialogEntrance::None)
+                // Return is a dialog action, even when a footer button has focus.
+                .on_ok(move |_, window, cx| {
+                    if focus.is_focused(window) {
+                        keyboard_reset(window, cx);
+                    }
+                    true
+                })
+                .child(
+                    "Restore defaults in every section, including appearance and shortcuts, \
+                        and remove all personal project overrides. This cannot be undone.",
+                )
+                .footer(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-reset")
+                                .label("Cancel")
+                                .track_focus(&cancel)
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("confirm-reset")
+                                .label("Reset All")
+                                .track_focus(&confirm)
+                                .danger()
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    reset(window, cx);
+                                }),
+                        ),
+                )
+        });
+        initial_focus.focus(window, cx);
+    }
+
     fn navigate(
         &mut self,
         page: usize,
@@ -560,11 +618,10 @@ impl Render for Panel {
                     .border_color(theme.border)
                     .child(
                         Button::new("reset-appearance")
-                            .label(if narrow { "Reset" } else { "Reset to Defaults" })
-                            .accessibility_label("Reset to Defaults")
+                            .label("Reset All…")
                             .tooltip("Restore defaults across all settings pages")
                             .outline()
-                            .on_click(cx.listener(|p, _, w, cx| p.reset(w, cx))),
+                            .on_click(cx.listener(|p, _, w, cx| p.confirm_reset(w, cx))),
                     )
                     .child(
                         Button::new("done-appearance")

@@ -51,7 +51,7 @@ During navigation, keep the grid at its final position. Guard the old input targ
 
 **⌃Tab** switches recent tabs across all projects by default. Settings → Keybindings can restrict it to the current workspace. **⌃⌘Tab** opens the workspace switcher. Both highlight the previous item first and cycle through recent items while Control is held. Add Shift to cycle backwards, release Control to switch, or press Escape to return to the original pane. Each window tracks its own recent visits. Workspaces reopen with their selected tab and focused pane. With fewer than two choices, the shortcut follows normal key handling.
 
-**Tuty → Settings…** or **⌘,** opens a modal in the current window. **Done** or **Escape** returns focus to the active surface. Changes apply immediately. **Reset to Defaults** resets application preferences.
+**Tuty → Settings…** or **⌘,** opens a modal in the current window. **Done** or **Escape** returns focus to the active surface. Changes apply immediately. **Reset All…** asks before restoring every section to its defaults, including appearance and shortcuts, and removing all personal project overrides. This applies even when search shows only one setting. **Cancel** has initial focus. **Escape** dismisses the confirmation and keeps Settings open.
 
 Choose a section in the sidebar. A chevron opens its subsections. Select one to show just that group, or select its parent again to see the whole section. In narrow windows, the button beside search opens the section list and controls move below their descriptions.
 
@@ -84,7 +84,7 @@ Click Editor to open its working view. Click Git to inspect the branch and appro
 
 ## Signature themes
 
-Startup and **Reset to Defaults** select **Tuty Dark**, with a near-black interface (`#0A0A0A`) and a black terminal. **Tuty Porcelain** uses warm `#FFF8EE` for both backgrounds. **Tuty Aubergine** uses smoky plum `#1C181E` with `#221D25` panels. **System** follows the saved light and dark choices. Missing or mismatched interface themes fall back to Porcelain for light mode and Dark for dark mode.
+Startup and a confirmed **Reset All** select **Tuty Dark**, with a near-black interface (`#0A0A0A`) and a black terminal. **Tuty Porcelain** uses warm `#FFF8EE` for both backgrounds. **Tuty Aubergine** uses smoky plum `#1C181E` with `#221D25` panels. **System** follows the saved light and dark choices. Missing or mismatched interface themes fall back to Porcelain for light mode and Dark for dark mode.
 
 Focused controls use a thin neutral line. Dark and Aubergine use `#F47A42` for the active tab indicator and primary buttons. Links and primary button hover use `#F59869`. Dark uses graphite `#262626` for active rows and `#404040` for text selection. Aubergine uses `#352E39` and `#4A3F4F` respectively. Porcelain retains Tangerine (`#FF621F`), Soft Orange hover (`#FF854D`), dark orange links (`#873400`) and pale plum selection. Sidebar notification text and counts use the link foreground. Command-hover underlines follow the terminal palette. Normal and muted text, links, primary labels and default terminal text target at least 4.5:1 contrast.
 

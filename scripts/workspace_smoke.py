@@ -557,8 +557,38 @@ def main():
         assert len(window.command("windows")["windows"]) == 1
         until(lambda: shown("appearance-settings"))
         assert appearance()["theme"] == "light"
-        window.command("click id:reset-appearance")
+        saved_preferences = appearance_path.read_bytes()
+        window.command("resize 320 520")
+        until(lambda: shown("settings-sections"))
+        window.command("click id:settings-search")
+        window.command("type blink")
+        until(lambda: shown("help-blink-cursor"))
+        assert shown("reset-appearance")[0]["label"] == "Reset All…"
+        window.command("screenshot " + str(root / "reset-filtered.png"))
+
+        def request_reset():
+            window.command("click id:reset-appearance")
+            until(lambda: any(e["focused"] for e in shown("cancel-reset")))
+            for button in ("cancel-reset", "confirm-reset"):
+                bounds = shown(button)[0]["bounds"]
+                assert 0 <= bounds["x"] < bounds["x"] + bounds["width"] <= 320
+                assert 0 <= bounds["y"] < bounds["y"] + bounds["height"] <= 520
+
+        for cancel in ("key escape", "key enter", "click id:cancel-reset"):
+            request_reset()
+            window.command("screenshot " + str(root / "reset-confirmation.png"))
+            window.command(cancel)
+            until(lambda: not shown("confirm-reset") and shown("help-blink-cursor"))
+            assert appearance_path.read_bytes() == saved_preferences
+        request_reset()
+        window.command("key tab")
+        until(lambda: any(e["focused"] for e in shown("confirm-reset")))
+        window.command("key enter")
+        until(lambda: not shown("confirm-reset") and shown("help-blink-cursor"))
         until(lambda: appearance().get("theme") == "dark")
+        window.command("screenshot " + str(root / "reset-confirmed.png"))
+        window.command("resize 1000 700")
+        checked.append("filtered Reset All preserves preferences on cancel and requires explicit confirmation")
         assert appearance()["terminal_size"] == 14
         assert appearance()["interface_size"] == 15
         current_tab = workspace(a)["tabs"][0]
