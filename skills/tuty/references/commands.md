@@ -78,12 +78,14 @@ quick text [--lines N | --all]
 quick type [--enter] TEXT|--stdin
 session status --id ID [TEXT]
 session notify --id ID [TEXT]
-session progress --id ID [PERCENT]
+session progress --id ID [PERCENT | pause [PERCENT] | error [PERCENT] | indeterminate | clear]
 session seen --target ID
 session agent-status --id ID idle|working|waiting|completed|failed
 session wait --id ID --until TEXT --timeout SECONDS
 session wait --id ID --exit --timeout SECONDS
 ```
+
+Each session shares one bar between CLI and OSC 9;4 reports. Refresh before 15 seconds elapse and clear on completion. Use 0–100 or indeterminate for unknown totals. Pause and error retain the current percentage when omitted. Inspect `activity[session_id].progress` or subscribe with `events --kind progress --json`. OSC reports and expiry never launch progress shell hooks.
 
 Text defaults to the viewport. After exit only the saved viewport remains. Paste defaults to clipboard. Quick addresses the Quick Terminal even when hidden. Verify the receiving shell before submitting input. Use mail for agent dialogue. Wait matches text status or process exit. Agent state is separate in `activity[session_id].agent` and may be absent without hooks.
 

@@ -97,13 +97,32 @@ A trusted user command can start a launcher from the Command Palette. The launch
 
 The listener passes one JSON message on stdin, ending with a newline. The fields are `id`, `from`, `to` and `body`. The adapter inherits an absolute `TUTY_SOCKET` path and the recipient's `TUTY_SESSION_ID`. It can reply with `tuty msg send --to ID TEXT` using the message's `from` value when present. To accept a letter, have the adapter deliver it through the agent's own input API and exit zero. The listener then acknowledges that ID. A failed or timed-out adapter stops the listener and leaves the letter queued for retry. On timeout, interruption, or termination the listener stops the current adapter's process group. A stop signal also interrupts an outstanding IPC call. The service may already have applied an acknowledgement it received. Use `id` to deduplicate if a handoff succeeds and the acknowledgement is lost. `--once` accepts one letter and exits. `--handler-timeout` controls the per-letter deadline in seconds and defaults to 30. Only one listener can attach to a session at a time.
 
+#### Terminal progress
+
+Each terminal has one progress indicator. The most recent CLI or [OSC 9;4](https://learn.microsoft.com/windows/terminal/tutorials/progress-bar-sequences) report wins, even while the pane is hidden. From a Tuty shell, try these commands individually. Add `--id SESSION_ID` to target another terminal.
+
+```sh
+tuty session progress 65
+tuty session progress pause
+tuty session progress error 72
+tuty session progress indeterminate
+tuty session progress clear
+printf '\033]9;4;1;65\007'
+```
+
+OSC states 0 through 4 mean clear, normal, error, indeterminate and paused respectively. BEL and ST both terminate a report. A normal report requires a percentage from 0 to 100. Pause and error can omit the percentage to keep the current value. Running `tuty session progress` without arguments also clears the bar.
+
+Refresh at least every few seconds. After 15 seconds without a report the bar disappears, even at 100%. A repeat refreshes the deadline silently. A terminal reset or session exit clears the bar. The helper keeps the deadline across application restarts.
+
+Read `activity[session_id].progress` in `tuty tree --json`. It is null or an object such as `{"state":"paused","percent":65}`. The other states are `normal`, `error` and `indeterminate`. Use `tuty events --kind progress --json` to observe changes. The update includes `source` (`cli` or `osc`) and a clear reason (`explicit`, `expired`, `reset` or `exited`) when applicable. Intermediate reports may coalesce. Only explicit control writes that change progress can trigger a configured progress shell hook. PTY output, expiry, exit and reconnect never invoke it.
+
 #### Agent status
 
 Use **Settings → Agents → Install** to append Tuty handlers to the Codex user file (`$CODEX_HOME/hooks.json`, normally `~/.codex/hooks.json`). Start a fresh Codex session and review the new commands in [`/hooks`](https://developers.openai.com/codex/hooks/). Check verifies the entries. Connected indicates a Codex session has reported to Tuty. Use Repair after moving the app and review changed commands again. Remove deletes Tuty handlers. Restart existing Codex clients to reload the file. Resetting display preferences leaves the hooks installed.
 
 The same hooks serve plain `codex` and `tuty agent codex`. They require the terminal’s session ID and Tuty socket. A prompt starts work, Stop marks completion and Interrupt clears it. During work the workspace checks the bottom twelve lines of the live screen locally about once per second for English approval or input prompts. Text is neither saved nor logged by the observer. Prompt recognition is heuristic and can miss changed wording or match similar output. Automatic review alone does not set Waiting. A tool error does not imply a failed turn.
 
-Scripts can set an independent indicator with `tuty session agent-status working`. Accepted states are `idle`, `working`, `waiting`, `completed` and `failed`. Add `--id SESSION_ID` to target a specific terminal. Read `activity[session_id].agent` in the JSON tree or subscribe with `tuty events --kind agent_status`. Text status, progress and notifications remain independent. Activity lives in the running workspace service and clears on session exit or service restart. Control protocol 9 requires matching app and CLI builds. Restart the app after updating.
+Scripts can set an independent indicator with `tuty session agent-status working`. Accepted states are `idle`, `working`, `waiting`, `completed` and `failed`. Add `--id SESSION_ID` to target a specific terminal. Read `activity[session_id].agent` in the JSON tree or subscribe with `tuty events --kind agent_status`. Text status, progress and notifications remain independent. Agent status, text and notifications clear on session exit or workspace service restart. Control protocol 10 changes the progress payload. Update the CLI, restart the app and start fresh terminals for the new helper protocol. Finish any work in older terminals before closing them.
 
 #### Interactive agents
 

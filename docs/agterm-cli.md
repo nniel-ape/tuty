@@ -91,7 +91,7 @@ Baseline: the 160 leaf commands in the installed AGTerm 0.47.2 CLI help. Existin
 | `session overlay toggle` | `tuty session overlay toggle` | Pending |
 | `session overlay wrap` | `tuty session overlay wrap` | Pending |
 | `session paste` | `tuty session paste` | Available with local clipboard or stdin |
-| `session progress` | `tuty session progress` | Existing partial equivalent |
+| `session progress` | `tuty session progress` | [OSC 9;4 and all five states](automation.md#terminal-progress) with session ID targeting |
 | `session reattach` | — | Remote transport or companion client |
 | `session rename` | `tuty session rename` | Available with session ID targeting |
 | `session resize` | `tuty session resize` | Available with Tuty divider limits |

@@ -1,6 +1,6 @@
 ---
 name: tuty
-description: Control local Tuty terminals from inside Tuty. Use for Tuty session, tab, workspace and split operations, terminal output, events, notifications, or launching, messaging and stopping interactive Codex workers in neighboring panes or tabs. Route plain terminal-control requests here when TUTY_SESSION_ID and TUTY_SOCKET identify Tuty. Exclude AGTerm sessions and ordinary work on Tuty source code.
+description: Control local Tuty terminals from inside Tuty. Use for Tuty session, tab, workspace and split operations, terminal output, events, progress bars, notifications, or launching, messaging and stopping interactive Codex workers in neighboring panes or tabs. Route plain terminal-control requests here when TUTY_SESSION_ID and TUTY_SOCKET identify Tuty. Exclude AGTerm sessions and ordinary work on Tuty source code.
 ---
 
 # Tuty

@@ -57,7 +57,7 @@ The workspace grants the same exclusive controlling attachment to either the GUI
 
 Display frames contain a JSON header and binary rows. After the initial snapshot, the helper projects damaged rows and the GUI shares unchanged rows between frames. A missing base revision requests a fresh snapshot. During sustained output the helper coalesces updates at up to 120 Hz. The UI consumes the latest decoded frame. The public JSON screen API stays available for automation.
 
-A separate metadata subscription per session updates the workspace cache even when a hidden pane has no display stream. Title and status changes wake the workspace without rendering the hidden terminal.
+A separate metadata subscription per session updates the workspace cache even when a hidden pane has no display stream. Title, status and progress changes wake the workspace without rendering the hidden terminal. Each terminal helper orders OSC 9;4 and CLI writes under the same state lock. Its metadata stream waits on the next change or the monotonic expiry deadline. The workspace projects snapshots by session and revision, so late metadata cannot undo a newer control write. Only a live control acknowledgement may enqueue a progress hook. No progress state is written to disk.
 
 This changes the private helper protocol. Restart Tuty and create fresh terminal sessions for the new build. Older development helpers cannot serve live attachments from this version. Finish any work in them before closing those tabs. Reopening the GUI on the same version preserves live sessions.
 

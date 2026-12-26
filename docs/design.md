@@ -13,6 +13,10 @@ Use [Zed](https://zed.dev/) as the reference for proportion, typography, density
 
 Define tokens for surfaces, foregrounds, borders, accent and status colors, type sizes, spacing and row heights. Use the same tabs, lists, menus, tooltips, buttons and focus treatments in the application and native extensions. Tune exact values against working screens.
 
+### Terminal progress
+
+Show a thin progress track under each reporting pane in the sidebar. Use the theme accent for percentages, a warning color and pause icon for pauses, and a danger color and triangle for errors. Move a short segment only while an indeterminate bar is visible. Keep notifications ahead of status text and show progress independently. Dashboard labels and accessible descriptions include the state and available percentage. See [Terminal progress](automation.md#terminal-progress).
+
 ## Keyboard interaction
 
 Terminal Paste (⌘V, the context menu or enabled right-click paste) inserts copied files as shell-quoted paths, otherwise plain text, otherwise an image as a local PNG path. Tuty leaves private PNG files in the system temporary directory for the receiving program to read after the window closes. Pasting does not upload files to remote hosts.
@@ -50,7 +54,7 @@ During navigation, keep the grid at its final position. Guard the old input targ
 
 - **General** controls local scroll speed, optional right-click paste, workspace row expansion and confirmation for **Terminate Session…**. Skipping that confirmation requires an explicit opt-out both in the current window and on disk. Tab and pane close actions always check for running work.
 - **Appearance** controls System, Light or Dark mode, a theme for each appearance, the interface font, sidebar density and inactive pane dimming. The interface font defaults to 15 px.
-- **Agents** manages [Codex hooks](automation.md#agent-status), indicator visibility, colors and completion clearing. Split dots follow the pane order, including hidden panes. Click a dot to focus its pane and acknowledge completion. By default typing clears completion and clicking a split tab selects its only waiting agent.
+- **Agents** manages [Codex hooks](automation.md#agent-status), indicator visibility, colors and completion clearing. Choose Hidden, Neutral or Colored independently for each status. Working (open ring) and Completed (check) default to neutral. Waiting for input (question mark) and Failed (warning triangle) default to amber and red. Idle stays hidden. A thin divider follows the split orientation, with a slot for each pane, including collapsed panes. When neither icon is visible the title uses the space. Click an icon to focus its pane and acknowledge completion. By default typing clears completion and clicking a split tab selects its only waiting agent.
 - **Interface** controls title bar and sidebar actions, labels, icons and activity indicators. Hiding an action leaves its palette command available. **Tool transitions** controls the short fades when opening fullscreen tools and returning to the workspace.
 
 For private-use prompt icons missing from the selected terminal font, Tuty uses an installed Nerd Font when available. It prefers a fixed-width symbol face and keeps the selected font's terminal cell dimensions.
