@@ -197,7 +197,13 @@ impl WorkspaceView {
     /// form one row so progress updates cannot change the index of a later tab.
     pub(super) fn reveal(&self, target: Origin) {
         let Some(layout) = &self.layout else { return };
-        let mut index = 0;
+        if let Some(id) = target.scene {
+            if let Some(index) = self.scenes.tuty_layouts.iter().position(|s| s.id == id) {
+                self.sidebar_scroll.scroll_to_item(index)
+            }
+            return;
+        }
+        let mut index = self.scenes.tuty_layouts.len();
         for workspace in &layout.tree.workspaces {
             let expanded = self.workspace_expanded(workspace);
             if Some(workspace.id) == target.workspace {
@@ -225,10 +231,11 @@ impl WorkspaceView {
         cx: &Context<Self>,
     ) -> Div {
         let theme = cx.theme();
-        let mut rows = Vec::new();
+        let mut rows = self.scene_rows(cx);
         if let Some(layout) = &self.layout {
             for workspace in &layout.tree.workspaces {
-                let active = Some(workspace.id) == layout.tree.active;
+                let active =
+                    self.scenes.active.is_none() && Some(workspace.id) == layout.tree.active;
                 rows.push(self.workspace_row(workspace, active, cx).into_any_element());
                 if self.workspace_expanded(workspace) {
                     for tab in &workspace.tabs {
@@ -339,7 +346,10 @@ impl WorkspaceView {
                     super::icon_button("new-tab")
                         .icon(Icon::new(IconName::Plus))
                         .accessibility_label("New terminal options")
-                        .disabled(!self.available(Builtin::NewTab, cx))
+                        .disabled(
+                            !self.available(Builtin::NewLayout, cx)
+                                && !self.available(Builtin::NewTab, cx),
+                        )
                         .dropdown_menu_with_anchor(
                             Anchor::BottomLeft,
                             self.menu_for(MenuFor::New, self.origin(), cx),

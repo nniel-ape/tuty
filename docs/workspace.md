@@ -20,6 +20,19 @@ Workspaces, tabs, surfaces and sessions have stable IDs. A pane position is a lo
 
 Each main tab has a layout tree. A leaf holds a surface. A split stores direction, size ratio and two children. Expose one surface or two resizable panes, side by side or stacked. Hiding a split shows its focused surface and keeps the other surface and session available. Selecting the hidden pane while maximized shows it without expanding the split. Nested splits remain reserved for later.
 
+## Layouts
+
+Choose **New Layout** from the **+** at the bottom of the sidebar or the command palette. Name the empty Layout and press Enter. Layouts appear above projects. The title bar shows the Layout name while each pane header identifies its project. Click a Layout to reopen it, double-click to rename it or right-click for **Close Layout**. The **+** beside a project still creates a tab in that folder.
+
+Use **Add Terminal** to search running terminals by project, title, directory or session ID. Both sides of a hidden split are available. Highlight a result to see its live preview, then press Enter or click to select it. Escape cancels. The picker reads a bounded viewport sample without taking control or sending keystrokes to a shell.
+
+- Click a pane to type. Its project supplies the context for New Terminal Tab, Editor and Git. These commands hide the destination’s Scratch panel and preserve its shell. An empty Layout uses the current project.
+- Use the pane’s **+** to add a terminal to the right or below, up to four terminals. Drag a divider to resize or double-click to balance.
+- The **…** menu offers **Replace Terminal…**, **Open Original** and **Remove from Layout**. Canceling replacement leaves the original in place. Removing the last pane leaves an empty Layout.
+- Control-Tab includes Layouts alongside recent tabs in the global list. A Layout and its original tab are separate destinations even when they show the same terminal. Command-W closes the Layout and leaves the original tabs and sessions running.
+
+A Layout references each terminal by surface and session ID. A terminal may appear once per Layout and in several Layouts. Moving it updates its project and tab in the Layout. Closing a tab or group in the sidebar keeps the Layout open. Closing a source or starting a replacement shell leaves a **Source closed** placeholder. If that pane had focus, choose another pane or replacement explicitly before typing. Tuty saves the ordered list, names, references, divider sizes, active Layout and last focused pane in `layouts.json` beside the runtime socket. This file contains no previews, directories or terminal buffers. A save error shows a notice in the window. Closing the workspace window releases its attachments. Dedicated session windows keep their own exclusive attachments.
+
 ## Fullscreen tools
 
 A workspace has one list of tabs. Editor and Git each open as a fullscreen tool inside the window by default. The title bar shows the tool and a return button. Switching between fullscreen tools keeps the same return point.

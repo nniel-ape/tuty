@@ -19,6 +19,7 @@ pub(super) enum MenuFor {
     Pane,
     New,
     Window,
+    Scene,
 }
 
 pub(super) struct OpenMenu {
@@ -54,7 +55,7 @@ impl WorkspaceView {
         })
     }
 
-    fn track_menu(
+    pub(super) fn track_menu(
         &mut self,
         kind: MenuFor,
         target: Origin,
@@ -194,7 +195,11 @@ impl WorkspaceView {
                 menu
             };
             match kind {
-                MenuFor::New => split_items(menu.item(new_tab())),
+                MenuFor::Scene => menu,
+                MenuFor::New => split_items(
+                    menu.item(new_tab())
+                        .item(item(Builtin::NewLayout, "New Layout")),
+                ),
                 MenuFor::Window => menu
                     .item(item(Builtin::OpenProject, "Open Workspace…"))
                     .item(new_tab())

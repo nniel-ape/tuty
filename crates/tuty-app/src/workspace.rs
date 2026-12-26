@@ -17,6 +17,7 @@ mod menus;
 mod palette;
 mod project_settings;
 mod rename;
+pub(crate) mod scenes;
 mod scratch;
 mod sidebar;
 mod split;
@@ -85,6 +86,12 @@ enum Divider {
     Sidebar {
         width: f32,
     },
+    Scene {
+        index: usize,
+        ratio: u16,
+        axis: SplitAxis,
+        span: Pixels,
+    },
     Split {
         tab: TabId,
         ratio: u16,
@@ -96,7 +103,10 @@ impl Divider {
     fn stacked(self) -> bool {
         matches!(
             self,
-            Self::Split {
+            Self::Scene {
+                axis: SplitAxis::Horizontal,
+                ..
+            } | Self::Split {
                 axis: SplitAxis::Horizontal,
                 ..
             }
@@ -147,6 +157,23 @@ impl DividerDrag {
                     },
                 }
             }
+            Divider::Scene {
+                index,
+                ratio,
+                axis,
+                span,
+            } => {
+                let usable = (span - px(DIVIDER_WIDTH)).max(px(1.));
+                let next = (f32::from(ratio) + delta / usable * 1000.)
+                    .round()
+                    .clamp(100., 900.) as u16;
+                Divider::Scene {
+                    index,
+                    ratio: next,
+                    axis,
+                    span,
+                }
+            }
             Divider::Split { tab, ratio, axis } => {
                 let span = if self.divider.stacked() {
                     split.height
@@ -167,9 +194,20 @@ impl DividerDrag {
     }
 }
 
+// A close also uses the navigation input guard, but never selects a project
+// in place of a Layout. New tabs and tools need the destination uncovered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavigationEffect {
+    Close,
+    Select,
+    Uncover(WorkspaceId),
+}
+
 struct Navigation {
     id: u64,
+    effect: NavigationEffect,
     requested_pane: Option<SurfaceId>,
+    requested_source: Option<scenes::Source>,
     show_progress: bool,
     _delay: Task<()>,
 }
@@ -185,6 +223,11 @@ pub(super) struct WorkspaceView {
     socket: PathBuf,
     connection: Connection,
     layout: Option<Layout>,
+    scenes: scenes::Scenes,
+    scene_warning: Option<&'static str>,
+    project_navigation: Option<crate::ProjectRequests>,
+    scene_selected_at: Instant,
+    picker: Option<scenes::Picker>,
     project_reload: Arc<Notify>,
     project_settings: HashMap<WorkspaceId, settings::projects::Loaded>,
     visited_workspaces: HashSet<WorkspaceId>,
@@ -232,7 +275,10 @@ pub(super) struct WorkspaceView {
 }
 impl WorkspaceView {
     pub fn new(socket: PathBuf, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let connection = Connection::start(socket.clone(), cwd);
+        let present_project = cx
+            .try_global::<scenes::Store>()
+            .is_none_or(|store| !store.showing_layout());
+        let connection = Connection::start(socket.clone(), cwd, present_project);
         Self::observe_bar_status(window, cx);
         Self::with_connection(socket, connection, window, cx)
     }
@@ -337,6 +383,13 @@ impl WorkspaceView {
             socket,
             connection,
             layout: None,
+            scenes: scenes::Scenes::restore(cx),
+            scene_warning: scenes::Store::warning(cx),
+            project_navigation: cx
+                .try_global::<crate::LocalApp>()
+                .map(|app| app.project_requests.clone()),
+            scene_selected_at: Instant::now(),
+            picker: None,
             project_reload,
             project_settings: HashMap::new(),
             visited_workspaces: HashSet::new(),
@@ -431,6 +484,16 @@ impl WorkspaceView {
         } else {
             Duration::from_millis(180)
         };
+        let effect = match &request {
+            Request::CloseRestorableTab { .. }
+            | Request::CloseSelectedTabs { .. }
+            | Request::CloseWorkspace { .. } => NavigationEffect::Close,
+            Request::NewTerminalTab { workspace }
+            | Request::Layout(LayoutAction::OpenExtension { workspace, .. }) => {
+                NavigationEffect::Uncover(*workspace)
+            }
+            _ => NavigationEffect::Select,
+        };
         let dismiss_tool = match &request {
             Request::Layout(
                 LayoutAction::ActivateTab { workspace, .. }
@@ -472,7 +535,9 @@ impl WorkspaceView {
                 });
                 self.navigation = Some(Navigation {
                     id,
+                    effect,
                     requested_pane,
+                    requested_source: None,
                     show_progress: false,
                     _delay: delay,
                 });
@@ -486,23 +551,39 @@ impl WorkspaceView {
     }
 
     fn active(&self) -> Option<&Workspace> {
-        self.layout.as_ref()?.tree.active_workspace()
+        let layout = self.layout.as_ref()?;
+        if let Some(source) = self.scenes.current().and_then(|scene| scene.focus) {
+            return Some(source.resolve(layout)?.0);
+        }
+        layout.tree.active_workspace()
     }
 
     fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         if update.layout.is_some() || update.message.is_some() || update.connected == Some(false) {
             self.pending_resize = None;
         }
+        let warning = scenes::Store::warning(cx);
+        if self.scene_warning != warning {
+            self.scene_warning = warning;
+            cx.notify();
+        }
+        let external = self.take_project_navigation(update.layout.as_ref());
         let completed = self
             .navigation
             .as_ref()
             .is_some_and(|n| Some(n.id) == update.navigation);
-        let requested_pane = if completed {
-            self.navigation.take().and_then(|n| n.requested_pane)
+        let navigation = if completed {
+            self.navigation.take()
         } else {
             None
         };
+        let requested_pane = navigation.as_ref().and_then(|n| n.requested_pane);
+        let selection = navigation
+            .as_ref()
+            .map(|n| n.effect)
+            .filter(|effect| *effect != NavigationEffect::Close);
         let changed = completed
+            || external.is_some()
             || update.layout.is_some()
             || update.connected.is_some()
             || update.message.is_some()
@@ -531,11 +612,47 @@ impl WorkspaceView {
         }
         // The layout can reach the window just before its navigation completion.
         let layout = update.layout.or_else(|| {
-            requested_pane.filter(|_| !navigation_failed)?;
+            if external.is_none()
+                && (navigation_failed
+                    || !(requested_pane.is_some()
+                        || selection.is_some() && self.scenes.active.is_some()))
+            {
+                return None;
+            }
             self.layout.clone()
         });
         if let Some(layout) = layout {
             let previous = self.presented_focus();
+            let previous_origin = self.origin();
+            // The helper may have exited or been replaced while Open Original was in flight.
+            let changed_target = navigation
+                .as_ref()
+                .and_then(|n| n.requested_source)
+                .is_some_and(|s| {
+                    s.resolve(&layout).is_none()
+                        || layout.tree.active_workspace().and_then(Workspace::focused)
+                            != Some(s.surface)
+                });
+            if changed_target {
+                self.message = "The original terminal is no longer available.".into()
+            }
+            if (external.is_some()
+                || (selection.is_some()
+                    && !changed_target
+                    && !navigation_failed
+                    && update.confirm_close.is_none()))
+                && self.scenes.active.take().is_some()
+            {
+                self.scenes.save(cx);
+                self.send(Command::PresentProject(true), cx);
+                if let Some(NavigationEffect::Uncover(workspace)) = selection
+                    && layout.tree.active == Some(workspace)
+                {
+                    // Scratch was detached while displaying this Layout. Clear only
+                    // the confirmed destination's saved visibility, leaving its PTY alive.
+                    self.clear_scratch_visibility(&layout, cx);
+                }
+            }
             if self.active().map(|item| item.id) != layout.tree.active {
                 self.bar.popover = None;
             }
@@ -548,47 +665,21 @@ impl WorkspaceView {
             // Only a confirmed pane jump should uncover the destination.
             // Switching workspaces alone preserves each Scratch overlay.
             if !navigation_failed
-                && let Some(surface) = requested_pane
+                && !changed_target
+                && let Some(surface) = requested_pane.or_else(|| external.and_then(|t| t.surface))
                 && let Some(workspace) = layout.tree.active_workspace()
                 && workspace.focused() == Some(surface)
             {
                 self.fullscreen.remove(&workspace.id);
                 self.clear_scratch_visibility(&layout, cx);
             }
-            let visible = layout
-                .tree
-                .active_workspace()
-                .filter(|workspace| !self.fullscreen.contains_key(&workspace.id))
-                .and_then(Workspace::visible_tab);
             self.sync_undo_notice(&layout, cx);
             self.update_extensions(&layout, &update.closed_here, window, cx);
             self.sync_scratch(&layout, window, cx);
-            self.panes.retain(|id, pane| {
-                layout
-                    .surface(*id)
-                    .is_some_and(|surface| surface.session == Some(pane.session))
-            });
-            for (&id, pane) in &mut self.panes {
-                let shown =
-                    visible.is_some_and(|tab| tab.visible_surfaces().any(|surface| surface == id));
-                if pane.visible != shown {
-                    pane.visible = shown;
-                    pane.view.update(cx, |view, cx| view.visibility(shown, cx));
-                }
-            }
-            let mut needs_focus = false;
-            for id in visible.into_iter().flat_map(Tab::visible_surfaces) {
-                if !self.panes.contains_key(&id)
-                    && let Some(session) = layout.surface(id).and_then(|surface| surface.session)
-                {
-                    let pane = self.make_pane(id, session, window, cx);
-                    self.panes.insert(id, pane);
-                    needs_focus |= visible.is_some_and(|tab| tab.focus == id);
-                }
-            }
+            let mut needs_focus = self.sync_panes(&layout, window, cx);
             self.visited_workspaces
                 .retain(|id| layout.tree.workspace(*id).is_some());
-            let previous_origin = self.origin();
+
             let sidebar_reveal = layout.sidebar_reveal.filter(|reveal| {
                 layout.tree.active == Some(reveal.workspace)
                     && self
@@ -596,7 +687,7 @@ impl WorkspaceView {
                         .as_ref()
                         .is_some_and(|previous| previous.sidebar_reveal != Some(*reveal))
             });
-            self.switch_history.observe(&layout.tree);
+            self.switch_history.observe(&layout.tree, &self.scenes);
             if layout.tree.workspaces.iter().any(|workspace| {
                 self.layout
                     .as_ref()
@@ -652,7 +743,8 @@ impl WorkspaceView {
                 self.finish_rename(false, cx);
                 needs_focus = true;
             }
-            let focus_changed = needs_focus || previous != self.presented_focus();
+            let focus_changed =
+                external.is_some() || needs_focus || previous != self.presented_focus();
             if focus_changed {
                 self.bar.popover = None;
             }
@@ -691,6 +783,56 @@ impl WorkspaceView {
         }
     }
 
+    fn sync_panes(&mut self, layout: &Layout, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let visible = layout
+            .tree
+            .active_workspace()
+            .filter(|workspace| !self.fullscreen.contains_key(&workspace.id))
+            .and_then(Workspace::visible_tab);
+        let (shown, focus) = if let Some(scene) = self.scenes.current() {
+            (
+                scene
+                    .sources()
+                    .into_iter()
+                    .filter(|s| s.resolve(layout).is_some())
+                    .map(|s| s.surface)
+                    .collect::<Vec<_>>(),
+                scene.focus.map(|s| s.surface),
+            )
+        } else {
+            (
+                visible
+                    .into_iter()
+                    .flat_map(Tab::visible_surfaces)
+                    .collect(),
+                visible.map(|t| t.focus),
+            )
+        };
+        self.panes.retain(|id, pane| {
+            layout
+                .surface(*id)
+                .is_some_and(|surface| surface.session == Some(pane.session))
+        });
+        for (&id, pane) in &mut self.panes {
+            let shown = shown.contains(&id);
+            if pane.visible != shown {
+                pane.visible = shown;
+                pane.view.update(cx, |view, cx| view.visibility(shown, cx));
+            }
+        }
+        let mut needs_focus = false;
+        for id in shown {
+            if !self.panes.contains_key(&id)
+                && let Some(session) = layout.surface(id).and_then(|surface| surface.session)
+            {
+                let pane = self.make_pane(id, session, window, cx);
+                self.panes.insert(id, pane);
+                needs_focus |= focus == Some(id);
+            }
+        }
+
+        needs_focus
+    }
     fn make_pane(
         &self,
         id: SurfaceId,
@@ -714,10 +856,34 @@ impl WorkspaceView {
                         .is_some_and(|p| p.visible && &p.view == pane)
                         && view.navigation.is_none() =>
                 {
-                    view.action(LayoutAction::Focus { surface: id }, cx);
+                    if view.scenes.active.is_some() {
+                        view.focus_slot(
+                            scenes::Source {
+                                surface: id,
+                                session,
+                            },
+                            cx,
+                        );
+                    } else {
+                        view.action(LayoutAction::Focus { surface: id }, cx);
+                    }
                 }
                 PaneEvent::Open(location) => {
-                    if let Some(workspace) = view.active()
+                    let workspace = if view.scenes.active.is_some() {
+                        view.layout
+                            .as_ref()
+                            .and_then(|l| {
+                                scenes::Source {
+                                    surface: id,
+                                    session,
+                                }
+                                .resolve(l)
+                            })
+                            .map(|(w, _)| w)
+                    } else {
+                        view.active()
+                    };
+                    if let Some(workspace) = workspace
                         && (view.scratch.pane(id).is_some_and(|p| &p.view == pane)
                             || view
                                 .panes
@@ -744,7 +910,17 @@ impl WorkspaceView {
                 }
                 PaneEvent::Activated => {}
                 PaneEvent::Typed => view.clear_agent(session, settings::agents::Clear::Typing, cx),
-                PaneEvent::StateChanged => cx.notify(),
+                PaneEvent::StateChanged => {
+                    // A final frame replaces a layout terminal with a placeholder.
+                    // Keep shortcuts on the workspace without focusing any sibling.
+                    if view.scenes.active.is_some()
+                        && pane.read(cx).exited()
+                        && pane.focus_handle(cx).is_focused(window)
+                    {
+                        view.focus.focus(window, cx);
+                    }
+                    cx.notify()
+                }
             },
         );
         Pane {
@@ -760,6 +936,11 @@ impl WorkspaceView {
         if self.dashboard.is_some() {
             return None;
         }
+        if let Some(scene) = self.scenes.current() {
+            let source = scene.focus?;
+            source.resolve(self.layout.as_ref()?)?;
+            return Some(source.surface);
+        }
         self.scratch
             .surface()
             .or_else(|| self.fullscreen_surface())
@@ -767,6 +948,10 @@ impl WorkspaceView {
     }
 
     pub(super) fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(picker) = &self.picker {
+            cx.focus_view(&picker.search, window);
+            return;
+        }
         if self.dashboard_focus(window, cx) {
             return;
         }
@@ -782,7 +967,10 @@ impl WorkspaceView {
                 instance.focus(window, cx);
                 return;
             }
-            if let Some(pane) = self.panes.get(&id) {
+            if let Some(pane) = self.panes.get(&id)
+                && pane.visible
+                && (self.scenes.active.is_none() || !pane.view.read(cx).exited())
+            {
                 cx.focus_view(&pane.view, window);
                 return;
             }
@@ -791,6 +979,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn prepare_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = None;
         self.dismiss_menu(cx);
         self.finish_rename(true, cx);
         let switcher_open = self.switcher.take().is_some();
@@ -911,6 +1100,10 @@ impl WorkspaceView {
                     settings::set_sidebar_width(width.round() as u16, cx);
                 }
                 self.restore_focus(window, cx);
+            }
+            Divider::Scene { index, ratio, .. } => {
+                let reset = drag.double_click && (drag.current - drag.start).abs() <= px(2.);
+                self.resize_scene(index, if reset { 500 } else { ratio }, cx);
             }
             Divider::Split { tab, ratio, .. } => {
                 // Only a split has a double-click action. A second press can
@@ -1393,7 +1586,10 @@ impl WorkspaceView {
     ) -> impl IntoElement + use<> {
         let prefs = settings::current(cx);
         let opts = &prefs.interface;
-        let active = self.active();
+        let scene = self.scenes.current();
+        // A Layout belongs to the window. Its focused project is only a
+        // command target, never a prefix or directory hint for the title.
+        let active = self.active().filter(|_| scene.is_none());
         let tab = active.and_then(Workspace::visible_tab);
         let split = tab.is_some_and(|t| t.right.is_some());
         let name = active
@@ -1406,6 +1602,7 @@ impl WorkspaceView {
             .filter(|_| !dashboard);
         let session = dashboard
             .then(|| ("Dashboard".into(), None))
+            .or_else(|| scene.map(|s| (s.name.clone(), None)))
             .or_else(|| tool.map(|view| (view.title(cx), None)))
             .or_else(|| {
                 tab.filter(|_| opts.session_name)
@@ -1578,13 +1775,13 @@ impl WorkspaceView {
                     IconName::LayoutGrid,
                     Builtin::Dashboard,
                 ),
-                TitleAction::Scratch if opts.scratch_button => add(
+                TitleAction::Scratch if opts.scratch_button && scene.is_none() => add(
                     "toggle-scratch",
                     "Scratch Terminal",
                     IconName::SquareTerminal,
                     Builtin::ToggleScratch,
                 ),
-                TitleAction::Split if opts.split => {
+                TitleAction::Split if opts.split && scene.is_none() => {
                     if let Some(tab) = tab.filter(|_| split) {
                         add(
                             "switch-pane",
@@ -1695,6 +1892,9 @@ impl Render for WorkspaceView {
         }
         let active = self.active();
         let bottom_bar = self.effective_bar(cx).position == BarPosition::Bottom;
+        let warning = self
+            .scene_warning
+            .map(|warning| self.notice("layout-save-warning", warning.into(), true, cx));
         let area =
             div()
                 .relative()
@@ -1704,6 +1904,7 @@ impl Render for WorkspaceView {
                 .flex()
                 .flex_col()
                 .children(self.recovery_notice(cx))
+                .children(warning)
                 .children((!self.message.is_empty()).then(|| {
                     let connecting = self.message == "Connecting…";
                     self.notice("workspace-status", self.message.clone(), !connecting, cx)
@@ -1779,11 +1980,13 @@ impl Render for WorkspaceView {
                         }))
                         .children(
                             active
-                                .filter(|_| fullscreen.is_none())
+                                .filter(|_| fullscreen.is_none() && self.scenes.active.is_none())
                                 .map(|item| self.terminal_area(item, cx)),
                         )
+                        .children(self.scenes.current().map(|s| self.scene_area(s, cx)))
                         .children(
-                            (active.is_none() && self.connected).then(|| self.empty_area(None, cx)),
+                            (active.is_none() && self.connected && self.scenes.active.is_none())
+                                .then(|| self.empty_area(None, cx)),
                         )
                         // Paint above the content without retaining the hidden extension or its input.
                         .children(
@@ -1866,6 +2069,10 @@ impl Render for WorkspaceView {
                 }
             }))
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if view.picker.is_some() {
+                    view.picker_key(event, window, cx);
+                    return;
+                }
                 if (event.keystroke.key == "escape" && view.bar_edit_key(window, cx))
                     || view.dashboard_key(event, window, cx)
                     || view.switcher_key(event, window, cx)
@@ -1912,6 +2119,9 @@ impl Render for WorkspaceView {
                 view.close_file_or_window(window, cx)
             }))
             .on_action(cx.listener(|view, _: &OpenPalette, window, cx| {
+                if view.picker.is_some() {
+                    return;
+                }
                 view.dismiss_switcher(window, cx);
                 view.bar.popover = None;
                 if view.palette.take().is_some() {
@@ -1981,5 +2191,6 @@ impl Render for WorkspaceView {
             .children(self.floating_rename(window, cx))
             .children(self.palette_element(window, cx))
             .children(self.switcher_element(window, cx))
+            .children(self.picker_element(cx))
     }
 }

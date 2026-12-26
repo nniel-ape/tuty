@@ -136,7 +136,8 @@ impl WorkspaceView {
                 self.perform(command, window, cx);
             }
             cx.stop_propagation();
-        } else if self.dashboard.is_none()
+        } else if self.scenes.active.is_none()
+            && self.dashboard.is_none()
             && self.navigation.is_none()
             && self.connected
             && self.palette.is_none()

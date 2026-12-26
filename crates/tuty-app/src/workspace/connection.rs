@@ -20,6 +20,7 @@ pub(super) enum Command {
         navigation: Option<u64>,
     },
     Reconnect,
+    PresentProject(bool),
 }
 #[derive(Clone)]
 pub(super) enum ShellRestore {
@@ -52,10 +53,11 @@ impl Connection {
         (Self { tx, update }, rx)
     }
 
-    pub fn start(socket: PathBuf, cwd: PathBuf) -> Self {
+    pub fn start(socket: PathBuf, cwd: PathBuf, present_project: bool) -> Self {
         let (tx, rx) = mpsc::sync_channel(64);
         let update = Arc::new(Mutex::new(Update::default()));
         let mut worker = Worker {
+            present_project,
             socket,
             cwd,
             client: None,
@@ -83,6 +85,7 @@ impl Connection {
 }
 
 struct Worker {
+    present_project: bool,
     socket: PathBuf,
     cwd: PathBuf,
     client: Option<Client>,
@@ -102,6 +105,14 @@ impl Worker {
         loop {
             let result = match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Command::Reconnect) => self.connect(false),
+                Ok(Command::PresentProject(visible)) => {
+                    if visible && !self.present_project {
+                        // The active tab may still be dormant. Recheck it on the next poll.
+                        self.revision = None;
+                    }
+                    self.present_project = visible;
+                    Ok(())
+                }
                 Ok(Command::Request {
                     request,
                     navigation,
@@ -149,7 +160,7 @@ impl Worker {
         else {
             anyhow::bail!("unexpected workspace response");
         };
-        if layout.tree.workspaces.is_empty() && initial {
+        if layout.tree.workspaces.is_empty() && initial && self.present_project {
             let Response::Layout(created) =
                 client.request(Request::Layout(LayoutAction::EnsureWorkspace {
                     root: self.cwd.clone(),
@@ -310,6 +321,11 @@ impl Worker {
             .client
             .as_mut()
             .expect("layout came from the workspace connection");
+        // Layouts reference already bound sessions. Never launch a shell for
+        // a background project just because it is selected in the service.
+        if !self.present_project {
+            return Ok(true);
+        }
         for _ in 0..4 {
             let entered = self.workspace != layout.tree.active;
             self.workspace = layout.tree.active;

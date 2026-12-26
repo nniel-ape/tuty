@@ -390,6 +390,7 @@ impl WorkspaceView {
         let visible: Vec<_> = layout
             .tree
             .active_workspace()
+            .filter(|_| self.scenes.active.is_none())
             .into_iter()
             .flat_map(|workspace| {
                 let tool = self.fullscreen.get(&workspace.id).map(|view| view.surface);
@@ -755,6 +756,9 @@ impl WorkspaceView {
     }
 
     fn focused_extension(&self, workspace: WorkspaceId, key: &str) -> Option<&Instance> {
+        if self.scenes.active.is_some() {
+            return None;
+        }
         let item = self.active().filter(|w| w.id == workspace)?;
         let id = self.fullscreen_surface().or_else(|| item.focused())?;
         let extension = self.layout.as_ref()?.surface(id)?.extension.as_ref()?;
@@ -858,6 +862,9 @@ impl WorkspaceView {
     }
 
     pub(super) fn fullscreen_surface(&self) -> Option<SurfaceId> {
+        if self.scenes.active.is_some() {
+            return None;
+        }
         self.fullscreen
             .get(&self.active()?.id)
             .map(|view| view.surface)
@@ -943,6 +950,15 @@ impl WorkspaceView {
         }
         if self.dashboard.is_some() {
             self.toggle_dashboard(window, cx);
+            return;
+        }
+        if self.picker.take().is_some() {
+            self.restore_focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(id) = self.scenes.active {
+            self.close_scene(id, window, cx);
             return;
         }
         if self.scratch.surface().is_some() {
@@ -1200,6 +1216,7 @@ mod tests {
         cx.update(|cx| {
             let (requests, _) = tokio::sync::mpsc::channel(1);
             cx.set_global(crate::LocalApp {
+                project_requests: tokio::sync::watch::channel(None).1,
                 path: Default::default(),
                 requests,
                 windows: [(None, window.into())].into(),

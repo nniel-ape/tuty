@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use tuty_protocol::{ColorSources, Preview};
 
 /// Prepare invariant work once per revision on the polling worker.
-pub(super) struct Sample {
+pub(in crate::workspace) struct Sample {
     pub frame: Preview,
     pub description: SharedString,
     columns: usize,
@@ -36,7 +36,7 @@ impl Sample {
     }
 }
 
-pub(super) struct Renderer {
+pub(in crate::workspace) struct Renderer {
     pub colors: TerminalColors,
     pub family: SharedString,
     pub base_size: Pixels,
@@ -44,7 +44,12 @@ pub(super) struct Renderer {
 }
 
 impl Renderer {
-    pub(super) fn paint(&self, sample: &Sample, bounds: Bounds<Pixels>, window: &mut Window) {
+    pub(in crate::workspace) fn paint(
+        &self,
+        sample: &Sample,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+    ) {
         let frame = &sample.frame;
         let Self {
             colors,

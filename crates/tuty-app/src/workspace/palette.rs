@@ -233,7 +233,8 @@ impl WorkspaceView {
             );
         }
         if let Some(workspace) = palette.origin.workspace.filter(|id| {
-            self.connected
+            palette.origin.scene.is_none()
+                && self.connected
                 && self
                     .layout
                     .as_ref()
@@ -703,6 +704,7 @@ mod tests {
         let palette = Palette {
             origin: Origin {
                 workspace: Some(workspace),
+                scene: None,
                 session: None,
                 surface: None,
                 tab: None,

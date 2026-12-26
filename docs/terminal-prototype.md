@@ -6,7 +6,7 @@ Run `make verify` for formatting, workspace checks, tests and Clippy. The follow
 
 | Target | Scenarios |
 | --- | --- |
-| `make verify-ui` | Workspace, auxiliary windows, extension bar, dashboard, project configuration, interaction and settings, multiselect, Undo, splits, titles, navigation, new tabs, terminal links and find, preferences, usage limits and Inbox |
+| `make verify-ui` | Workspace, auxiliary windows, extension bar, dashboard, project configuration, interaction and settings, multiselect, Undo, splits, Layouts, titles, navigation, new tabs, terminal links and find, preferences, usage limits and Inbox |
 | `make verify-integration` | Native PTY reattachment and recovery, CLI automation, commands and hooks, peer launch, Codex status, mail and goals |
 | `make verify-load` | Interactive input under scrolling, background title updates, the 32-PTY load test and responsiveness with 50 active PTYs |
 | `make verify-all` | `make verify`, then UI, integration and load in sequence with one driver build |

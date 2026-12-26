@@ -5,8 +5,10 @@ Use the resolved tuty executable followed by a command below. Global options inc
 ## Addressing
 
 - `tree --json` returns the layout. Join `tree.workspaces[].tabs[].left/right` to `surfaces[].id`, then use `surfaces[].session` for terminal operations. Native surfaces can lack a session. Check `split_hidden` and `focus`. The current shell's workspace environment can predate a move.
-- `session list --json` includes detached sessions and process status. Match by `id`. `open [--session ID]` opens Tuty or attaches a session in a dedicated window.
+- `session list --json` includes detached sessions and process status. Match by `id`. A running record with PID zero still awaits confirmation of its child process. The Layout picker waits for a nonzero PID. `open [--session ID]` opens Tuty or attaches a session in a dedicated window.
 - Launch JSON for a workspace terminal includes `session.id` and `surface`. A standalone `session create` returns session info directly. Prefer explicit IDs over selected targets.
+
+A GUI Layout can display live terminals from different projects. It has no workspace, tab or session ID of its own. The tree describes original placements. Window focus in a Layout can differ from tree focus. Use explicit session IDs for automation. Explicit tab selection and pane focus take the workspace window out of a Layout, even when the tree already has that selection. Removing a pane from a Layout or closing the Layout leaves its source running. Do not use terminal or tab close to remove a Layout reference.
 
 ## Layout
 

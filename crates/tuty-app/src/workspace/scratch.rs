@@ -52,6 +52,9 @@ impl WorkspaceView {
     }
 
     fn scratch_key(&self, layout: &Layout, cx: &App) -> Option<AuxiliaryKey> {
+        if self.scenes.active.is_some() {
+            return None;
+        }
         let project = layout.tree.active_workspace();
         let appearance = settings::current(cx);
         let scope = project.map_or(appearance.terminal.scratch_scope, |workspace| {

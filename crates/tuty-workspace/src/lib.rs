@@ -259,6 +259,17 @@ fn event_target(layout: &Model, session: &Session) -> EventTarget {
 
 type Shared = Arc<Mutex<Registry>>;
 
+/// A successful, explicit navigation request for the workspace window.
+/// The selected target may already have been active in the project tree.
+#[derive(Clone, Copy)]
+pub struct ProjectNavigation {
+    /// Capture before waiting for a mutation or a helper. The window can
+    /// supersede this request while the service is still completing it.
+    pub requested_at: std::time::Instant,
+    pub revision: u64,
+    pub target: EventTarget,
+}
+
 // A child can call back over IPC before its helper answers the first info request.
 // Closing the per-ID channel releases every waiter after publication or rollback.
 struct PendingLaunch<'a> {
@@ -318,12 +329,20 @@ impl Drop for PendingLaunch<'_> {
 
 #[derive(Clone)]
 struct Workspaces {
+    navigation: tokio::sync::watch::Sender<Option<ProjectNavigation>>,
     store: Arc<Mutex<Store>>,
     /// Keep a mutation in flight until it finishes even if its client task is canceled.
     mutation: Arc<tokio::sync::Mutex<()>>,
     close_requested: Arc<tokio::sync::Notify>,
 }
 impl Workspaces {
+    fn notify_navigation(&self, model: &Model, requested_at: std::time::Instant) {
+        self.navigation.send_replace(Some(ProjectNavigation {
+            requested_at,
+            revision: model.revision(),
+            target: model.selection().1,
+        }));
+    }
     async fn save_directories(&self, registry: &Shared, refresh: bool) -> Result<()> {
         let store = self.store.clone();
         let mutation = self.mutation.clone();
@@ -489,6 +508,12 @@ impl Terminals {
     }
 }
 impl Server {
+    /// Follow explicit navigation without treating automatic focus recovery
+    /// after a close, move or session replacement as a navigation request.
+    pub fn project_navigation(&self) -> tokio::sync::watch::Receiver<Option<ProjectNavigation>> {
+        self.workspaces.navigation.subscribe()
+    }
+
     pub fn terminals(&self) -> Terminals {
         Terminals(self.registry.clone())
     }
@@ -558,6 +583,7 @@ impl Server {
             .collect();
         store.finish_close(&completed)?;
         let workspaces = Workspaces {
+            navigation: tokio::sync::watch::channel(None).0,
             store: Arc::new(Mutex::new(store)),
             mutation: Arc::new(tokio::sync::Mutex::new(())),
             close_requested: Arc::new(tokio::sync::Notify::new()),
@@ -795,6 +821,7 @@ impl Connection {
         edit: LayoutEdit,
         deadline: std::time::Instant,
     ) -> Result<EditResult, Failure> {
+        let requested_at = std::time::Instant::now();
         let workspaces = self.workspaces.clone();
         let registry = self.registry.clone();
         let mutation = workspaces.mutation.clone().lock_owned().await;
@@ -803,6 +830,24 @@ impl Connection {
             let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
             let mut stop = Vec::new();
             let checked_close = matches!(edit, LayoutEdit::Close { .. });
+            let navigation = matches!(
+                edit,
+                LayoutEdit::Apply(
+                    LayoutAction::ActivateWorkspace { .. }
+                        | LayoutAction::ActivateTab { .. }
+                        | LayoutAction::NavigateWorkspaces { .. }
+                        | LayoutAction::NavigateTabs { .. }
+                        | LayoutAction::Focus { .. }
+                        | LayoutAction::OpenExtension { .. }
+                        | LayoutAction::CreateWorkspace { .. }
+                        | LayoutAction::EnsureWorkspace { .. }
+                        | LayoutAction::ControlTab {
+                            operation: tuty_protocol::TabControl::Select
+                                | tuty_protocol::TabControl::Focus { .. },
+                            ..
+                        }
+                )
+            );
             let (actions, closed_tabs, undoable) = match edit {
                 LayoutEdit::Apply(action) => {
                     store.model.check_detach(&action).map_err(invalid)?;
@@ -983,6 +1028,9 @@ impl Connection {
                 }
             }
             let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+            if navigation {
+                workspaces.notify_navigation(&store.model, requested_at);
+            }
             if let Some(workspace) = reveal {
                 registry.automation.activity_revision += 1;
                 registry.sidebar_reveal = Some(SidebarReveal {
@@ -1112,6 +1160,7 @@ impl Connection {
     }
 
     async fn launch(&self, request: LaunchRequest) -> Result<Response, Failure> {
+        let requested_at = std::time::Instant::now();
         let login_shell = matches!(request, LaunchRequest::Duplicate(_));
         let workspaces = self.workspaces.clone();
         let registry = self.registry.clone();
@@ -1167,6 +1216,15 @@ impl Connection {
                 }
                 request => request,
             };
+            let navigation = matches!(
+                request,
+                LaunchRequest::NewTerminalTab(_)
+                    | LaunchRequest::Terminal(_)
+                    | LaunchRequest::Tab(NewTab {
+                        background: false,
+                        ..
+                    })
+            );
             let mut expand = None;
             let (surface, cwd, program, args) = match request {
                 LaunchRequest::NewTerminalTab(workspace) => {
@@ -1382,6 +1440,9 @@ impl Connection {
                 return Err(error);
             }
             disclosure.map_err(internal)?;
+            if navigation {
+                workspaces.notify_navigation(&store.model, requested_at);
+            }
             Ok(Response::Launched(LaunchInfo {
                 surface,
                 session: info,

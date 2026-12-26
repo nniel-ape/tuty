@@ -2,6 +2,7 @@
 mod command_history;
 mod connection;
 mod quick;
+mod runtime_file;
 mod settings;
 mod terminal;
 #[cfg(target_os = "macos")]
@@ -46,6 +47,7 @@ fn quit(cx: &mut App) {
         cx.defer(move |cx| {
             let writes = settings::drain_writes(cx);
             let history = command_history::drain(cx);
+            let scenes = workspace::scenes::drain(cx);
             let servers = tuty_editor::shutdown_language_servers(cx);
             let git = tuty_git::drain_writes(cx);
             for handle in cx.windows() {
@@ -53,7 +55,7 @@ fn quit(cx: &mut App) {
             }
             cx.spawn(async move |cx| {
                 tokio::join!(writes, servers, git, async {
-                    history.await;
+                    tokio::join!(history, scenes);
                     let _ = stop.send(());
                     let _ = done.await;
                 });
@@ -101,9 +103,11 @@ fn cancel_quit(cx: &mut App) {
 type WindowTask = Task<Result<(AnyWindowHandle, Entity<AppView>)>>;
 type Service = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
+type ProjectRequests = tokio::sync::watch::Receiver<Option<tuty_workspace::ProjectNavigation>>;
 struct Terminals(tuty_workspace::Terminals);
 impl Global for Terminals {}
 struct LocalApp {
+    project_requests: ProjectRequests,
     path: PathBuf,
     requests: mpsc::Sender<tuty_workspace::OpenWindow>,
     windows: HashMap<Option<SessionId>, AnyWindowHandle>,
@@ -116,7 +120,7 @@ impl Global for LocalApp {}
 fn start_service(
     path: PathBuf,
     requests: mpsc::Sender<tuty_workspace::OpenWindow>,
-) -> Result<(Service, Terminals)> {
+) -> Result<(Service, Terminals, ProjectRequests)> {
     let (ready, startup) = std::sync::mpsc::sync_channel(1);
     let (stop, shutdown) = oneshot::channel();
     let (finished, done) = oneshot::channel();
@@ -146,7 +150,10 @@ fn start_service(
                         }
                     };
                     service.set_window_requests(requests);
-                    let _ = ready.send(Ok(Terminals(service.terminals())));
+                    let _ = ready.send(Ok((
+                        Terminals(service.terminals()),
+                        service.project_navigation(),
+                    )));
                     service
                         .run(async {
                             let _ = shutdown.await;
@@ -159,8 +166,8 @@ fn start_service(
             }
             let _ = finished.send(());
         })?;
-    let terminals = startup.recv()??;
-    Ok(((stop, done), terminals))
+    let (terminals, navigation) = startup.recv()??;
+    Ok(((stop, done), terminals, navigation))
 }
 
 fn enqueue_workspace(cx: &mut App) {
@@ -181,7 +188,8 @@ fn main() -> Result<()> {
         .socket
         .map_or_else(tuty_client::default_socket, Ok)?;
     let (requests, mut windows) = mpsc::channel::<tuty_workspace::OpenWindow>(16);
-    let (service, terminals) = match start_service(path.clone(), requests.clone()) {
+    let (service, terminals, project_requests) = match start_service(path.clone(), requests.clone())
+    {
         Ok(service) => service,
         Err(_) if tuty_client::Client::connect(&path).is_ok() => {
             if !options.start_without_window {
@@ -193,22 +201,25 @@ fn main() -> Result<()> {
     };
     #[cfg(target_os = "macos")]
     let mut system_quit = termination::install()?;
-    let history_path = command_history::path_for(&path);
+    let history_path = runtime_file::path_for(&path, "command-history.json");
     let history = history_path
         .as_deref()
         .map(command_history::History::load)
         .unwrap_or_default();
+    let scenes = workspace::scenes::Store::load(&path);
     let app = application().with_assets(assets::AllAssets);
     app.on_reopen(enqueue_workspace);
     app.run(move |cx| {
         init(cx);
         history.install(history_path, cx);
+        scenes.install(cx);
         terminal::bind_input(cx);
         let startup = settings::Startup::load();
         workspace::contributions::start(path.clone(), startup.enabled_extensions(), cx);
         cx.set_global(terminals);
         cx.set_global(terminal::Zoom::default());
         cx.set_global(LocalApp {
+            project_requests,
             path,
             requests,
             windows: HashMap::new(),

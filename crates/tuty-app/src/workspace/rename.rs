@@ -24,17 +24,24 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.pending_fold = None;
-        let Some(workspace) = self.workspace_at(target) else {
-            return;
-        };
-        let name = match target.tab {
-            Some(_) => {
-                let Some(tab) = self.tab_at(target) else {
-                    return;
-                };
-                self.tab_title(tab, cx)
+        let name = if let Some(id) = target.scene {
+            let Some(scene) = self.scenes.get(id) else {
+                return;
+            };
+            scene.name.clone()
+        } else {
+            let Some(workspace) = self.workspace_at(target) else {
+                return;
+            };
+            match target.tab {
+                Some(_) => {
+                    let Some(tab) = self.tab_at(target) else {
+                        return;
+                    };
+                    self.tab_title(tab, cx)
+                }
+                None => workspace.name.clone(),
             }
-            None => workspace.name.clone(),
         };
         let input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -68,6 +75,13 @@ impl WorkspaceView {
         }
         let name = rename.input.read(cx).value().trim().to_owned();
         if name.is_empty() || name == rename.original {
+            return;
+        }
+        if let Some(id) = rename.target.scene {
+            if let Some(scene) = self.scenes.tuty_layouts.iter_mut().find(|s| s.id == id) {
+                scene.name = name;
+                self.scenes.save(cx);
+            }
             return;
         }
         let action = match (rename.target.workspace, rename.target.tab) {
@@ -119,7 +133,9 @@ impl WorkspaceView {
         if self.sidebar_extent(window, cx).is_some() {
             return None;
         }
-        let label = if target.tab.is_some() {
+        let label = if target.scene.is_some() {
+            "Rename Layout"
+        } else if target.tab.is_some() {
             "Rename tab"
         } else {
             "Rename workspace"

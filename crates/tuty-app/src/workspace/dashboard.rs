@@ -1,5 +1,5 @@
 //! Read-only overview of workspace surfaces. A preview never controls its terminal session.
-mod preview;
+pub(super) mod preview;
 use super::WorkspaceView;
 use gpui_kit::{
     assets::IconName,

@@ -27,6 +27,8 @@ The workspace service runs on a background runtime within the app. It has no GPU
 
 Closing a window releases attachments. It leaves the application and its control endpoint available. Command-Q and the system quit request use the same confirmation flow. When Tuty quits it stops the control endpoint and drains accepted workspace operations, settings, Git work and language servers. Terminal owners continue running. Editor and LSP lifetimes follow the GUI.
 
+The workspace window owns [Layouts](workspace.md#layouts) as a separate presentation of ordinary terminal surfaces. A Layout selects which existing terminal views are visible. Its pane focus and dividers are local to the window. It never writes placements to the workspace tree. The service notifies the GUI of explicit project navigation even when the requested tab is already selected. Automatic focus changes during moves and closes leave the Layout open. The runtime keeps the latest view state available when the workspace window reopens and drains queued saves on quit.
+
 ## Command palette
 
 The palette is a window-level search field available from any surface, including fullscreen tools. One query searches built-in actions, extension commands, user commands, workspaces and tabs across workspaces. For example, typing `build` can find a tab named Build in another project and a user command named Build release.

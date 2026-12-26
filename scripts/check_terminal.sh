@@ -48,7 +48,7 @@ case "$1" in
                 "$home/Library/Application Support/Zed/extensions/installed"
         fi
         for test in workspace auxiliary extension_bar dashboard project_config interaction \
-                    multiselect undo splits titles navigation new_tab terminal_links \
+                    multiselect undo splits layouts titles navigation new_tab terminal_links \
                     terminal_find preferences sidebar_width usage_limits inbox; do
             run "${test}_smoke"
         done

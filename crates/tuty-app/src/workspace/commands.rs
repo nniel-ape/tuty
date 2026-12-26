@@ -104,7 +104,7 @@ macro_rules! commands {
 
         impl WorkspaceView {
             pub(super) fn bind_commands(&self, mut root: Div, cx: &Context<Self>) -> Div {
-                if self.palette.is_some() || self.switcher.is_some() || self.rename.is_some() || self.menu.is_some() || self.navigation.is_some() {
+                if self.picker.is_some() || self.palette.is_some() || self.switcher.is_some() || self.rename.is_some() || self.menu.is_some() || self.navigation.is_some() {
                     return root;
                 }
                 $(
@@ -144,6 +144,7 @@ commands! {
     QuickTerminal => SquareTerminal, "Quick Terminal";
     TerminateScratch => CircleStop, "Terminate Scratch Terminal";
     ToggleScratch => SquareTerminal, "Scratch Terminal", "cmd-j", "⌘J";
+    NewLayout => PanelsLeftBottom, "New Layout";
     NewTab => SquareTerminal, "New terminal tab", "cmd-t", "⌘T";
     DuplicateSession => Copy, "Duplicate Session";
     SplitRight => Columns2, "Split right or toggle split", "cmd-d", "⌘D";
@@ -262,6 +263,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::action("Search Project…", SearchProject),
                 Item::separator(),
                 Item::action("New Terminal Tab", NewTab),
+                Item::action("New Layout", NewLayout),
                 Item::separator(),
                 Item::action("Rename Workspace…", RenameWorkspace),
                 Item::action("Rename Tab…", RenameTab),
@@ -349,6 +351,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
 /// differ from keyboard focus, even within the same tab.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Origin {
+    pub scene: Option<super::scenes::Id>,
     pub workspace: Option<WorkspaceId>,
     pub tab: Option<TabId>,
     pub surface: Option<SurfaceId>,
@@ -356,6 +359,12 @@ pub(super) struct Origin {
 }
 
 impl Origin {
+    pub fn scene(id: super::scenes::Id) -> Self {
+        Self {
+            scene: Some(id),
+            ..Self::default()
+        }
+    }
     pub fn workspace(workspace: WorkspaceId) -> Self {
         Self {
             workspace: Some(workspace),
@@ -374,6 +383,7 @@ impl Origin {
 impl WorkspaceView {
     pub(super) fn tab_origin(&self, source: TabDrag, surface: SurfaceId) -> Origin {
         Origin {
+            scene: None,
             workspace: Some(source.workspace),
             tab: Some(source.tab),
             surface: Some(surface),
@@ -385,6 +395,18 @@ impl WorkspaceView {
     }
 
     pub(super) fn origin(&self) -> Origin {
+        if let Some(scene) = self.scenes.current() {
+            let source = scene
+                .focus
+                .filter(|s| self.layout.as_ref().is_some_and(|l| s.resolve(l).is_some()));
+            return Origin {
+                scene: Some(scene.id),
+                workspace: self.active().map(|w| w.id),
+                surface: source.map(|s| s.surface),
+                session: source.map(|s| s.session),
+                tab: None,
+            };
+        }
         let Some(item) = self.active() else {
             return Origin::default();
         };
@@ -417,6 +439,10 @@ impl WorkspaceView {
     }
 
     pub(super) fn is_live(&self, target: Origin) -> bool {
+        if let Some(id) = target.scene {
+            return self.scenes.get(id).is_some()
+                && (target == Origin::scene(id) || target == self.origin());
+        }
         if target.workspace.is_some() && self.workspace_at(target).is_none() {
             return false;
         }
@@ -450,6 +476,36 @@ impl WorkspaceView {
 
     pub(super) fn available_at(&self, command: Builtin, target: Origin, cx: &App) -> bool {
         use Builtin::*;
+        if target.scene.is_some()
+            && !matches!(
+                command,
+                Reconnect
+                    | Settings
+                    | QuickTerminal
+                    | ToggleSidebar
+                    | ExpandWorkspaces
+                    | CollapseWorkspaces
+                    | NewLayout
+                    | NewTab
+                    | OpenProject
+                    | OpenEditor
+                    | OpenGit
+                    | FindFile
+                    | SearchProject
+                    | FindTerminal
+                    | FindNext
+                    | FindPrevious
+                    | LargerFont
+                    | SmallerFont
+                    | ResetFont
+                    | ClearOutput
+                    | Dashboard
+                    | SendMessage
+                    | OpenInbox
+            )
+        {
+            return false;
+        }
         if matches!(command, Reconnect | Settings | QuickTerminal) {
             return true;
         }
@@ -505,7 +561,7 @@ impl WorkspaceView {
                 .as_ref()
                 .is_some_and(|layout| layout.recent_close.is_some());
         }
-        if command == Dashboard {
+        if matches!(command, Dashboard | NewLayout) {
             return self.layout.is_some();
         }
         if self.dashboard.is_some() {
@@ -736,6 +792,7 @@ impl WorkspaceView {
                 }
                 return;
             }
+            NewLayout => return self.create_scene(window, cx),
             QuickTerminal => return crate::quick::toggle(cx),
             Dashboard => return self.toggle_dashboard(window, cx),
             ToggleScratch => return self.toggle_scratch(window, cx),

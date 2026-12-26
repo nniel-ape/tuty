@@ -1,6 +1,9 @@
 //! The window owns the selection gesture and its visit history. The server
 //! sees only the confirmed activation.
-use super::{Origin, WorkspaceView};
+use super::{
+    Origin, WorkspaceView,
+    scenes::{Id, Scenes},
+};
 use gpui_kit::{
     assets::IconName,
     component::{ActiveTheme, Icon, Sizable, WindowExt},
@@ -13,7 +16,7 @@ use tuty_protocol::{LayoutAction, Request, SurfaceId, Tab, TabId, Tree, Workspac
 #[derive(Default)]
 pub(super) struct History {
     workspaces: Vec<WorkspaceId>,
-    tabs: Vec<TabId>,
+    tabs: Vec<Target>,
     visits: Vec<SurfaceId>,
     position: usize,
     pending: Option<usize>,
@@ -56,23 +59,29 @@ impl History {
         }
         self.position = self.visits.len() - 1;
     }
-    pub(super) fn observe(&mut self, tree: &Tree) {
+    pub(super) fn observe(&mut self, tree: &Tree, scenes: &Scenes) {
         self.workspaces.retain(|&id| tree.workspace(id).is_some());
-        self.tabs.retain(|id| {
-            tree.workspaces
-                .iter()
-                .any(|w| w.tabs.iter().any(|t| t.id == *id))
-        });
+        self.tabs.retain(|target| target.valid(tree, scenes));
+        if let Some(id) = scenes.active {
+            remember(&mut self.tabs, Target::Scene(id));
+            return;
+        }
         if let Some(workspace) = tree.active_workspace() {
             remember(&mut self.workspaces, workspace.id);
             if let Some(tab) = workspace.visible_tab() {
-                remember(&mut self.tabs, tab.id);
+                remember(&mut self.tabs, Target::Tab(tab.id));
                 self.record(tab.focus);
             }
         }
     }
 
-    fn candidates(&self, tree: &Tree, origin: Origin, mode: Mode) -> Option<Vec<Target>> {
+    fn candidates(
+        &self,
+        tree: &Tree,
+        origin: Origin,
+        mode: Mode,
+        scenes: &Scenes,
+    ) -> Option<Vec<Target>> {
         match mode {
             Mode::Workspaces => Some(
                 in_visit_order(&self.workspaces, tree.workspaces.iter().map(|w| w.id))
@@ -80,22 +89,25 @@ impl History {
                     .collect(),
             ),
             Mode::Tabs | Mode::All => {
-                let ids: Vec<_> = tree
+                let displayed = tree
                     .workspaces
                     .iter()
                     .filter(|w| matches!(mode, Mode::All) || Some(w.id) == origin.workspace)
-                    .flat_map(|w| w.tabs.iter().map(|t| (t.id, w.id)))
-                    .collect();
-                let visited: Vec<_> = self
-                    .tabs
-                    .iter()
-                    .copied()
-                    .filter(|id| ids.iter().any(|(t, _)| t == id))
-                    .collect();
+                    .flat_map(|w| w.tabs.iter().map(|t| Target::Tab(t.id)))
+                    .chain(
+                        scenes
+                            .tuty_layouts
+                            .iter()
+                            .filter(|_| matches!(mode, Mode::All))
+                            .map(|s| Target::Scene(s.id)),
+                    );
                 Some(
-                    in_visit_order(&visited, ids.iter().map(|p| p.0))
-                        .filter_map(|id| {
-                            ids.iter().find(|p| p.0 == id).map(|p| Target::Tab(p.1, id))
+                    in_visit_order(&self.tabs, displayed)
+                        .filter(|target| {
+                            matches!(mode, Mode::All)
+                                || target.tab(tree).is_some_and(|(workspace, _)| {
+                                    Some(workspace.id) == origin.workspace
+                                })
                         })
                         .collect(),
                 )
@@ -130,28 +142,44 @@ enum Mode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
+    Scene(Id),
     Workspace(WorkspaceId),
-    Tab(WorkspaceId, TabId),
+    Tab(TabId),
 }
 
 impl Target {
-    fn tab(self, tree: &Tree, _origin: Origin) -> Option<&Tab> {
-        let Self::Tab(workspace, id) = self else {
-            return None;
-        };
-        let workspace = tree.workspace(workspace)?;
-        workspace.tabs.iter().find(|tab| tab.id == id)
+    fn valid(self, tree: &Tree, scenes: &Scenes) -> bool {
+        match self {
+            Self::Scene(id) => scenes.get(id).is_some(),
+            Self::Tab(_) => self.tab(tree).is_some(),
+            Self::Workspace(w) => tree.workspace(w).is_some(),
+        }
     }
 
-    fn action(self, tree: &Tree, origin: Origin) -> Option<LayoutAction> {
+    // A tab can move between projects without changing its MRU identity.
+    fn tab(self, tree: &Tree) -> Option<(&tuty_protocol::Workspace, &Tab)> {
+        let Self::Tab(id) = self else { return None };
+        tree.workspaces.iter().find_map(|workspace| {
+            workspace
+                .tabs()
+                .find(|tab| tab.id == id)
+                .map(|tab| (workspace, tab))
+        })
+    }
+
+    fn action(self, tree: &Tree) -> Option<LayoutAction> {
         match self {
+            Self::Scene(_) => None,
             Self::Workspace(workspace) => {
                 tree.workspace(workspace)?;
                 Some(LayoutAction::ActivateWorkspace { workspace })
             }
-            Self::Tab(workspace, tab) => {
-                self.tab(tree, origin)?;
-                Some(LayoutAction::ActivateTab { workspace, tab })
+            Self::Tab(tab) => {
+                let (workspace, _) = self.tab(tree)?;
+                Some(LayoutAction::ActivateTab {
+                    workspace: workspace.id,
+                    tab,
+                })
             }
         }
     }
@@ -168,7 +196,8 @@ pub(super) struct Switcher {
 impl Switcher {
     fn new(origin: Origin, mode: Mode, candidates: Vec<Target>, backwards: bool) -> Option<Self> {
         if candidates.is_empty()
-            || (candidates.len() < 2 && (origin.tab.is_some() || !matches!(mode, Mode::All)))
+            || (candidates.len() < 2
+                && (origin.tab.is_some() || origin.scene.is_some() || !matches!(mode, Mode::All)))
         {
             return None;
         }
@@ -179,7 +208,8 @@ impl Switcher {
             selected: 0,
             scroll: ScrollHandle::new(),
         };
-        if origin.tab.is_some() || !matches!(mode, Mode::All) || backwards {
+        if origin.tab.is_some() || origin.scene.is_some() || !matches!(mode, Mode::All) || backwards
+        {
             switcher.advance(backwards);
         }
         Some(switcher)
@@ -191,14 +221,21 @@ impl Switcher {
         self.scroll.scroll_to_item(self.selected);
     }
 
-    fn reconcile(&mut self, origin: Origin, tree: &Tree) -> Option<()> {
+    fn reconcile(&mut self, origin: Origin, tree: &Tree, scenes: &Scenes) -> Option<()> {
         let selected = self.candidates[self.selected];
-        if origin != self.origin || selected.action(tree, origin).is_none() {
+        if origin != self.origin {
             return None;
         }
-        self.candidates
-            .retain(|target| target.action(tree, origin).is_some());
-        if self.candidates.len() < 2 && (origin.tab.is_some() || !matches!(self.mode, Mode::All)) {
+        self.candidates.retain(|target| {
+            target.valid(tree, scenes)
+                && (!matches!(self.mode, Mode::Tabs)
+                    || target
+                        .tab(tree)
+                        .is_some_and(|(workspace, _)| Some(workspace.id) == origin.workspace))
+        });
+        if self.candidates.len() < 2
+            && (origin.tab.is_some() || origin.scene.is_some() || !matches!(self.mode, Mode::All))
+        {
             return None;
         }
         self.selected = self
@@ -213,13 +250,14 @@ impl Switcher {
         let target = self.candidates[self.selected];
         if origin != self.origin
             || match target {
-                Target::Workspace(id) => origin.workspace == Some(id),
-                Target::Tab(_, id) => origin.tab == Some(id),
+                Target::Scene(_) => true,
+                Target::Workspace(id) => origin.scene.is_none() && origin.workspace == Some(id),
+                Target::Tab(id) => origin.tab == Some(id),
             }
         {
             return None;
         }
-        target.action(tree, origin)
+        target.action(tree)
     }
 }
 
@@ -296,7 +334,8 @@ impl WorkspaceView {
         let origin = self.origin();
         let mode = if key.modifiers.platform {
             Mode::Workspaces
-        } else if crate::settings::installed(cx)
+        } else if origin.scene.is_none()
+            && crate::settings::installed(cx)
             && crate::settings::current(cx)
                 .keybindings
                 .current_workspace_only
@@ -307,7 +346,7 @@ impl WorkspaceView {
         };
         let Some(switcher) = self
             .switch_history
-            .candidates(tree, origin, mode)
+            .candidates(tree, origin, mode, &self.scenes)
             .and_then(|candidates| Switcher::new(origin, mode, candidates, key.modifiers.shift))
         else {
             return false;
@@ -334,7 +373,12 @@ impl WorkspaceView {
         let Some(switcher) = self.switcher.take() else {
             return;
         };
-        if let Some(action) = self
+        if let Target::Scene(id) = switcher.candidates[switcher.selected]
+            && self.origin() == switcher.origin
+            && self.scenes.get(id).is_some()
+        {
+            self.open_scene(id, window, cx);
+        } else if let Some(action) = self
             .layout
             .as_ref()
             .and_then(|layout| switcher.action(&layout.tree, self.origin()))
@@ -349,7 +393,9 @@ impl WorkspaceView {
     pub(super) fn reconcile_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let origin = self.origin();
         if let (Some(switcher), Some(layout)) = (&mut self.switcher, &self.layout)
-            && switcher.reconcile(origin, &layout.tree).is_none()
+            && switcher
+                .reconcile(origin, &layout.tree, &self.scenes)
+                .is_none()
         {
             self.dismiss_switcher(window, cx);
         }
@@ -377,6 +423,15 @@ impl WorkspaceView {
             .enumerate()
             .filter_map(|(index, &target)| {
                 let (id, name, path, icon) = match target {
+                    Target::Scene(id) => {
+                        let scene = self.scenes.get(id)?;
+                        (
+                            format!("switch-layout-{}", id.0),
+                            scene.name.clone(),
+                            Some("Layout".to_owned()),
+                            super::Builtin::NewLayout.icon(),
+                        )
+                    }
                     Target::Workspace(id) => {
                         let workspace = tree.workspace(id)?;
                         (
@@ -386,8 +441,8 @@ impl WorkspaceView {
                             IconName::Folder,
                         )
                     }
-                    Target::Tab(workspace, id) => {
-                        let tab = target.tab(tree, switcher.origin)?;
+                    Target::Tab(id) => {
+                        let (workspace, tab) = target.tab(tree)?;
                         let icon = if tab.right.is_some() {
                             super::split::icon(tab)
                         } else {
@@ -397,10 +452,7 @@ impl WorkspaceView {
                             format!("switch-tab-{id}"),
                             self.tab_title(tab, cx),
                             if matches!(switcher.mode, Mode::All) {
-                                Some(
-                                    self.effective_workspace_name(tree.workspace(workspace)?)
-                                        .to_owned(),
-                                )
+                                Some(self.effective_workspace_name(workspace).to_owned())
                             } else {
                                 None
                             },
@@ -556,15 +608,20 @@ mod tests {
         let mut history = History::default();
         for id in [a, b, a] {
             tree.active = Some(id);
-            history.observe(&tree);
+            history.observe(&tree, &Default::default());
         }
         let origin = Origin::workspace(a);
-        let all = history.candidates(&tree, origin, Mode::All).unwrap();
-        assert!(
-            matches!(all.as_slice(),[Target::Tab(first,_),Target::Tab(second,_)] if *first==a && *second==b)
-        );
+        let all = history
+            .candidates(&tree, origin, Mode::All, &Default::default())
+            .unwrap();
+        let first = tree.workspaces[0].tabs[0].id;
+        let second = tree.workspaces[1].tabs[0].id;
+        assert!(all == [Target::Tab(first), Target::Tab(second)]);
         assert_eq!(
-            history.candidates(&tree, origin, Mode::Tabs).unwrap().len(),
+            history
+                .candidates(&tree, origin, Mode::Tabs, &Default::default())
+                .unwrap()
+                .len(),
             1
         );
     }

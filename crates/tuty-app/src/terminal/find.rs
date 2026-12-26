@@ -180,6 +180,14 @@ impl TerminalView {
             });
         }));
     }
+    fn dismiss_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        // A different pane may have become active while this panel was open.
+        // Return keyboard focus and the host's command target together.
+        self.activate(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn find_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let panel = self.find.as_ref()?;
         let label = if panel.error {
@@ -213,9 +221,7 @@ impl TerminalView {
                 .capture_key_down(cx.listener(|view, event: &KeyDownEvent, w, cx| {
                     match event.keystroke.key.as_str() {
                         "escape" => {
-                            view.find = None;
-                            view.focus.focus(w, cx);
-                            cx.notify();
+                            view.dismiss_find(w, cx);
                         }
                         "enter" => view.find_action(
                             if event.keystroke.modifiers.shift {
@@ -231,9 +237,7 @@ impl TerminalView {
                     cx.stop_propagation();
                 }))
                 .on_action(cx.listener(|view, _: &CloseWindow, w, cx| {
-                    view.find = None;
-                    view.focus.focus(w, cx);
-                    cx.notify();
+                    view.dismiss_find(w, cx);
                 }))
                 .child(
                     div()
@@ -283,9 +287,7 @@ impl TerminalView {
                         .ghost()
                         .label("×")
                         .on_click(cx.listener(|view, _, w, cx| {
-                            view.find = None;
-                            view.focus.focus(w, cx);
-                            cx.notify();
+                            view.dismiss_find(w, cx);
                         })),
                 )
                 .into_any_element(),
