@@ -726,18 +726,18 @@ impl WorkspaceView {
                                 .is_some_and(|p| p.visible && &p.view == pane))
                         && let Some(info) = view.layout.as_ref().and_then(|l| l.surface(id))
                     {
-                        let mut location = location.clone();
-                        location
+                        let mut link = location.clone();
+                        link.location
                             .directory
                             .get_or_insert_with(|| info.directory.clone());
                         #[cfg(target_os = "macos")]
-                        if browser::is_preview(&location) {
-                            browser::open(location, workspace.root.clone(), window, cx);
+                        if link.is_html() || link.is_markdown() {
+                            browser::open(link, workspace.id, workspace.root.clone(), window, cx);
                             return;
                         }
                         view.open_extension::<tuty_editor::Editor>(
                             workspace.id,
-                            Some(tuty_extension::Intent::Open(location)),
+                            Some(tuty_extension::Intent::Open(link.location)),
                             window,
                             cx,
                         );

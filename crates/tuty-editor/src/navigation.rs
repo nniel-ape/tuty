@@ -21,6 +21,7 @@ impl Location {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Visit {
     Open,
+    Preview,
     Back,
     Forward,
     Reopen,
@@ -57,7 +58,7 @@ impl Navigation {
         let stack = match visit {
             Visit::Back => &mut self.forward,
             Visit::Forward => &mut self.back,
-            Visit::Open | Visit::Reopen => {
+            Visit::Open | Visit::Preview | Visit::Reopen => {
                 self.forward.clear();
                 &mut self.back
             }

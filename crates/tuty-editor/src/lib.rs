@@ -8,7 +8,7 @@ mod navigation;
 mod search;
 mod status;
 mod tabs;
-pub use link::{Link, resolve as resolve_link_path};
+pub use link::{FileLink, Link};
 pub use lsp::shutdown_language_servers;
 mod preview;
 mod project;
@@ -446,6 +446,9 @@ impl Extension for Editor {
     fn handle(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
         match intent {
             Intent::Open(location) => self.open(location, window, cx),
+            Intent::PreviewMarkdown(path) => {
+                self.open_at(path.into(), None, Visit::Preview, window, cx)
+            }
             Intent::Command("files") => self.show_picker(false, window, cx),
             Intent::Command("search") => self.show_picker(true, window, cx),
             Intent::Command("tree") => {
@@ -691,6 +694,13 @@ impl Editor {
     ) {
         self.tab_state.take_closed(self.documents[index].path());
         self.select(index, position, window, cx);
+        if visit == Visit::Preview
+            && self
+                .current()
+                .is_some_and(|b| b.markdown.is_none() && language(&b.source.path) == "markdown")
+        {
+            self.toggle_markdown(window, cx);
+        }
         let current = self.location(cx);
         self.navigation.record(visit, origin, current);
     }
@@ -1360,6 +1370,60 @@ mod tests {
             assert_eq!(view.documents[0].path(), first);
             assert_eq!(view.documents[1].path(), second);
         });
+    }
+
+    #[gpui_kit::test]
+    fn terminal_preview_reuses_the_dirty_buffer_and_source_links_edit(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("notes.markdown");
+        std::fs::write(&path, "# Before").unwrap();
+        let mut editor = None;
+        let handle = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| Editor::new(root.path().into(), window, cx));
+            view.update(cx, |view, cx| {
+                view.handle(Intent::PreviewMarkdown(path.clone()), window, cx);
+            });
+            editor = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let editor = editor.unwrap();
+        let input = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let input = editor.update(cx, |view, cx| {
+                    assert!(view.current().unwrap().markdown.is_some());
+                    view.handle(Intent::Command("preview"), window, cx);
+                    view.current().unwrap().input.clone()
+                });
+                input.update(cx, |state, cx| {
+                    state.replace_text_in_range(Some(0..8), "# Unsaved", window, cx)
+                });
+                input
+            })
+            .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            editor.update(cx, |view, cx| {
+                assert!(view.current().unwrap().dirty);
+                view.handle(Intent::PreviewMarkdown(path.clone()), window, cx);
+                let preview = view.current().unwrap().markdown.clone().unwrap();
+                assert_eq!(preview.read(cx).rendered_text().as_str(), "Unsaved\n");
+                view.handle(Intent::PreviewMarkdown(path.clone()), window, cx);
+                assert_eq!(view.current().unwrap().markdown.as_ref(), Some(&preview));
+                let mut location = tuty_extension::FileLocation::from(path.clone());
+                location.position = Some((1, 2));
+                view.handle(Intent::Open(location), window, cx);
+                assert!(view.current().unwrap().markdown.is_none());
+                assert_eq!(view.current().unwrap().input, input);
+                assert_eq!(input.read(cx).value().as_str(), "# Unsaved");
+                assert_eq!(view.documents.len(), 1);
+                assert!(view.current().unwrap().dirty);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "# Before");
     }
 
     #[gpui_kit::test]

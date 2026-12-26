@@ -32,7 +32,7 @@ use tuty_session::Frame as Screen;
 pub(super) enum PaneEvent {
     Activated,
     Typed,
-    Open(tuty_extension::FileLocation),
+    Open(tuty_editor::FileLink),
     StateChanged,
 }
 impl EventEmitter<PaneEvent> for TerminalView {}

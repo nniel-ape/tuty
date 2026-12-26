@@ -39,6 +39,8 @@ pub enum Event {
 }
 
 pub enum Intent {
+    /// Show the live Markdown buffer, including any unsaved edits.
+    PreviewMarkdown(PathBuf),
     Open(FileLocation),
     ShowChanges(PathBuf),
     FileSaved(PathBuf),

@@ -92,10 +92,16 @@ pub(super) fn link(
         .iter()
         .find(|l| (l.start..l.end).contains(&index))
     {
-        return Some((
-            target.start..target.end,
-            tuty_editor::Link::parse(&target.uri)?,
-        ));
+        let mut link = tuty_editor::Link::parse(&target.uri)?;
+        if let tuty_editor::Link::File(file) = &mut link {
+            file.location.directory = screen
+                .directories
+                .iter()
+                .rev()
+                .find(|row| row.start <= target.start)
+                .map(|row| row.directory.clone());
+        }
+        return Some((target.start..target.end, link));
     }
     let (start, end) = bounds(screen, index, Unit::Line);
     let mut quote = None;
@@ -121,6 +127,13 @@ pub(super) fn link(
         // Query strings use '=' even though a shell assignment separates words.
         let (left, right) = bounds(screen, index, Unit::Url);
         if right - left < 8192 {
+            let whole = text(screen, (left, right));
+            if let Some((path, _)) = whole.split_once(['?', '#'])
+                && !path.contains('=')
+                && path.contains(['.', '/'])
+            {
+                return (left, right);
+            }
             for start in left..=index {
                 if (start == left || screen.cells[start - 1].text == "=")
                     && matches!(screen.cells[start].text.as_str(), "h" | "f")
@@ -156,7 +169,7 @@ pub(super) fn link(
     }
     let mut target = tuty_editor::Link::parse(&token)?;
     if let tuty_editor::Link::File(file) = &mut target {
-        file.directory = screen
+        file.location.directory = screen
             .directories
             .iter()
             .rev()
@@ -257,7 +270,7 @@ mod tests {
             let Some((_, tuty_editor::Link::File(file))) = link(&screen, index) else {
                 panic!()
             };
-            file
+            file.location
         };
         assert_eq!(file(7).path.to_str(), Some("src/界.rs"));
         assert_eq!(file(14).position, Some((42, 9)));

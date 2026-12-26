@@ -540,6 +540,69 @@ mod workflows {
     }
 
     #[gpui_kit::test]
+    fn command_click_emits_plain_and_osc_links_with_output_directories(cx: &mut TestAppContext) {
+        use crate::terminal::PaneEvent;
+        use gpui_kit::{Bounds, MouseButton, MouseDownEvent, point, px, size};
+        let (handle, _requests, _) = terminal(cx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        cx.update(|cx| {
+            handle
+                .update(cx, |view, window, cx| {
+                    cx.subscribe_self(move |_, event: &PaneEvent, _| {
+                        if let PaneEvent::Open(link) = event {
+                            tx.send(link.clone()).unwrap();
+                        }
+                    })
+                    .detach();
+                    let mut emulator = Terminal::new(Size::default());
+                    emulator.advance_in(b"page.html?a=1&b=2#part\r\n", "/original".as_ref());
+                    emulator.advance_in(
+                        b"\x1b]8;;guide.markdown#intro\x07docs\x1b]8;;\x07\r\n",
+                        "/docs".as_ref(),
+                    );
+                    emulator.advance_in(
+                        b"\x1b]8;;file:///tmp/a%20b.html?x=1#here\x07html\x1b]8;;\x07",
+                        "/later".as_ref(),
+                    );
+                    view.screen = Some(Arc::new(tuty_session::Frame::from(
+                        emulator.screen(0, Status::Running),
+                    )));
+                    view.embedded = true;
+                    view.bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+                    for (col, row) in [(19., 0.), (1., 1.), (1., 2.)] {
+                        let mut down = MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: point(
+                                view.cell_width * col + px(1.),
+                                view.cell_height * row + px(1.),
+                            ),
+                            ..Default::default()
+                        };
+                        down.modifiers.platform = true;
+                        view.mouse_down(&down, window, cx);
+                    }
+                })
+                .unwrap()
+        });
+        let plain = rx.try_recv().unwrap();
+        assert_eq!(plain.location.directory, Some("/original".into()));
+        let mut absolute = plain;
+        absolute.location.path = PathBuf::from("/original").join(&absolute.location.path);
+        assert_eq!(
+            absolute.browser_url().unwrap().as_str(),
+            "file:///original/page.html?a=1&b=2#part"
+        );
+        let markdown = rx.try_recv().unwrap();
+        assert!(markdown.is_markdown());
+        assert_eq!(markdown.location.directory, Some("/docs".into()));
+        let html = rx.try_recv().unwrap();
+        assert_eq!(
+            html.browser_url().unwrap().as_str(),
+            "file:///tmp/a%20b.html?x=1#here"
+        );
+    }
+
+    #[gpui_kit::test]
     fn click_focuses_without_leaving_a_selected_cell(cx: &mut TestAppContext) {
         use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px};
 

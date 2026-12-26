@@ -8,6 +8,7 @@ use alacritty_terminal::{
 };
 
 // An ESC byte terminates an OSC sequence and cannot occur in an OSC 8 ID.
+pub(super) const RELATIVE_ID: &str = "\x1btuty-relative:";
 pub(super) const DIRECTORY_ID: &str = "\x1btuty-directory";
 
 pub(super) struct Output<'a> {
@@ -67,7 +68,16 @@ impl Handler for Output<'_> {
         self.tag();
     }
 
-    fn set_hyperlink(&mut self, link: Option<ansi::Hyperlink>) {
+    fn set_hyperlink(&mut self, mut link: Option<ansi::Hyperlink>) {
+        // A cell has only one hyperlink slot. Keep the URI intact and tag
+        // relative OSC 8 links with their origin in the internal ID.
+        if let Some(link) = &mut link
+            && let Some(directory) = self.directory
+            && !link.uri.starts_with('/')
+            && !link.uri.contains("://")
+        {
+            link.id = Some(format!("{RELATIVE_ID}{directory}"));
+        }
         self.term.set_hyperlink(link);
         self.tag();
     }

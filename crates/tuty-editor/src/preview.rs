@@ -352,7 +352,8 @@ impl Editor {
                         })
                         .on_link_click(move |url, _, window, cx| match Link::parse(url) {
                             Some(Link::Web(url)) => cx.open_url(&url),
-                            Some(Link::File(mut location)) => {
+                            Some(Link::File(link)) => {
+                                let mut location = link.location;
                                 location.directory = Some(base.clone());
                                 let _ = editor.update(cx, |v, cx| v.open(location, window, cx));
                             }

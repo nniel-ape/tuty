@@ -240,30 +240,39 @@ impl Terminal {
                 let c = &self.term.grid()[Line(row as i32 - offset as i32)][Column(col)];
                 if let Some(link) = c.hyperlink().filter(|_| !c.flags.contains(Flags::HIDDEN)) {
                     let index = row * columns + col;
-                    if link.id() == output::DIRECTORY_ID {
-                        if directories
+                    let ordinary = link.id() == output::DIRECTORY_ID;
+                    let directory = if ordinary {
+                        Some(link.uri())
+                    } else {
+                        link.id().strip_prefix(output::RELATIVE_ID)
+                    };
+                    if let Some(directory) = directory
+                        && directories
                             .last()
-                            .is_none_or(|last| last.directory.as_os_str() != link.uri())
-                            && link_bytes + link.uri().len() + 64 <= 128 * 1024
-                        {
+                            .is_none_or(|last| last.directory.as_os_str() != directory)
+                        && link_bytes + directory.len() + 64 <= 128 * 1024
+                    {
+                        link_bytes += directory.len() + 64;
+                        directories.push(OutputDirectory {
+                            start: index,
+                            directory: directory.into(),
+                        });
+                    }
+                    if !ordinary {
+                        if let Some(last) = links.last_mut().filter(|l| {
+                            l.end == index
+                                && l.uri == link.uri()
+                                && directories.last().is_none_or(|d| d.start != index)
+                        }) {
+                            last.end += 1;
+                        } else if link_bytes + link.uri().len() + 64 <= 128 * 1024 {
                             link_bytes += link.uri().len() + 64;
-                            directories.push(OutputDirectory {
+                            links.push(Hyperlink {
                                 start: index,
-                                directory: link.uri().into(),
+                                end: index + 1,
+                                uri: link.uri().into(),
                             });
                         }
-                    } else if let Some(last) = links
-                        .last_mut()
-                        .filter(|l| l.end == index && l.uri == link.uri())
-                    {
-                        last.end += 1;
-                    } else if link_bytes + link.uri().len() + 64 <= 128 * 1024 {
-                        link_bytes += link.uri().len() + 64;
-                        links.push(Hyperlink {
-                            start: index,
-                            end: index + 1,
-                            uri: link.uri().into(),
-                        });
                     }
                 }
                 if dirty.is_some_and(|rows| !rows[row]) {
