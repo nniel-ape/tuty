@@ -206,6 +206,8 @@ def titlebar_smoke():
 def main():
     root = Path(tempfile.mkdtemp(prefix="tuty-interactions-", dir="/tmp"))
     print(f"Interaction artifacts: {root}", flush=True)
+    if "--light" in sys.argv:
+        (root / "settings.toml").write_text('[appearance]\ntheme = "light"\n')
     server = AppProcess(root / "control.sock",
                               env=dict(os.environ, SHELL="/bin/sh", CODEX_HOME=str(root / "codex")))
     wire = ui = None
@@ -374,6 +376,11 @@ def main():
         ui.click("Agents")
         until(lambda: ui.by_id("codex-Install"))
         ui.shot("agents")
+        working_color = f"agent-0-{0xa083e7}"
+        ui.click("agent-0-Colored")
+        until(lambda: ui.by_id(working_color))
+        ui.click("agent-0-Hidden")
+        until(lambda: not ui.by_id(working_color))
         ui.click("codex-Install")
         until(lambda: ui.by_id("codex-Remove"))
         hooks = json.loads((root / "codex/hooks.json").read_text())["hooks"]
@@ -389,6 +396,15 @@ def main():
         report(left, "UserPromptSubmit")
         report(right, "UserPromptSubmit")
         report(right, "Stop")
+        until(lambda: ui.by_id("agent-"+right))
+        assert not ui.by_id("agent-"+left)
+        ui.shot("agent-hidden")
+        ui.command("key cmd-,")
+        until(lambda: ui.by_id("Agents"))
+        ui.click("Agents")
+        until(lambda: ui.by_id("agent-0-Neutral"))
+        ui.click("agent-0-Neutral")
+        ui.escape()
         report(left, "Stop", "obsolete")
         until(lambda: ui.by_id("agent-"+right) and "Completed" in ui.by_id("agent-"+right)[0]["label"] and ui.by_id("agent-"+left))
         assert "Working" in ui.by_id("agent-"+left)[0]["label"]
@@ -411,6 +427,7 @@ def main():
         until(lambda: ui.ready(other))
         cli("session", "type", "echo; echo 'Press enter to confirm'", "--id", session(left), "--enter")
         until(lambda: "Waiting for input" in ui.by_id("agent-"+left)[0]["label"])
+        ui.shot("agents-waiting")
         ui.click("tab-"+build)
         until(lambda: ui.ready(left))
         assert first()["split_hidden"]

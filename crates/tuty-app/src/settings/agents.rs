@@ -1,8 +1,10 @@
 //! Agent display preferences and opt-in Codex hook management.
 use super::*;
 use anyhow::{Context as _, Result, ensure};
+use gpui_kit::component::Icon;
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::Path};
+use tuty_protocol::AgentState;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -13,13 +15,52 @@ pub(crate) enum Clear {
     Manual,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DisplayMode {
+    Hidden,
+    Neutral,
+    Colored,
+}
+
+const STATES: [(AgentState, &str, IconName); 4] = [
+    (AgentState::Working, "Working", IconName::LoaderCircle),
+    (
+        AgentState::Waiting,
+        "Waiting for input",
+        IconName::CircleQuestionMark,
+    ),
+    (AgentState::Completed, "Completed", IconName::Check),
+    (AgentState::Failed, "Failed", IconName::TriangleAlert),
+];
+
+impl Agents {
+    pub(crate) fn indicator(
+        &self,
+        state: AgentState,
+        theme: &Theme,
+    ) -> Option<(&'static str, Icon)> {
+        let i = STATES.iter().position(|entry| entry.0 == state)?;
+        let color = match self.modes[i] {
+            DisplayMode::Hidden => return None,
+            DisplayMode::Neutral => theme.muted_foreground,
+            DisplayMode::Colored => rgb(self.colors[i]).into(),
+        };
+        Some((
+            STATES[i].1,
+            Icon::new(STATES[i].2).with_size(px(12.)).text_color(color),
+        ))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Agents {
     pub show: bool,
     pub focus: bool,
     pub clear: Clear,
-    pub colors: [u32; 4],
+    modes: [DisplayMode; 4],
+    colors: [u32; 4],
 }
 const PALETTE: [u32; 7] = [
     0xa083e7, 0xe29b26, 0x33ac77, 0xe45454, 0x419be2, 0xdf67aa, 0x85909f,
@@ -30,6 +71,12 @@ impl Default for Agents {
             show: true,
             focus: true,
             clear: Clear::Typing,
+            modes: [
+                DisplayMode::Neutral,
+                DisplayMode::Colored,
+                DisplayMode::Neutral,
+                DisplayMode::Colored,
+            ],
             colors: [PALETTE[0], PALETTE[1], PALETTE[2], PALETTE[3]],
         }
     }
@@ -296,18 +343,46 @@ impl Panel {
             .flex()
             .flex_col()
             .gap_2()
-            .children(
-                ["Working", "Waiting for input", "Completed", "Failed"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, name)| {
+            .children(STATES.into_iter().enumerate().map(|(i, (state, name, _))| {
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(div().flex_1().child(name))
-                            .children(PALETTE.into_iter().map(|color| {
+                            .w(px(16.))
+                            .children(prefs.indicator(state, cx.theme()).map(|(_, icon)| icon)),
+                    )
+                    .child(div().w(px(135.)).child(name))
+                    .children(
+                        [
+                            ("Hidden", DisplayMode::Hidden),
+                            ("Neutral", DisplayMode::Neutral),
+                            ("Colored", DisplayMode::Colored),
+                        ]
+                        .into_iter()
+                        .map(|(label, mode)| {
+                            let selected = prefs.modes[i] == mode;
+                            Button::new(format!("agent-{i}-{label}"))
+                                .small()
+                                .outline()
+                                .label(label)
+                                .selected(selected)
+                                .aria_selected(selected)
+                                .accessibility_label(format!("{name} {label}"))
+                                .on_click(cx.listener(move |p, _, w, cx| {
+                                    p.store.update(cx, |s, cx| {
+                                        s.change(w, cx, |a| a.agents.modes[i] = mode)
+                                    })
+                                }))
+                        }),
+                    )
+                    .children(
+                        PALETTE
+                            .into_iter()
+                            .filter(move |_| prefs.modes[i] == DisplayMode::Colored)
+                            .map(|color| {
                                 let selected = prefs.colors[i] == color;
                                 Button::new(format!("agent-{i}-{color}"))
                                     .small()
@@ -321,17 +396,21 @@ impl Panel {
                                             s.change(w, cx, |a| a.agents.colors[i] = color)
                                         })
                                     }))
-                            }))
-                    }),
-            )
+                            }),
+                    )
+            }))
             .child(
                 Button::new("agent-defaults")
                     .small()
                     .outline()
-                    .label("Restore default colors")
+                    .label("Restore default indicators")
                     .on_click(cx.listener(|p, _, w, cx| {
                         p.store.update(cx, |s, cx| {
-                            s.change(w, cx, |a| a.agents.colors = Agents::default().colors)
+                            s.change(w, cx, |a| {
+                                let defaults = Agents::default();
+                                a.agents.colors = defaults.colors;
+                                a.agents.modes = defaults.modes;
+                            })
                         })
                     })),
             )

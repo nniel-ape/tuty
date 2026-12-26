@@ -1503,7 +1503,7 @@ impl Render for Panel {
                     |a| &mut a.agents.show,
                 )))
                 .child(group("Integrations").child(self.integration(cx)))
-                .child(group("Status colors and behavior")
+                .child(group("Status icons and behavior")
                     .child(self.agent_options(cx))
                     .child(toggle(
                         setting("Focus agent waiting for input", "Select the waiting pane when opening a split from the sidebar."),
