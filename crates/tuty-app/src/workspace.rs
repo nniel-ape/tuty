@@ -246,6 +246,8 @@ pub(super) struct WorkspaceView {
     last_drawn_fullscreen: Option<SurfaceId>,
     tool_return_fade: Option<Instant>,
     pending_intent: Option<extensions::PendingIntent>,
+    #[cfg(target_os = "macos")]
+    terminal_preview: Option<Task<()>>,
     confirming: bool,
     picking_directory: bool,
     restores: HashMap<SurfaceId, ShellRestore>,
@@ -409,6 +411,8 @@ impl WorkspaceView {
             last_drawn_fullscreen: None,
             tool_return_fade: None,
             pending_intent: None,
+            #[cfg(target_os = "macos")]
+            terminal_preview: None,
             confirming: false,
             picking_directory: false,
             restores: HashMap::new(),
@@ -847,6 +851,10 @@ impl WorkspaceView {
             view.hold_geometry(self.dashboard.is_some(), cx);
             view
         });
+        let source = scenes::Source {
+            surface: id,
+            session,
+        };
         let events = cx.subscribe_in(
             &pane,
             window,
@@ -859,13 +867,7 @@ impl WorkspaceView {
                         && view.navigation.is_none() =>
                 {
                     if view.scenes.active.is_some() {
-                        view.focus_slot(
-                            scenes::Source {
-                                surface: id,
-                                session,
-                            },
-                            cx,
-                        );
+                        view.focus_slot(source, cx);
                     } else {
                         view.action(LayoutAction::Focus { surface: id }, cx);
                     }
@@ -874,13 +876,7 @@ impl WorkspaceView {
                     let workspace = if view.scenes.active.is_some() {
                         view.layout
                             .as_ref()
-                            .and_then(|l| {
-                                scenes::Source {
-                                    surface: id,
-                                    session,
-                                }
-                                .resolve(l)
-                            })
+                            .and_then(|l| source.resolve(l))
                             .map(|(w, _)| w)
                     } else {
                         view.active()
@@ -899,7 +895,8 @@ impl WorkspaceView {
                             .get_or_insert_with(|| info.directory.clone());
                         #[cfg(target_os = "macos")]
                         if link.is_html() || link.is_markdown() {
-                            browser::open(link, workspace.id, workspace.root.clone(), window, cx);
+                            let (workspace, root) = (workspace.id, workspace.root.clone());
+                            browser::open(view, link, workspace, root, source, window, cx);
                             return;
                         }
                         view.open_extension::<tuty_editor::Editor>(

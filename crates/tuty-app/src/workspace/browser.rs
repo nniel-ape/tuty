@@ -1,4 +1,4 @@
-use super::WorkspaceView;
+use super::{WorkspaceView, scenes::Source};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use block2::RcBlock;
 use gpui_kit::{Context, Window};
@@ -11,12 +11,21 @@ use tuty_extension::Intent;
 use tuty_protocol::WorkspaceId;
 
 pub(super) fn open(
+    host: &mut WorkspaceView,
     link: FileLink,
     workspace: WorkspaceId,
     root: PathBuf,
+    source: Source,
     window: &mut Window,
     cx: &mut Context<WorkspaceView>,
 ) {
+    let markdown = link.is_markdown();
+    if markdown && host.navigation.is_some() {
+        return;
+    }
+    let origin = host.origin();
+    let navigation = host.next_navigation;
+    let scene_selected_at = host.scene_selected_at;
     let target = cx.background_executor().spawn(async move {
         let name = link.location.path.clone();
         let link = link
@@ -28,8 +37,29 @@ pub(super) fn open(
         );
         Ok(link)
     });
-    cx.spawn_in(window, async move |view, cx| {
-        let result = match target.await {
+    let task = cx.spawn_in(window, async move |view, cx| {
+        let target = target.await;
+        // A Layout click can come from a different project than keyboard focus.
+        // Revalidate the pane and presentation after resolving the file.
+        if markdown
+            && !view
+                .update_in(cx, |view, _, _| {
+                    view.next_navigation == navigation
+                        && view.origin() == origin
+                        && (origin.scene.is_none()
+                            || (view.scene_selected_at == scene_selected_at
+                                && view
+                                    .layout
+                                    .as_ref()
+                                    .and_then(|layout| source.resolve(layout))
+                                    .is_some_and(|(item, _)| item.id == workspace)))
+                })
+                .unwrap_or(false)
+        {
+            return;
+        }
+
+        let result = match target {
             // Hidden driver tests inspect the exact Foundation URL without
             // launching an external application or logging terminal contents.
             #[cfg(all(debug_assertions, feature = "ui-driver"))]
@@ -49,7 +79,7 @@ pub(super) fn open(
                     Intent::Open(link.location)
                 };
                 let _ = view.update_in(cx, |view, window, cx| {
-                    if view.active().is_some_and(|active| active.id == workspace) {
+                    if markdown || view.active().is_some_and(|active| active.id == workspace) {
                         view.open_extension::<tuty_editor::Editor>(
                             workspace,
                             Some(intent),
@@ -68,8 +98,12 @@ pub(super) fn open(
                 cx.notify();
             });
         }
-    })
-    .detach();
+    });
+    if markdown {
+        host.terminal_preview = Some(task);
+    } else {
+        task.detach();
+    }
 }
 
 fn file_url(link: &FileLink) -> Result<objc2::rc::Retained<NSURL>> {
