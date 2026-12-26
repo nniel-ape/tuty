@@ -123,19 +123,31 @@ commands! {
     Dashboard => LayoutGrid, "Dashboard", "cmd-alt-0", "⌥⌘0";
     QuickTerminal => SquareTerminal, "Quick Terminal";
     TerminateScratch => CircleStop, "Terminate Scratch Terminal";
-    ToggleScratch => SquareTerminal, "Scratch Terminal", "cmd-shift-j", "⇧⌘J";
+    ToggleScratch => SquareTerminal, "Scratch Terminal", "cmd-j", "⌘J";
     NewTab => SquareTerminal, "New terminal tab", "cmd-t", "⌘T";
     DuplicateSession => Copy, "Duplicate Session";
-    SplitRight => Columns2, "Split right", "cmd-d", "⌘D";
+    SplitRight => Columns2, "Split right or toggle split", "cmd-d", "⌘D";
     BalanceSplit => Columns2, "Balance panes";
     SendMessage => Send, "Send Message";
     OpenInbox => Inbox, "Open Inbox";
     ToggleSplit => Columns2, "Toggle split visibility";
-    NextWorkspace => ArrowDown, "Next workspace", "cmd-alt-down", "⌥⌘↓";
-    PreviousWorkspace => ArrowUp, "Previous workspace";
-    NextTab => ArrowRight, "Next tab", "cmd-alt-right", "⌥⌘→";
-    PreviousTab => ArrowLeft, "Previous tab", "cmd-alt-left", "⌥⌘←";
-    NextPane => ArrowLeftRight, "Switch split pane", "cmd-alt-up", "⌥⌘↑";
+    NextWorkspace => ArrowDown, "Next workspace", "cmd-ctrl-down", "⌃⌘↓";
+    PreviousWorkspace => ArrowUp, "Previous workspace", "cmd-ctrl-up", "⌃⌘↑";
+    NextTab => ArrowRight, "Next tab", "cmd-shift-]", "⇧⌘]";
+    PreviousTab => ArrowLeft, "Previous tab", "cmd-shift-[", "⇧⌘[";
+    FocusLeft => ArrowLeft, "Focus left pane", "cmd-alt-left", "⌥⌘←";
+    FocusRight => ArrowRight, "Focus right pane", "cmd-alt-right", "⌥⌘→";
+    ZoomPane => Maximize, "Toggle pane zoom", "cmd-shift-enter", "⇧⌘↩";
+    Tab1 => SquareTerminal, "Go to tab 1", "cmd-1", "⌘1";
+    Tab2 => SquareTerminal, "Go to tab 2", "cmd-2", "⌘2";
+    Tab3 => SquareTerminal, "Go to tab 3", "cmd-3", "⌘3";
+    Tab4 => SquareTerminal, "Go to tab 4", "cmd-4", "⌘4";
+    Tab5 => SquareTerminal, "Go to tab 5", "cmd-5", "⌘5";
+    Tab6 => SquareTerminal, "Go to tab 6", "cmd-6", "⌘6";
+    Tab7 => SquareTerminal, "Go to tab 7", "cmd-7", "⌘7";
+    Tab8 => SquareTerminal, "Go to tab 8", "cmd-8", "⌘8";
+    Tab9 => SquareTerminal, "Go to tab 9", "cmd-9", "⌘9";
+    NextPane => ArrowLeftRight, "Switch split pane";
     ReturnFromTool => ArrowLeft, "Return to workspace";
     MoveToolToFullscreen => Maximize, "Show tool fullscreen";
     MoveToolToTab => SquareTerminal, "Move tool to tab";
@@ -153,6 +165,15 @@ commands! {
     RestartShell => RefreshCw, "Restart shell";
     Terminate => CircleStop, "Terminate session";
     Reconnect => RefreshCw, "Reconnect";
+}
+
+impl Builtin {
+    fn tab_index(self) -> Option<usize> {
+        use Builtin::*;
+        [Tab1, Tab2, Tab3, Tab4, Tab5, Tab6, Tab7, Tab8, Tab9]
+            .iter()
+            .position(|&item| item == self)
+    }
 }
 
 pub(crate) use native::{NewTab, Reconnect, Settings as OpenSettings, Terminate};
@@ -216,7 +237,7 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::action("Expand Workspaces", ExpandWorkspaces),
                 Item::action("Collapse Workspaces", CollapseWorkspaces),
                 Item::separator(),
-                Item::action("Split Right", SplitRight),
+                Item::action("Split Right or Toggle Split", SplitRight),
                 Item::action("Balance Panes", BalanceSplit),
                 Item::action("Toggle Split Visibility", ToggleSplit),
                 Item::separator(),
@@ -233,6 +254,9 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 Item::action("Previous Tab", PreviousTab),
                 Item::action("Next Tab", NextTab),
                 Item::action("Switch Split Pane", NextPane),
+                Item::action("Focus Left Pane", FocusLeft),
+                Item::action("Focus Right Pane", FocusRight),
+                Item::action("Toggle Pane Zoom", ZoomPane),
             ]),
         ]);
     }
@@ -437,7 +461,15 @@ impl WorkspaceView {
                         .is_some_and(|id| self.extension_icon(id).is_some())
             }
             CloseProject => !self.confirming,
-            SplitRight => tab.is_some_and(|tab| tab.right.is_none()),
+            SplitRight => tab.is_some(),
+            FocusLeft | FocusRight | ZoomPane => {
+                !fullscreen
+                    && self.scratch.surface().is_none()
+                    && tab.is_some_and(|t| t.right.is_some())
+            }
+            item if item.tab_index().is_some() => {
+                item.tab_index().is_some_and(|i| i < workspace.tabs.len())
+            }
             DuplicateSession => self.duplicate_target(target).is_some(),
             ToggleSplit => tab.is_some_and(|tab| tab.right.is_some()),
             PreviousWorkspace | NextWorkspace => self
@@ -596,6 +628,39 @@ impl WorkspaceView {
         let id = workspace.id;
         let tab = self.tab_at(target);
         let action = match command {
+            item if item.tab_index().is_some() => {
+                let Some(tab) = item.tab_index().and_then(|i| workspace.tabs.get(i)) else {
+                    return;
+                };
+                LayoutAction::ActivateTab {
+                    workspace: id,
+                    tab: tab.id,
+                }
+            }
+            ZoomPane => {
+                self.zoomed = if self.zoomed.is_some() {
+                    None
+                } else {
+                    target.surface
+                };
+                self.restore_focus(window, cx);
+                cx.notify();
+                return;
+            }
+            FocusLeft | FocusRight => {
+                let Some(tab) = tab else { return };
+                LayoutAction::Focus {
+                    surface: if command == FocusLeft {
+                        tab.left
+                    } else {
+                        tab.right.unwrap_or(tab.left)
+                    },
+                }
+            }
+            SplitRight if tab.is_some_and(|t| t.right.is_some()) => {
+                let Some(tab) = tab else { return };
+                LayoutAction::ToggleSplit { tab: tab.id }
+            }
             ReturnFromTool => return self.hide_fullscreen(window, cx),
             CloseTool => return self.close_fullscreen(window, cx),
             MoveToolToFullscreen | MoveToolToTab | MoveToolToSplit => {

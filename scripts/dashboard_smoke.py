@@ -166,7 +166,7 @@ def main():
                      if (alpha / "selected-right").exists() else None) == right["session"]["id"]
         command("key cmd-alt-e")
         until(lambda: shown("project-editor"))
-        command("key cmd-shift-j")
+        command("key cmd-j")
         until(lambda: shown("scratch-terminal"))
         command("key cmd-alt-0")
         until(lambda: shown("workspace-dashboard"))
@@ -178,7 +178,7 @@ def main():
 
         action("focus", surface=beta_shell["surface"])
         until(lambda: ready(beta_shell["surface"]))
-        command("key cmd-shift-j")
+        command("key cmd-j")
         until(lambda: shown("scratch-terminal")
               and any(element["focused"] and element["label"] == "Terminal ready" for element in shown("terminal")))
         window.type('printf "%s" "$TUTY_SESSION_ID" > scratch-before-dashboard')
@@ -197,7 +197,7 @@ def main():
         selected_file = beta / "selected-beta"
         assert until(lambda: selected_file.read_text() if selected_file.exists() else None) == beta_shell["session"]["id"]
         assert not shown("scratch-terminal")
-        command("key cmd-shift-j")
+        command("key cmd-j")
         until(lambda: shown("scratch-terminal")
               and any(element["focused"] and element["label"] == "Terminal ready" for element in shown("terminal")))
         window.type('printf "%s" "$TUTY_SESSION_ID" > scratch-after-dashboard')

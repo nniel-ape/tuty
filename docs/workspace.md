@@ -32,7 +32,7 @@ A workspace has one list of tabs. Editor and Git each open as a fullscreen tool 
 
 ## Scratch and Quick Terminal
 
-**⇧⌘J** opens Scratch Terminal above the current workspace view, including Editor and Git. Hide it with the same shortcut, **Command-W** or the panel button. Drag its top edge to resize it. **Terminate Scratch Terminal** stops the selected process using the usual session confirmation. **Move to Tab** gives its live surface and shell to the current workspace. The next Scratch invocation creates a new shell for that scope.
+**⌘J** opens Scratch Terminal above the current workspace view, including Editor and Git. Hide it with the same shortcut, **Command-W** or the panel button. Drag its top edge to resize it. **Terminate Scratch Terminal** stops the selected process using the usual session confirmation. **Move to Tab** gives its live surface and shell to the current workspace. The next Scratch invocation creates a new shell for that scope.
 
 Settings offers Application, Workspace and Tab scope. Workspace is the default. Changing the scope selects the corresponding session slot. When a project or tab closes, its Scratch session is detached and remains available through the session list. A hidden Scratch can reconnect to its live session when the app reopens.
 
@@ -111,3 +111,5 @@ Editor exclusion paths are relative to the project and apply to the tree, Quick 
 A project file configures presentation and capabilities. User commands and hooks come from the separate user configuration described in [Automation](automation.md). Disabling an extension prevents new instances from opening. An existing instance remains available until its normal checked close.
 
 Control-Tab visits recent tabs across all workspaces. In Settings → Keybindings, enable **Current workspace only** to limit the list. Control-Command-Tab selects workspaces. Hold Control, use Shift to reverse, then release Control to switch or press Escape to cancel.
+
+Command-D creates a right pane or toggles the existing split. Option-Command-Left/Right focuses a side. Shift-Command-Return temporarily zooms the focused pane. Shift-Command-[ and ] step through tabs, Command-1 through 9 picks a tab in the current project, and Control-Command-Up/Down cycles projects.

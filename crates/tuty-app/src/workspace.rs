@@ -204,6 +204,7 @@ pub(super) struct WorkspaceView {
     palette: Option<Palette>,
     switcher: Option<Switcher>,
     switcher_tab_held: bool,
+    zoomed: Option<SurfaceId>,
     switch_history: History,
     _switcher_keys: Subscription,
     rename: Option<Rename>,
@@ -353,6 +354,7 @@ impl WorkspaceView {
             palette: None,
             switcher: None,
             switcher_tab_held: false,
+            zoomed: None,
             switch_history: History::default(),
             _switcher_keys: switcher_keys,
             rename: None,
@@ -1173,7 +1175,7 @@ impl WorkspaceView {
         let Some(tab) = workspace.visible_tab() else {
             return self.empty_area(Some(workspace), cx).into_any_element();
         };
-        if tab.split_hidden {
+        if tab.split_hidden || self.zoomed == Some(tab.focus) {
             return self.pane(tab.focus, true, true, cx).into_any_element();
         }
         let left = self.pane(tab.left, tab.focus == tab.left, tab.right.is_some(), cx);
@@ -1634,6 +1636,16 @@ impl Render for WorkspaceView {
             );
             self.reveal_palette_selection(cx);
         }
+        if self.zoomed.is_some()
+            && (self.presented_focus() != self.zoomed
+                || !self
+                    .active()
+                    .and_then(Workspace::visible_tab)
+                    .is_some_and(|tab| tab.right.is_some()))
+        {
+            self.zoomed = None;
+        }
+        let zoomed = self.zoomed.is_some();
         let theme = cx.theme();
         let fullscreen_id = self
             .fullscreen_surface()
@@ -1647,7 +1659,7 @@ impl Render for WorkspaceView {
         }
         let active = self.active();
         let fullscreen = fullscreen_id.and_then(|id| self.extensions.get(&id));
-        let sidebar = if fullscreen.is_some() {
+        let sidebar = if zoomed || fullscreen.is_some() {
             None
         } else {
             self.sidebar_extent(window)
@@ -1857,8 +1869,12 @@ impl Render for WorkspaceView {
             }))
             .map(|root| self.bind_commands(root, cx))
             .flex_col()
-            .child(self.workspace_toolbar(sidebar, window, cx))
-            .children(self.extension_bar(BarPosition::Top, None, window, cx))
+            .when(!zoomed, |el| {
+                el.child(self.workspace_toolbar(sidebar, window, cx))
+            })
+            .when(!zoomed, |el| {
+                el.children(self.extension_bar(BarPosition::Top, None, window, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -1866,13 +1882,19 @@ impl Render for WorkspaceView {
                     .min_h_0()
                     .id("workspace-content")
                     .relative()
-                    .children(self.extension_bar(BarPosition::Left, None, window, cx))
+                    .when(!zoomed, |el| {
+                        el.children(self.extension_bar(BarPosition::Left, None, window, cx))
+                    })
                     .children(sidebar.map(|width| self.sidebar(width, !bottom_bar, cx)))
                     .child(area)
-                    .children(self.extension_bar(BarPosition::Right, None, window, cx))
+                    .when(!zoomed, |el| {
+                        el.children(self.extension_bar(BarPosition::Right, None, window, cx))
+                    })
                     .children(self.dashboard_element(window, cx)),
             )
-            .children(self.extension_bar(BarPosition::Bottom, sidebar, window, cx))
+            .when(!zoomed, |el| {
+                el.children(self.extension_bar(BarPosition::Bottom, sidebar, window, cx))
+            })
             .children(self.drag.is_some().then(|| {
                 div()
                     .absolute()

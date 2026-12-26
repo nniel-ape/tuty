@@ -94,7 +94,7 @@ shortcut = "cmd-alt-8"
         until(lambda: command('find label:"shown.txt" within=editor-files')["elements"])
         assert not command('find label:"vendor" within=editor-files')["elements"]
 
-        command("key cmd-shift-j")
+        command("key cmd-j")
         until(lambda: shown("scratch-terminal")
               and any(element["focused"] and element["label"] == "Terminal ready" for element in shown("terminal")))
         window.type("pwd > scratch-directory")
@@ -116,9 +116,9 @@ shortcut = "cmd-alt-8"
         until(lambda: shown("git"))
         command("key cmd-alt-g")
         until(lambda: not shown("git"))
-        command("key cmd-shift-j")
+        command("key cmd-j")
         until(lambda: any(item["key"]["scope"] == "workspace_scratch" for item in layout()["tree"]["auxiliary_terminals"]))
-        command("key cmd-shift-j")
+        command("key cmd-j")
 
         until(lambda: settings.exists() and tomllib.loads(settings.read_text()).get("projects", {}).get("overrides"))
         assert "position = \"left\"" in shared.read_text()

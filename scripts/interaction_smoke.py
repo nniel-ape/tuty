@@ -560,7 +560,7 @@ def main():
             launch(f"Compiler {index:02} · build and test")
         last = workspace(alpha)["active_tab"]
         until(lambda: any(e["visible"] and e["selected"] for e in ui.by_id(f"tab-{last}")))
-        ui.command("key cmd-alt-right")
+        ui.command("key cmd-shift-]")
         until(lambda: ui.ready(right))
         assert ui.by_id(f"workspace-{alpha}")[0]["visible"]
         ui.command("key cmd-shift-p")

@@ -54,7 +54,7 @@ def main():
                           for element in shown("terminal")))
         command("key cmd-alt-e")
         until(lambda: shown("project-editor"))
-        command("key cmd-shift-j")
+        command("key cmd-j")
         until(lambda: shown("scratch-terminal") and shown("project-editor"))
         panel_height = shown("scratch-terminal")[0]["bounds"]["height"]
         edge = shown("scratch-resize")[0]["bounds"]
@@ -79,7 +79,7 @@ def main():
         until(lambda: not shown("project-editor") and any(element["focused"] for element in shown("terminal")))
         command("key cmd-alt-e")
         until(lambda: shown("project-editor"))
-        command("key cmd-shift-j")
+        command("key cmd-j")
         until(lambda: any(element["focused"] and element["label"] == "Terminal ready"
                           for element in shown("terminal")))
         write_into("scratch-reopened", scratch_session)
@@ -87,7 +87,7 @@ def main():
         until(lambda: not shown("scratch-terminal") and not shown("project-editor")
               and shown("pane-" + scratch["id"]))
         write_into("scratch-tab", scratch_session)
-        command("key cmd-shift-j")
+        command("key cmd-j")
         replacement = until(lambda: auxiliary("workspace_scratch"))
         assert replacement["session"] != scratch_session
         until(lambda: shown("scratch-terminal"))
@@ -185,7 +185,7 @@ def main():
         })["value"]["tree"]["active"]
         wire.request("layout", {"action": "focus", "surface": main["surface"]})
         until(lambda: any(element["label"] == "Tab scratch source" for element in shown("workspace-" + workspace)))
-        command("key cmd-shift-j")
+        command("key cmd-j")
         tab_scratch = until(lambda: auxiliary("tab_scratch"))
         until(lambda: shown("scratch-terminal"))
         cli = [BIN / "tuty", "--socket", sock, "session", "move", destination, "--target", main["session"]["id"]]

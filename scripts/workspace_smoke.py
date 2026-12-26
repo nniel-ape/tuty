@@ -239,6 +239,12 @@ def main():
         window.command("key cmd-d")
         split = until(lambda: next((tab for tab in workspace(a)["tabs"] if tab["right"]), None))
         until(lambda: pane(split["right"]) if not shown("switching-terminal") else None)
+        for key in ("cmd-d", "cmd-shift-enter"):
+            window.command("key " + key)
+            until(lambda: not shown("split-divider"))
+            window.command("key " + key)
+            until(lambda: shown("split-divider"))
+            assert next(item["session"] for item in tree()["surfaces"] if item["id"] == split["left"]) == session
         divider = until(lambda: shown("split-divider"))[0]["bounds"]
         x = round(divider["x"] + divider["width"] / 2)
         y = round(divider["y"] + divider["height"] / 2)

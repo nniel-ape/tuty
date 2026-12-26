@@ -937,6 +937,10 @@ impl WorkspaceView {
         if self.navigation.is_some() || self.confirming {
             return;
         }
+        if self.zoomed.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.dashboard.is_some() {
             self.toggle_dashboard(window, cx);
             return;
