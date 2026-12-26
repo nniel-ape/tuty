@@ -121,17 +121,29 @@ NewTab = "cmd-alt-8"
         until(lambda: not shown(reset) and not saved()["terminal"]["blink"])
         assert saved()["terminal"]["padding"] == 17 and personal()["position"] == "right"
         shot("compact-reset")
+
+        def focused(identifier):
+            return any(element["focused"] for element in shown(identifier))
+
+        def filtered_settings_ready():
+            # GPUI removes the confirmation before restoring keyboard focus.
+            return (not shown("confirm-reset") and shown("help-blink-cursor")
+                    and focused("settings-search"))
+
+        until(filtered_settings_ready)
         command("click id:reset-appearance")
-        until(lambda: shown("cancel-reset")[0]["focused"])
+        until(lambda: focused("cancel-reset"))
         command("key escape")
+        until(filtered_settings_ready)
         assert saved()["terminal"]["padding"] == 17
         command("click id:reset-appearance")
-        until(lambda: shown("cancel-reset")[0]["focused"])
+        until(lambda: focused("cancel-reset"))
         command("key tab")
+        until(lambda: focused("confirm-reset"))
         command("key enter")
         until(lambda: saved()["terminal"]["padding"] == 8)
         assert not saved()["projects"]["overrides"]
-        until(lambda: not shown("confirm-reset") and shown("help-blink-cursor"))
+        until(filtered_settings_ready)
         shot("reset-all")
         command("key escape")
         until(lambda: not shown("appearance-settings"))
