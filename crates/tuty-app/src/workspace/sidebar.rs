@@ -585,17 +585,21 @@ impl WorkspaceView {
             }
         }
         let stacked = split && tab.split_axis == tuty_protocol::SplitAxis::Horizontal;
-        let hint = panes
+        let hint: SharedString = panes
             .iter()
             .map(|pane| pane.label.as_str())
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n")
+            .into();
         let animate = agents.animate && !cx.reduce_motion();
         Some(
             frame
                 .when(stacked, |d| d.flex_col())
                 .child(
-                    div()
+                    // GPUI retains an open tooltip by element ID. Key only the
+                    // outline by both labels so a change dismisses the old hint
+                    // without resetting the pane buttons or their animations.
+                    self.hint(hint.clone(), hint)
                         .absolute()
                         .inset_0()
                         .rounded(px(3.))
@@ -621,7 +625,8 @@ impl WorkspaceView {
                             .layout
                             .as_ref()
                             .and_then(|l| l.surface(surface)?.session);
-                        self.hint(format!("agent-{surface}"), hint.clone())
+                        div()
+                            .id(format!("agent-{surface}"))
                             .test_support()
                             .role(Role::Button)
                             .aria_label(label)
@@ -818,6 +823,7 @@ impl WorkspaceView {
                 _ => None,
             },
         );
+        let hint = SharedString::from(hint);
         let menu = self.menu_row().is_some_and(|target| target.tab == Some(id));
         let exited = tab.surfaces().any(|surface| {
             self.panes
@@ -838,6 +844,7 @@ impl WorkspaceView {
         let (label, height) = match titles {
             TabTitle::Single(name) => (
                 div()
+                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_size(size)
@@ -853,6 +860,9 @@ impl WorkspaceView {
                 (label, height.max(minimum))
             }
         };
+        // Only the tooltip changes identity when titles or pane sides change.
+        // Keep the clickable labels and their measured layout intact.
+        let label = label.child(self.hint(hint.clone(), hint).absolute().inset_0());
         let row =
             self.tab_drag_source(source, title.clone(), cx)
                 .ml(px(TAB_INDENT))
@@ -880,7 +890,8 @@ impl WorkspaceView {
                         .pl(px(TAB_LEFT))
                         .pr(px(TAB_RIGHT))
                         .child(
-                            self.hint(format!("tab-{id}"), hint)
+                            div()
+                                .id(format!("tab-{id}"))
                                 .test_support()
                                 .role(Role::TreeItem)
                                 .aria_selected(selected)

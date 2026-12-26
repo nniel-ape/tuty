@@ -493,13 +493,32 @@ def main():
         assert "Completed" in ui.by_id("agent-"+right)[0]["label"]
         ui.shot("agent-split")
         assert check_agent_bounds() == icon_x
-        ui.command("move id:agent-"+left)
-        until(lambda: any("Working" in e["label"] and "Completed" in e["label"]
-                          for e in ui.by_id("hint-content")))
+
+        def agent_hint():
+            return [e["label"] for e in ui.by_id("hint-content")]
+
+        def current_hint():
+            return "\n".join(ui.by_id("agent-"+pane)[0]["label"] for pane in (left, right))
+
+        def check_hint():
+            # A pending hover can resurrect a stale tooltip after the 500 ms delay.
+            for command in ("frame 3", "wait 650"):
+                ui.command(command)
+                shown = agent_hint()
+                assert not shown or shown == [current_hint()], (shown, current_hint())
+
+        def hover_agent(pane):
+            ui.command("move id:toggle-sidebar")
+            ui.command("move id:agent-"+pane)
+            until(lambda: agent_hint() == [current_hint()])
+
+        hover_agent(left)
         ui.click("agent-"+left)
         until(lambda: ui.ready(left))
         ui.click("agent-"+right)
         until(lambda: ui.ready(right) and "Idle" in ui.by_id("agent-"+right)[0]["label"])
+        check_hint()
+
         def cli(*args):
             subprocess.run([BIN / "tuty", "--socket", root / "control.sock", *args],
                            stdout=subprocess.DEVNULL, check=True, timeout=5)
@@ -520,11 +539,17 @@ def main():
         cli("session", "progress", "--id", session(left))
         until(lambda: not ui.by_id("activity-"+right) and not activity_contains(left, "38%"))
         checks.append("OSC and CLI progress, independent split states and explicit clear")
+        hover_agent(right)
         report(right, "clear")
         cli("session", "agent-status", "failed", "--id", session(right))
+        until(lambda: "Failed" in ui.by_id("agent-"+right)[0]["label"])
+        check_hint()
+        hover_agent(left)
         cli("session", "split", "visibility", "on", "--target", session(left), "--axis", "horizontal")
         until(lambda: ui.by_id("agent-"+right) and "Bottom" in ui.by_id("agent-"+right)[0]["label"])
         assert check_agent_bounds(stacked=True) == icon_x
+        check_hint()
+        hover_agent(right)
         ui.shot("agents-stacked")
         ui.click("agent-"+left)
         until(lambda: ui.ready(left))

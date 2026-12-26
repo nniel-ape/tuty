@@ -85,6 +85,27 @@ def main():
         until(lambda: not ui.by_id("hint-content"))
         ui.hover("pane-title-"+left, "Left · Build")
         assert "Right · Tests" in ui.by_id("hint-content")[0]["label"]
+
+        def check_stationary_hint(first, second):
+            # A tooltip may dismiss on change, but must never retain old text.
+            for command in ("frame 3", "wait 650"):
+                ui.command(command)
+                shown = [e["label"] for e in ui.by_id("hint-content")]
+                assert not shown or (len(shown) == 1 and shown[0].splitlines()[:2] == [first, second]), shown
+            ui.command("move 500 350")
+            until(lambda: not ui.by_id("hint-content"))
+            ui.hover("pane-title-"+left, first)
+            assert second in ui.by_id("hint-content")[0]["label"]
+
+        title(right, "Lint")
+        expect("Build │ Lint")
+        check_stationary_hint("Left · Build", "Right · Lint")
+        cli("split", "visibility", "on", "--target", sessions[left], "--axis", "horizontal")
+        until(lambda: "Top" in ui.by_id("agent-"+left)[0]["label"])
+        check_stationary_hint("Top · Build", "Bottom · Lint")
+        cli("split", "visibility", "on", "--target", sessions[left], "--axis", "vertical")
+        title(right, "Tests")
+        expect("Build │ Tests")
         ui.click("pane-title-"+left, "count=2")
         until(lambda: ui.by_id("rename-field"))
         ui.escape()
@@ -130,6 +151,9 @@ def main():
         ui.shot("duplicate")
         layout("rename_tab", tab=tab, name="Custom")
         expect("Custom")
+        ui.command("move 500 350")
+        until(lambda: not ui.by_id("hint-content"))
+        ui.hover("tab-"+tab, "Custom")
         title(left, "Release")
         for pane in (left, right):
             ui.click("agent-"+pane)
