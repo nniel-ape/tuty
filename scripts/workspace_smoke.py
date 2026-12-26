@@ -84,6 +84,11 @@ def main():
 
         until(lambda: pane(surface))
         mark("main-start", "Alpha", session)
+        window.command("key cmd-f")
+        until(lambda: shown("match-case"))
+        window.command("type printf")
+        window.command("key escape")
+        until(lambda: not shown("match-case"))
 
         def set_context(id, text):
             return layout("control_tab", session=id, operation={"operation": "context", "text": text})
@@ -186,6 +191,7 @@ def main():
         recent = workspace(a)["active_tab"]
         launch(a)
         oldest = workspace(a)["active_tab"]
+        until(lambda: pane(next(t["left"] for t in workspace(a)["tabs"] if t["id"] == oldest)))
         layout("activate_tab", workspace=a, tab=recent)
         recent_surface = next(tab["left"] for tab in workspace(a)["tabs"] if tab["id"] == recent)
         until(lambda: pane(recent_surface))
@@ -194,7 +200,7 @@ def main():
         window.command("key ctrl-tab")
         until(lambda: switch_selected("tab", recent))
         assert workspace(a)["active_tab"] == tab_a
-        assert not shown(f"switch-tab-{tab_b}")
+        assert shown(f"switch-tab-{tab_b}")
         window.command("key ctrl-tab")
         until(lambda: switch_selected("tab", oldest))
         window.command("key ctrl-shift-tab")
@@ -490,9 +496,6 @@ def main():
         mark("tab-switched", "Alpha", session)
         layout("close_tab", workspace=a, tab=extra_tab["id"])
 
-        window.command("key ctrl-tab")
-        until(lambda: switch_selected("tab", workspace(b)["active_tab"]))
-        window.command("key escape")
         window.command("key ctrl-cmd-tab")
         until(lambda: switch_selected("workspace", b))
         assert tree()["tree"]["active"] == a
@@ -504,6 +507,14 @@ def main():
         until(lambda: switch_selected("workspace", a))
         release_control()
         mark("workspace-returned", "Alpha", session)
+        window.command("key ctrl-tab")
+        until(lambda: switch_selected("tab", workspace(b)["active_tab"]))
+        release_control()
+        mark("global-tab-beta", "Beta", second["session"]["id"])
+        window.command("key ctrl-tab")
+        until(lambda: switch_selected("tab", original_tab))
+        release_control()
+        mark("global-tab-alpha", "Alpha", session)
         assert workspace(a)["active_tab"] == original_tab
         assert workspace(a)["tabs"][0]["focus"] == surface
 

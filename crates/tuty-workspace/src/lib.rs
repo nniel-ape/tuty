@@ -458,6 +458,22 @@ impl Drop for Attachment {
     }
 }
 impl Terminals {
+    /// Search a live session on a background worker without acquiring a display lease.
+    pub fn find(
+        &self,
+        id: SessionId,
+        query: tuty_session::Find,
+    ) -> Result<tuty_session::Matches, ErrorCode> {
+        let session = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .get(&id)
+            .cloned()
+            .ok_or(ErrorCode::UnknownSession)?;
+        session.find(query)
+    }
     pub fn attach(&self, id: SessionId) -> Result<Attachment> {
         let mut registry = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let session = registry

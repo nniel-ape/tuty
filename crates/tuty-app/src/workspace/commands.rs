@@ -127,6 +127,9 @@ commands! {
     NewTab => SquareTerminal, "New terminal tab", "cmd-t", "⌘T";
     DuplicateSession => Copy, "Duplicate Session";
     SplitRight => Columns2, "Split right or toggle split", "cmd-d", "⌘D";
+    FindTerminal => Search, "Find in terminal", "cmd-f", "⌘F";
+    FindNext => ArrowDown, "Find next in terminal", "cmd-g", "⌘G";
+    FindPrevious => ArrowUp, "Find previous in terminal", "cmd-shift-g", "⇧⌘G";
     LargerFont => Maximize, "Increase terminal font", "cmd-=", "⌘+";
     SmallerFont => ArrowDown, "Decrease terminal font", "cmd--", "⌘−";
     ResetFont => SquareTerminal, "Reset terminal font", "cmd-0", "⌘0";
@@ -268,6 +271,9 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
     if !single_session {
         terminal.push(Item::action("Restart Shell", RestartShell));
         terminal.extend([
+            Item::action("Find in Terminal", FindTerminal),
+            Item::action("Find Next", FindNext),
+            Item::action("Find Previous", FindPrevious),
             Item::action("Increase Font", LargerFont),
             Item::action("Decrease Font", SmallerFont),
             Item::action("Reset Font", ResetFont),
@@ -385,7 +391,16 @@ impl WorkspaceView {
         if !self.connected || self.navigation.as_ref().is_some_and(|n| n.show_progress) {
             return false;
         }
-        if matches!(command, LargerFont | SmallerFont | ResetFont | ClearOutput) {
+        if matches!(
+            command,
+            FindTerminal
+                | FindNext
+                | FindPrevious
+                | LargerFont
+                | SmallerFont
+                | ResetFont
+                | ClearOutput
+        ) {
             return self
                 .presented_focus()
                 .is_some_and(|id| self.panes.contains_key(&id));
@@ -617,10 +632,14 @@ impl WorkspaceView {
                 }
                 return;
             }
-            LargerFont | SmallerFont | ResetFont | ClearOutput => {
+            FindTerminal | FindNext | FindPrevious | LargerFont | SmallerFont | ResetFont
+            | ClearOutput => {
                 if let Some(pane) = self.presented_focus().and_then(|id| self.panes.get(&id)) {
                     pane.view
                         .update(cx, |v, cx| v.terminal_action(command, window, cx));
+                    if matches!(command, FindTerminal | FindNext | FindPrevious) {
+                        return;
+                    }
                 }
                 self.restore_focus(window, cx);
                 return;

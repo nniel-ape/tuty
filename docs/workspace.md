@@ -52,6 +52,10 @@ Choose **Open Workspace…** (⌘O) to select a folder. Repeating the command wh
 
 Right-click a workspace in the sidebar and choose **Close Workspace** to close its tabs and fullscreen tools, even when another workspace is active. Tuty checks unsaved edits and asks once about busy terminal sessions. Canceling keeps the workspace open. A change to the targeted tabs, tools or session bindings cancels the close. After the layout is saved, Tuty stops the closed tabs’ terminal sessions. Scratch sessions detach as described above. Closing the last workspace leaves the window open.
 
+## Terminal search
+
+Command-F opens a literal search of the active terminal. Use Aa for case-sensitive matching, Command-G or Enter for the next result, and Shift for the previous one. Escape returns focus at the selected scroll position. Search is limited to the active screen in alternate-screen programs. Live output invalidates old results and search resumes after output settles.
+
 ## Closing terminals
 
 | Action | Result |

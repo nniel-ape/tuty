@@ -429,6 +429,44 @@ impl Terminal {
         text
     }
 
+    pub fn search_geometry(&self) -> (i32, usize, usize) {
+        let history = if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            0
+        } else {
+            self.term.grid().history_size() as i32
+        };
+        (
+            -history,
+            usize::from(self.size.rows),
+            usize::from(self.size.columns),
+        )
+    }
+    /// Copy a row with its UTF-8 byte to display column mapping, including combining marks.
+    pub fn search_row(&self, row: i32) -> (String, Vec<usize>, bool) {
+        let last = usize::from(self.size.columns) - 1;
+        let mut text = String::new();
+        let mut columns = Vec::new();
+        for col in 0..=last {
+            let cell = &self.term.grid()[Line(row)][Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            text.push(cell.c);
+            if let Some(extra) = cell.zerowidth() {
+                text.extend(extra);
+            }
+            columns.resize(text.len(), col);
+        }
+        let wrap = self.row_wraps(Line(row), last);
+        if !wrap {
+            text.truncate(text.trim_end().len());
+            columns.truncate(text.len());
+        }
+        (text, columns, wrap)
+    }
     fn row_text(&self, row: Line, left: usize, right: usize) -> String {
         let mut line = String::new();
         for col in left..=right {

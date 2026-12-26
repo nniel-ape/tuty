@@ -1,5 +1,7 @@
 //! Private transport to the process that owns a single terminal.
 mod daemon;
+mod search;
+pub use search::{Find, Matches};
 mod registration;
 pub use registration::Binding;
 mod frame;
@@ -52,6 +54,7 @@ enum Operation {
     Directory,
     CloseState,
     Text(usize),
+    Find(Find),
     Buffer(Option<std::num::NonZeroUsize>),
     CursorColumn,
     Screen(Option<u64>, usize),
@@ -64,6 +67,7 @@ enum Operation {
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    Matches(Matches),
     Preview(Option<tuty_protocol::Preview>),
     Info(SessionInfo),
     Progress(tuty_protocol::ProgressSnapshot, bool),
@@ -524,6 +528,13 @@ impl Session {
         }
     }
 
+    pub fn find(&self, query: Find) -> Result<Matches, ErrorCode> {
+        match self.call(Operation::Find(query)) {
+            Ok(Reply::Matches(hits)) => Ok(hits),
+            Ok(Reply::Error(e)) => Err(e),
+            _ => Err(ErrorCode::SessionUnavailable),
+        }
+    }
     pub fn buffer_text(&self, lines: Option<std::num::NonZeroUsize>) -> Result<String, ErrorCode> {
         match self.call(Operation::Buffer(lines)) {
             Ok(Reply::Text(text)) => Ok(text),

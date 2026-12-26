@@ -2,6 +2,7 @@
 pub(super) mod colors;
 mod input;
 pub(super) use input::bind_input;
+mod find;
 pub(crate) mod paste;
 mod selection;
 use crate::settings::{self, Cursor};
@@ -37,6 +38,7 @@ pub(super) enum PaneEvent {
 impl EventEmitter<PaneEvent> for TerminalView {}
 
 pub(super) struct TerminalView {
+    find: Option<find::Panel>,
     connection: Connection,
     embedded: bool,
     bound: Option<SessionId>,
@@ -81,7 +83,12 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         use crate::workspace::Builtin::*;
+        if matches!(action, FindTerminal | FindNext | FindPrevious) {
+            self.find_action(action, window, cx);
+            return;
+        }
         if action == ClearOutput {
+            self.find = None;
             if self
                 .screen
                 .as_ref()
@@ -186,6 +193,7 @@ impl TerminalView {
             bound,
             polling: None,
             focus,
+            find: None,
             screen: None,
             sessions: Vec::new(),
             active: None,
@@ -327,6 +335,7 @@ impl TerminalView {
             self.right_pressed = false;
             self.left_pressed = false;
             if self.active.as_ref().map(|session| session.id) != Some(active.id) {
+                self.find = None;
                 self.screen = None;
                 self.scroll_offset = 0;
                 self.clear_selection();
@@ -362,7 +371,15 @@ impl TerminalView {
                 self.last_size = Some(screen.size.clone());
             }
             self.snapshot_ready = true;
+            let refresh = self.find.is_some()
+                && self
+                    .screen
+                    .as_ref()
+                    .is_none_or(|old| old.revision != screen.revision);
             self.screen = Some(screen);
+            if refresh {
+                self.search(cx);
+            }
             self.update_selection();
             changed = true;
         }
@@ -946,6 +963,30 @@ impl TerminalView {
                     window.paint_quad(fill(rect, colors.selection));
                 }
             }
+            if let Some(hits) = self
+                .find
+                .as_ref()
+                .and_then(|f| f.hits.as_ref())
+                .filter(|h| h.revision == screen.revision && h.offset == screen.scroll_offset)
+            {
+                for &(start, end, current) in &hits.spans {
+                    for row in start / columns..=end / columns {
+                        let left = start.max(row * columns) - row * columns;
+                        let right = (end + 1).min((row + 1) * columns) - row * columns;
+                        let rect = Bounds::new(
+                            point(
+                                bounds.left() + self.cell_width * left as f32,
+                                bounds.top() + self.cell_height * row as f32,
+                            ),
+                            size(self.cell_width * (right - left) as f32, self.cell_height),
+                        );
+                        window.paint_quad(fill(
+                            rect,
+                            rgba(if current { 0xf39b32bd } else { 0xdbbf4055 }),
+                        ));
+                    }
+                }
+            }
             let sources = ColorSources::decode(&screen.color_sources)
                 .chain(std::iter::repeat(ColorSources::default()));
             for (index, (cell, source)) in screen.cells.iter().zip(sources).enumerate() {
@@ -1385,6 +1426,7 @@ impl Render for TerminalView {
                     .text_color(cx.theme().muted_foreground)
                     .child(details)
             }))
+            .children(self.find_panel(cx))
     }
 }
 fn rgb_number(rgb: Rgb) -> u32 {
