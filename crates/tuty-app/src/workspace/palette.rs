@@ -1,4 +1,4 @@
-use super::{Builtin, Origin, WorkspaceView};
+use super::{Builtin, Origin, WorkspaceView, commands::ReopenTab};
 use gpui_kit::{
     assets::IconName,
     component::{ActiveTheme, Icon, Sizable, input::Input, scroll::ScrollableElement},
@@ -183,10 +183,7 @@ impl WorkspaceView {
                 {
                     builtin.title().replace("terminal", "pane")
                 } else if builtin == Builtin::ReopenClosedTab
-                    && self
-                        .layout
-                        .as_ref()
-                        .is_some_and(|l| l.undoable_close.is_none())
+                    && matches!(self.reopen_target(), Some(ReopenTab::NewShell(_)))
                 {
                     "Reopen Tab with New Shell".to_owned()
                 } else {

@@ -79,7 +79,7 @@ Command-W closes the focused pane or a single-pane tab. Option-Command-W closes 
 
 Closing a terminal-only tab shows **Undo** with the tab title and current shortcut (Shift-Command-T by default). The bar shows how much of the 10-second grace period remains. You can keep typing in the active terminal. Undo restores the latest eligible close, including both panes of a split. If another close is still eligible, its original countdown resumes on screen. Closing an individual pane or an extension has no grace period.
 
-**Undo** only targets the displayed close. Once the grace period expires, **Reopen Tab with New Shell** uses the saved directories and starts new shells. The same shortcut invokes this command once the workspace reports that no live undo remains.
+**Undo** only targets the displayed close. Once the grace period expires, **Reopen Tab with New Shell** uses the saved directories and starts new shells. The same shortcut invokes this command if the deadline has already passed when you press it. A live Undo that expires in transit never starts a new shell.
 
 When the window closes, its terminal attachments are released. Reopening the window reconnects to the saved workspace and live sessions. The split ratio, selected tab, and focused pane are stored by the workspace service.
 

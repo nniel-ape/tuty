@@ -3,9 +3,10 @@
 use super::{Command, OpenPalette, TabDrag, WorkspaceView, close::PendingClose};
 use crate::{CloseWindow, Copy, Paste, Quit, SelectScreen, settings, terminal::TerminalView};
 use gpui_kit::{assets::IconName, *};
+use std::time::SystemTime;
 use tuty_protocol::{
-    LayoutAction, Placement, Request, SessionId, SplitAxis, SurfaceId, Tab, TabId, Workspace,
-    WorkspaceId,
+    LayoutAction, Placement, RecentId, Request, SessionId, SplitAxis, SurfaceId, Tab, TabId,
+    UndoId, UndoableClose, Workspace, WorkspaceId,
 };
 
 // A distinct GPUI action per command lets macOS disable individual menu items
@@ -434,6 +435,15 @@ impl WorkspaceView {
         })
     }
 
+    pub(super) fn reopen_target(&self) -> Option<ReopenTab> {
+        let layout = self.layout.as_ref()?;
+        reopen_target(
+            layout.undoable_close.as_ref(),
+            layout.recent_tab,
+            SystemTime::now(),
+        )
+    }
+
     pub(super) fn available(&self, command: Builtin, cx: &App) -> bool {
         self.available_at(command, self.origin(), cx)
     }
@@ -487,9 +497,7 @@ impl WorkspaceView {
             {
                 return false;
             }
-            return self.layout.as_ref().is_some_and(|layout| {
-                layout.undoable_close.is_some() || layout.recent_tab.is_some()
-            });
+            return self.reopen_target().is_some();
         }
         if command == ReopenRecent {
             return self
@@ -678,20 +686,14 @@ impl WorkspaceView {
                 return;
             }
             ReopenClosedTab => {
-                // Never downgrade an advertised live undo to a new shell in transit.
-                if let Some(layout) = &self.layout {
-                    if let Some(close) = &layout.undoable_close {
-                        self.navigate(Request::UndoClose { id: close.id }, window, cx);
-                    } else if let Some(id) = layout.recent_tab {
-                        self.navigate(
-                            Request::OpenRecent {
-                                target: Some(id.to_string()),
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                }
+                let request = match self.reopen_target() {
+                    Some(ReopenTab::Live(id)) => Request::UndoClose { id },
+                    Some(ReopenTab::NewShell(id)) => Request::OpenRecent {
+                        target: Some(id.to_string()),
+                    },
+                    None => return,
+                };
+                self.navigate(request, window, cx);
                 return;
             }
             ReopenRecent => {
@@ -983,6 +985,25 @@ impl WorkspaceView {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReopenTab {
+    Live(UndoId),
+    NewShell(RecentId),
+}
+
+// The cached layout can outlive the grace period. Decide at activation,
+// never retry a live undo as a new shell if it expires in transit.
+fn reopen_target(
+    close: Option<&UndoableClose>,
+    recent: Option<RecentId>,
+    now: SystemTime,
+) -> Option<ReopenTab> {
+    if let Some(close) = close.filter(|close| close.undo_expires > now) {
+        return Some(ReopenTab::Live(close.id));
+    }
+    recent.map(ReopenTab::NewShell)
+}
+
 fn adjacent<T>(items: &[T], current: impl Fn(&T) -> bool, backwards: bool) -> Option<&T> {
     let i = items.iter().position(current)?;
     let delta = if backwards { items.len() - 1 } else { 1 };
@@ -995,6 +1016,28 @@ mod tests {
     use crate::workspace::connection::Connection;
     use gpui_kit::base::Root;
     use gpui_kit::{AppContext, TestAppContext};
+
+    #[test]
+    fn cached_undo_switches_to_recent_at_the_service_deadline() {
+        use super::{RecentId, ReopenTab, SystemTime, UndoableClose, reopen_target};
+        use std::time::Duration;
+        let deadline = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let close = UndoableClose {
+            id: Default::default(),
+            undo_tab: Default::default(),
+            undo_title: "Build".into(),
+            undo_count: 1,
+            undo_expires: deadline,
+        };
+        let recent = RecentId::new();
+        let target = |now| reopen_target(Some(&close), Some(recent), now);
+        assert_eq!(
+            target(deadline - Duration::from_nanos(1)),
+            Some(ReopenTab::Live(close.id))
+        );
+        assert_eq!(target(deadline), Some(ReopenTab::NewShell(recent)));
+        assert!(reopen_target(Some(&close), None, deadline).is_none());
+    }
 
     #[gpui_kit::test]
     fn only_one_workspace_picker_until_cancel_or_selection(cx: &mut TestAppContext) {
