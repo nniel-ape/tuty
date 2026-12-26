@@ -40,7 +40,11 @@ Quick Terminal uses a separate floating window and an independent application-wi
 
 ## Dashboard
 
-Open **Dashboard** from the title bar or with **⌥⌘0**. Its scrollable grid groups ordinary tabs by project. Each tab keeps its split direction and proportions, and both panes are available even if a split is hidden in the workspace. Click a project heading to collapse its section or use the Dashboard project list to jump directly to a tab. Search by tab or project name, choose the current workspace or all workspaces, and filter by session state or attention.
+Open **Dashboard** from the title bar or with **⌥⌘0**. Each ordinary pane has a separate card, including both halves of a collapsed split. Left/Right and Top/Bottom labels follow layout order regardless of the split ratio. Automatic titles follow each pane separately. Search matches a pane’s own terminal title even when it shares a custom tab name or context with another pane. Click a project heading to collapse its section or use the Dashboard project list to jump to a pane.
+
+The workspace menu starts at **All Workspaces** or the active workspace according to Settings → Dashboard. Pick a workspace to enlarge its previews. Scope follows the chosen workspace ID and returns to All Workspaces if that workspace disappears. Filtering and search leave the active workspace untouched.
+
+**Needs Attention** includes notifications and agents reporting Waiting or Failed. Toggle **Agents** for a compact list ordered with waiting agents first. Each row uses the tab context, terminal title or tab name as the task and shows the project, pane position and reported state. **Seen** measures how long this window has observed the waiting report. The actual start time is unknown. A changed report or disconnection restarts observation. Use the state filters or search by task, project, pane or activity.
 
 Hover a preview or use Up and Down to highlight a pane. Page Up and Page Down move through the results by larger steps. Click a preview or press Enter to open the pane. Opening a pane hides the destination's Scratch panel and preserves its shell. Escape restores the previous context.
 

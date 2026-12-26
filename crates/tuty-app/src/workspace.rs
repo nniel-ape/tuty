@@ -194,6 +194,7 @@ pub(super) struct WorkspaceView {
     bar: bar::Bar,
     contributions: contributions::Contributions,
     dashboard: Option<dashboard::Dashboard>,
+    waits: dashboard::Waits,
     scratch: scratch::Scratch,
     extensions: HashMap<SurfaceId, extensions::Instance>,
     fullscreen: HashMap<WorkspaceId, extensions::Fullscreen>,
@@ -345,6 +346,7 @@ impl WorkspaceView {
             bar: bar::Bar::default(),
             contributions: contributions::Contributions::default(),
             dashboard: None,
+            waits: dashboard::Waits::default(),
             scratch: scratch::Scratch::default(),
             extensions: HashMap::new(),
             fullscreen: HashMap::new(),
@@ -504,6 +506,7 @@ impl WorkspaceView {
             self.connected = connected;
             if !connected {
                 self.dismiss_switcher(window, cx);
+                self.waits = dashboard::Waits::default();
             }
         }
         let navigation_failed = update
@@ -593,6 +596,10 @@ impl WorkspaceView {
                     .is_none_or(|previous| previous.tree.workspace(workspace.id).is_none())
             }) {
                 self.project_reload.notify_one();
+            }
+            self.waits.observe(&layout);
+            if let Some(dashboard) = &mut self.dashboard {
+                dashboard.reconcile(&layout);
             }
             self.layout = Some(layout);
             if previous_origin.workspace != self.origin().workspace
