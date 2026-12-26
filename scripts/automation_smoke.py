@@ -101,6 +101,82 @@ def check_listener_ipc_stop(root, target):
             path.unlink(missing_ok=True)
 
 
+def check_listener_reconnect(root, target):
+    path = root / "reconnect.sock"
+    received = root / "accepted.jsonl"
+    message = {"id": "00000000-0000-0000-0000-000000000003", "from": None,
+               "to": target, "body": "Deliver exactly once in this listener"}
+    command = [BIN / "tuty", "--socket", path, "msg", "listen", "--once", "--as", target,
+               "--", "/bin/sh", "-c", 'cat >> "$1"', "adapter", received]
+
+    def exchange(server, instance, stop):
+        connection, _ = server.accept()
+        with connection, connection.makefile("rb") as stream:
+            connection.settimeout(3)
+
+            def request(operation):
+                size = struct.unpack("!I", stream.read(4))[0]
+                frame = json.loads(stream.read(size))
+                assert frame["operation"] == operation, frame
+                return frame["arguments"]
+
+            def reply(result, **fields):
+                data = json.dumps(dict(result=result, **fields)).encode()
+                connection.sendall(struct.pack("!I", len(data)) + data)
+
+            version = request("hello")["version"]
+            if stop == "hello":
+                process.terminate()
+                assert process.wait(timeout=1.5) == 0
+                return
+            reply("hello", value={"version": version, "server": instance})
+            assert request("claim_mailbox") == {"id": target}
+            reply("ok")
+            assert request("read_messages") == {"id": target, "acknowledge": False}
+            if stop == "read":
+                return
+            reply("messages", value={"messages": [] if stop == "idle" else [message], "remaining": 0})
+            if stop == "idle":
+                return
+            assert request("acknowledge_messages") == {"id": target, "messages": [message["id"]]}
+            if stop == "finish":
+                reply("acknowledged_messages", value=[message["id"]])
+
+    try:
+        with unix_socket.socket(unix_socket.AF_UNIX) as server:
+            server.bind(str(path))
+            server.listen()
+            server.settimeout(6)
+            for scenario in ("finish", "hello", "offline"):
+                with subprocess.Popen(command, stderr=subprocess.PIPE) as process:
+                    try:
+                        exchange(server, target, "idle")
+                        if scenario == "finish":
+                            exchange(server, target, "read")
+                            exchange(server, message["id"], "ack")
+                            exchange(server, message["id"], "finish")
+                        elif scenario == "hello":
+                            exchange(server, target, "hello")
+                        else:
+                            path.unlink()
+                            # Stay offline through the full backoff ramp.
+                            try:
+                                process.wait(timeout=3.5)
+                            except subprocess.TimeoutExpired:
+                                process.terminate()
+                            else:
+                                raise AssertionError("listener exited while offline")
+                        _, error = process.communicate(timeout=1.5)
+                        assert process.returncode == 0 and not error, (scenario, error)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(timeout=3)
+            assert [json.loads(line) for line in received.read_text().splitlines()] == [message]
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def check_live_directory(root, socket, workspace, cli):
     old, new = root / "old-cwd", root / "new-cwd"
     old.mkdir()
@@ -952,6 +1028,7 @@ args = [{json.dumps(str(removed_hook_marker))}]
         check_stalled_request(root, peer, ["msg", "read", "--wait"], "read_messages")
         check_stalled_request(root, peer, ["session", "wait", "--exit"], "observe_session")
         check_listener_ipc_stop(root, peer)
+        check_listener_reconnect(root, peer)
         assert not batch["missed"]
         assert any(event["kind"] == "exited" and event["session"] == id and
                    event["status"] == {"state": "exited", "code": 7} for event in batch["events"])

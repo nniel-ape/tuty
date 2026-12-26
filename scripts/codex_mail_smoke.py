@@ -226,6 +226,27 @@ stream_max_retries = 0
 
             assert thread_policy("Pair first letter AG42", "Astra") == "read-only"
             assert thread_policy("Native Astra reply AG42", "Sol") == "workspace-write"
+            def pair_pids():
+                return {s["id"]: s["pid"] for s in wire.request("list")["value"]
+                        if s["id"] in (sol, astra) and s["status"]["state"] == "running"}
+
+            pids = pair_pids()
+            assert len(pids) == 2, pids
+            agents = [app_server(id) for id in (sol, astra)]
+            wire.close()
+            wire = None
+            # AppProcess.terminate also ends the fixture's sessions.
+            subprocess.Popen.terminate(server)
+            server.wait(timeout=8)
+            server = AppProcess(control, env=environment, config=config, stdout=log, stderr=subprocess.STDOUT)
+            wire = Wire(control)
+            assert pair_pids() == pids and all(map(server_alive, agents))
+            for sender, recipient in [(sol, astra), (astra, sol)]:
+                body = f"After restart {recipient[:8]}"
+                assert cli("msg", "send", "--as", sender, "--peer", body)["queued"] == [recipient]
+                until(lambda: body in text(recipient), timeout=12)
+                screen = text(recipient)
+                assert "Broken pipe" not in screen and "Tuty mailbox listener exited" not in screen
             cli("session", "close", "--force", "--target", sol)
             print(json.dumps({"passed": True, "artifacts": str(root), "sessions": [a, b],
                               "pair": {"sol": sol, "astra": astra}}, indent=2))
