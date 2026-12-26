@@ -515,6 +515,10 @@ def main():
         until(lambda: switch_selected("tab", original_tab))
         release_control()
         mark("global-tab-alpha", "Alpha", session)
+        window.command("key cmd-[")
+        mark("back-beta", "Beta", second["session"]["id"])
+        window.command("key cmd-]")
+        mark("forward-alpha", "Alpha", session)
         assert workspace(a)["active_tab"] == original_tab
         assert workspace(a)["tabs"][0]["focus"] == surface
 

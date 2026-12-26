@@ -140,6 +140,8 @@ commands! {
     ToggleSplit => Columns2, "Toggle split visibility";
     NextWorkspace => ArrowDown, "Next workspace", "cmd-ctrl-down", "⌃⌘↓";
     PreviousWorkspace => ArrowUp, "Previous workspace", "cmd-ctrl-up", "⌃⌘↑";
+    GoBack => ArrowLeft,"Go back","cmd-[","⌘[";
+    GoForward => ArrowRight,"Go forward","cmd-]","⌘]";
     NextTab => ArrowRight, "Next tab", "cmd-shift-]", "⇧⌘]";
     PreviousTab => ArrowLeft, "Previous tab", "cmd-shift-[", "⇧⌘[";
     FocusLeft => ArrowLeft, "Focus left pane", "cmd-alt-left", "⌥⌘←";
@@ -255,6 +257,8 @@ pub(crate) fn menus(single_session: bool) -> Vec<Menu> {
                 ])),
             ]),
             Menu::new("Navigate").items([
+                Item::action("Back", GoBack),
+                Item::action("Forward", GoForward),
                 Item::action("Previous Workspace", PreviousWorkspace),
                 Item::action("Next Workspace", NextWorkspace),
                 Item::separator(),
@@ -404,6 +408,16 @@ impl WorkspaceView {
             return self
                 .presented_focus()
                 .is_some_and(|id| self.panes.contains_key(&id));
+        }
+        if matches!(command, GoBack | GoForward) {
+            return self
+                .layout
+                .as_ref()
+                .and_then(|l| {
+                    self.switch_history
+                        .destination(&l.tree, command == GoForward)
+                })
+                .is_some();
         }
         if command == EditExtensionBar {
             return true;
@@ -642,6 +656,16 @@ impl WorkspaceView {
                     }
                 }
                 self.restore_focus(window, cx);
+                return;
+            }
+            GoBack | GoForward => {
+                if let Some((index, surface)) = self.layout.as_ref().and_then(|l| {
+                    self.switch_history
+                        .destination(&l.tree, command == GoForward)
+                }) {
+                    self.switch_history.expect_visit(index);
+                    self.navigate(Request::Layout(LayoutAction::Focus { surface }), window, cx);
+                }
                 return;
             }
             QuickTerminal => return crate::quick::toggle(cx),

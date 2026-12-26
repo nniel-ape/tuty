@@ -426,6 +426,15 @@ impl WorkspaceView {
                 LayoutAction::ActivateTab { workspace, .. }
                 | LayoutAction::PromoteScratch { workspace, .. },
             ) => Some(*workspace),
+            Request::Layout(LayoutAction::Focus { surface }) => {
+                self.layout.as_ref().and_then(|l| {
+                    l.tree
+                        .workspaces
+                        .iter()
+                        .find(|w| w.tabs().any(|t| t.surfaces().any(|id| id == *surface)))
+                        .map(|w| w.id)
+                })
+            }
             Request::Launch(launch) => Some(launch.workspace),
             _ => None,
         };

@@ -8,15 +8,54 @@ use gpui_kit::{
     *,
 };
 use std::time::Duration;
-use tuty_protocol::{LayoutAction, Request, Tab, TabId, Tree, WorkspaceId};
+use tuty_protocol::{LayoutAction, Request, SurfaceId, Tab, TabId, Tree, WorkspaceId};
 
 #[derive(Default)]
 pub(super) struct History {
     workspaces: Vec<WorkspaceId>,
     tabs: Vec<TabId>,
+    visits: Vec<SurfaceId>,
+    position: usize,
+    pending: Option<usize>,
 }
 
 impl History {
+    pub(super) fn destination(&self, tree: &Tree, forward: bool) -> Option<(usize, SurfaceId)> {
+        let current = tree.active_workspace().and_then(|w| w.focused());
+        let valid = |i: &usize| {
+            Some(self.visits[*i]) != current
+                && tree.workspaces.iter().any(|w| {
+                    w.tabs()
+                        .any(|t| t.surfaces().any(|id| id == self.visits[*i]))
+                })
+        };
+        let index = if forward {
+            (self.position + 1..self.visits.len()).find(valid)
+        } else {
+            (0..self.position).rev().find(valid)
+        }?;
+        Some((index, self.visits[index]))
+    }
+    pub(super) fn expect_visit(&mut self, index: usize) {
+        self.pending = Some(index);
+    }
+    fn record(&mut self, id: SurfaceId) {
+        if self.visits.get(self.position) == Some(&id) {
+            return;
+        }
+        if let Some(i) = self.pending.take()
+            && self.visits.get(i) == Some(&id)
+        {
+            self.position = i;
+            return;
+        }
+        self.visits.truncate(self.position + 1);
+        self.visits.push(id);
+        if self.visits.len() > 200 {
+            self.visits.remove(0);
+        }
+        self.position = self.visits.len() - 1;
+    }
     pub(super) fn observe(&mut self, tree: &Tree) {
         self.workspaces.retain(|&id| tree.workspace(id).is_some());
         self.tabs.retain(|id| {
@@ -28,6 +67,7 @@ impl History {
             remember(&mut self.workspaces, workspace.id);
             if let Some(tab) = workspace.visible_tab() {
                 remember(&mut self.tabs, tab.id);
+                self.record(tab.focus);
             }
         }
     }
@@ -468,6 +508,21 @@ impl WorkspaceView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn visit_back_then_branch() {
+        let mut history = super::History::default();
+        let [a, b, c, d] = std::array::from_fn(|_| tuty_protocol::SurfaceId::new());
+        for id in [a, b, c, a] {
+            history.record(id);
+        }
+        history.expect_visit(2);
+        history.record(c);
+        assert_eq!(history.position, 2);
+        history.expect_visit(1);
+        history.record(b);
+        history.record(d);
+        assert_eq!(history.visits, [a, b, d]);
+    }
     use crate::{
         settings::Startup,
         workspace::{
