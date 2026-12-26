@@ -2,6 +2,32 @@ use super::*;
 use nix::poll::{PollFd, PollFlags, poll};
 use std::os::{fd::AsFd, unix::net::UnixListener};
 
+/// Cross the irreversible spawn boundary only after publishing uncertainty.
+/// A crash between spawn and PID publication must never look like cancellation.
+pub(super) fn spawn_child<T>(
+    path: &Path,
+    id: SessionId,
+    spawn: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mut record: Record = serde_json::from_reader(File::open(path)?)?;
+    anyhow::ensure!(
+        record.info.id == id && record.unstarted && record.info.pid == 0,
+        "invalid launch placeholder"
+    );
+    record.unstarted = false;
+    save(path, &record)?;
+    let result = if path.with_extension("discard").try_exists()? {
+        Err(anyhow::anyhow!("terminal launch cancelled"))
+    } else {
+        spawn()
+    };
+    if result.is_err() {
+        record.unstarted = true;
+        save(path, &record)?;
+    }
+    result
+}
+
 pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
     let Launch {
         create,
@@ -10,6 +36,10 @@ pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
         login_shell,
     } = read_message(std::io::stdin().lock())?;
     let id = target.session.context("missing terminal session ID")?;
+    anyhow::ensure!(
+        !record.with_extension("discard").try_exists()?,
+        "terminal launch cancelled"
+    );
     let listener = UnixListener::bind(endpoint).context("bind terminal session socket")?;
     struct Socket<'a>(&'a Path);
     impl Drop for Socket<'_> {
@@ -25,10 +55,12 @@ pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
         &control,
         target,
         login_shell,
+        record,
     )?);
     save(
         record,
         &Record {
+            unstarted: false,
             target,
             info: session.info(),
             revision: None,
@@ -53,6 +85,7 @@ pub fn run_daemon(endpoint: &Path, record: &Path) -> Result<()> {
             save(
                 record,
                 &Record {
+                    unstarted: false,
                     target,
                     info: session.info(),
                     revision,

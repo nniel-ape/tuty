@@ -86,6 +86,9 @@ enum Reply {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
+    // Only the original placeholder proves that no PTY child was started.
+    #[serde(default)]
+    unstarted: bool,
     target: EventTarget,
     info: SessionInfo,
     revision: Option<u64>,
@@ -199,9 +202,31 @@ impl Session {
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
-            let record = serde_json::from_reader(File::open(&path)?)?;
+            let Some(id) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<SessionId>().ok())
+            else {
+                continue;
+            };
+            if path != Self::record_in(&directory, id) {
+                continue;
+            }
+            // A rolled-back launch can leave a truncated placeholder. Preserve
+            // the bytes and fail closed for live or referenced sessions.
+            let record: Record = match serde_json::from_reader(File::open(&path)?) {
+                Err(error)
+                    if (error.is_syntax() || error.is_eof())
+                        && !protected.contains(&id)
+                        && !bound.contains(&id)
+                        && !Self::record_owned(&path)? =>
+                {
+                    continue;
+                }
+                result => result?,
+            };
+            anyhow::ensure!(record.info.id == id, "terminal session identity mismatch");
             let session = Self::from_record(control, path, record)?;
-            let id = session.id;
             if let Some(session) =
                 session.reconcile(protected.contains(&id), bound.contains(&id))?
             {
@@ -235,7 +260,7 @@ impl Session {
         let mut record = self.read_record()?;
         let owner_lost = matches!(record.info.status, Status::Running);
         if protected
-            || (owner_lost && bound && record.info.pid != 0 && !child_exited(&record.info))
+            || (owner_lost && bound && !record.unstarted && !child_exited(&record.info))
             || (!owner_lost && !self.discard_requested())
         {
             if owner_lost {
@@ -256,9 +281,13 @@ impl Session {
     }
 
     fn record_path(control: &Path, id: SessionId) -> Result<PathBuf> {
-        Ok(session_directory(control)?
+        Ok(Self::record_in(&session_directory(control)?, id))
+    }
+
+    fn record_in(directory: &Path, id: SessionId) -> PathBuf {
+        directory
             .join(id.to_string().replace('-', ""))
-            .with_extension("json"))
+            .with_extension("json")
     }
 
     /// Examine only the attempted launch. A failed spawn may not have written
@@ -276,7 +305,11 @@ impl Session {
     }
 
     pub fn is_owned(&self) -> Result<bool> {
-        let lock = match File::open(self.record.with_extension("lock")) {
+        Self::record_owned(&self.record)
+    }
+
+    fn record_owned(record: &Path) -> Result<bool> {
+        let lock = match File::open(record.with_extension("lock")) {
             Ok(lock) => lock,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error.into()),
@@ -316,6 +349,7 @@ impl Session {
         save(
             &record,
             &Record {
+                unstarted: true,
                 target,
                 info: initial.clone(),
                 revision: None,
@@ -492,8 +526,9 @@ impl Session {
     /// absence is confirmed even when another shell replaces it in the layout.
     pub fn needs_exit_tracking(&self) -> bool {
         let info = self.info();
-        // An abandoned PID-zero launch record has no child identity to track.
-        info.pid != 0 && matches!(info.status, Status::Failed { .. }) && !child_exited(&info)
+        matches!(info.status, Status::Failed { .. })
+            && !child_exited(&info)
+            && !(info.pid == 0 && self.read_record().is_ok_and(|record| record.unstarted))
     }
 
     /// Keep a lost binding visible on Undo if its child might still exist.
@@ -524,11 +559,16 @@ impl Session {
         {
             return false;
         }
-        let info = self
-            .read_record()
-            .map(|record| record.info)
-            .unwrap_or_else(|_| self.info());
-        child_exited(&info)
+        // An inherited lock can outlive a timed-out launch. Only trust the
+        // placeholder after that lock has been released and the record reread.
+        let unowned = matches!(self.record.with_extension("lock").try_exists(), Ok(true))
+            && matches!(self.is_owned(), Ok(false));
+        match self.read_record() {
+            Ok(record) => {
+                child_exited(&record.info) || (unowned && record.info.pid == 0 && record.unstarted)
+            }
+            Err(_) => child_exited(&self.info()),
+        }
     }
 
     /// Request termination and report whether it has already been confirmed.
@@ -767,4 +807,72 @@ fn screen_text(screen: &Screen, start: usize, end: usize) -> String {
         }
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_pid_close_requires_an_unstarted_record_and_released_owner() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let control = directory.path().join("control.sock");
+        let id = SessionId::new();
+        let path = Session::record_path(&control, id)?;
+        let lock = File::create(path.with_extension("lock"))?;
+        FileExt::try_lock_exclusive(&lock)?;
+        let initial = Record {
+            unstarted: true,
+            target: EventTarget {
+                session: Some(id),
+                ..Default::default()
+            },
+            info: SessionInfo {
+                id,
+                pid: 0,
+                cwd: directory.path().into(),
+                title: String::new(),
+                status: Status::Running,
+            },
+            revision: None,
+        };
+        save(&path, &initial)?;
+        let session = Session::from_record(&control, path.clone(), initial)?;
+        save(&path.with_extension("discard"), &())?;
+        assert!(!session.discard_complete());
+        assert!(daemon::spawn_child::<()>(&path, id, || panic!("cancelled launch")).is_err());
+        drop(lock);
+        assert!(session.discard_complete());
+        fs::remove_file(path.with_extension("discard"))?;
+        assert!(daemon::spawn_child::<()>(&path, id, || anyhow::bail!("exec failed")).is_err());
+        assert!(session.read_record()?.unstarted);
+
+        // Simulate owner loss after spawn, before publishing a PID.
+        daemon::spawn_child(&path, id, || Ok(()))?;
+        let lost = Session::recover_launch(&control, id)?.expect("retain uncertain child");
+        assert!(lost.needs_exit_tracking());
+        assert_eq!(lost.discard(), Ok(false));
+        let recovered = Session::discover(&control, &[id], &[])?;
+        assert_eq!(recovered.len(), 1);
+        assert!(!recovered[0].discard_complete());
+        Ok(())
+    }
+
+    #[test]
+    fn only_unreferenced_unowned_truncated_records_are_skipped() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let control = directory.path().join("control.sock");
+        let id = SessionId::new();
+        let path = Session::record_path(&control, id)?;
+        fs::write(&path, "{")?;
+        let lock = File::create(path.with_extension("lock"))?;
+        FileExt::try_lock_exclusive(&lock)?;
+        assert!(Session::discover(&control, &[], &[]).is_err());
+        drop(lock);
+        assert!(Session::discover(&control, &[id], &[]).is_err());
+        assert!(Session::discover(&control, &[], &[id]).is_err());
+        assert!(Session::discover(&control, &[], &[])?.is_empty());
+        assert_eq!(fs::read_to_string(path)?, "{");
+        Ok(())
+    }
 }

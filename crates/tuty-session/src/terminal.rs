@@ -59,12 +59,14 @@ impl Session {
         socket: &Path,
         mut target: EventTarget,
         login_shell: bool,
+        record: &Path,
     ) -> Result<Self> {
         anyhow::ensure!(create.size.is_valid(), "invalid terminal dimensions");
         anyhow::ensure!(create.cwd.is_dir(), "working directory does not exist");
         target.session = Some(id);
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let mut process = pty::Process::spawn(&create, socket, target, login_shell, &token)?;
+        let mut process =
+            pty::Process::spawn(&create, socket, target, login_shell, &token, record)?;
         let pid = process.pid;
         let state = Arc::new(Mutex::new(State {
             terminal: Terminal::new(create.size),

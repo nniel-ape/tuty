@@ -138,6 +138,7 @@ impl Process {
         target: EventTarget,
         login_shell: bool,
         token: &str,
+        record: &Path,
     ) -> Result<Self> {
         let pair = portable_pty::native_pty_system().openpty(size(&create.size))?;
         let raw = pair
@@ -172,10 +173,8 @@ impl Process {
         command.env("COLORTERM", "truecolor");
         command.env("TERM_PROGRAM", "tuty");
         command.env("TUTY_SOCKET", socket.as_os_str());
-        command.env(
-            "TUTY_SESSION_ID",
-            target.session.expect("live session has an ID").to_string(),
-        );
+        let id = target.session.expect("live session has an ID");
+        command.env("TUTY_SESSION_ID", id.to_string());
         command.env_remove("TUTY_WORKSPACE_ID");
         command.env_remove("TUTY_SURFACE_ID");
         if let Some(workspace) = target.workspace {
@@ -184,10 +183,9 @@ impl Process {
         if let Some(surface) = target.surface {
             command.env("TUTY_SURFACE_ID", surface.to_string());
         }
-        let child = pair
-            .slave
-            .spawn_command(command)
-            .context("spawn PTY child")?;
+        let child = crate::daemon::spawn_child(record, id, || {
+            pair.slave.spawn_command(command).context("spawn PTY child")
+        })?;
         let pid = child.process_id().context("child has no PID")?;
         drop(pair.slave);
         Ok(Self {

@@ -89,11 +89,11 @@ exec '{BIN}/tuty-session' "$@"
         cli(*new, "--", "/bin/sh", error=True)
         assert not cli("tree")["surfaces"] and not sessions()
         damage.unlink()
-        for path in bad.parent.glob("*.json"):
-            if path != bad:
-                assert path.read_text() == "{"
-                path.unlink()
-        print("Missing executable and corrupt launch record rolled back cleanly.", flush=True)
+        damaged, = [path for path in bad.parent.glob("*.json") if path != bad]
+        restart_service()
+        assert not cli("tree")["surfaces"] and not sessions()
+        assert damaged.read_text() == "{"
+        print("Missing executable and corrupt launch rolled back across restart.", flush=True)
         assert bad.read_text() == "{"
         delay.touch()
         cli(*new, "--", "/bin/sh", error=True)
@@ -117,7 +117,6 @@ exec '{BIN}/tuty-session' "$@"
         assert exited["kind"] == "exited" and info(target)["status"] == {"state": "exited", "code": 7}
         cli("msg", "send", "--to", target, "After exit", error=True)
         assert bad.read_text() == "{" and len(sessions()) == 1
-        bad.unlink()
         print("Headless late startup, PID, metadata, delivery and exit passed with corrupt sibling.", flush=True)
 
         delay.touch()
@@ -129,7 +128,42 @@ exec '{BIN}/tuty-session' "$@"
         until(lambda: events(failed))
         assert [e["kind"] for e in events(failed)] == ["exited"]
         fail.unlink()
-        print("Failed delayed exec emitted no start.", flush=True)
+        closed = cli("session", "close", "--target", failed, "--force")
+        assert closed["closed"] == [failed] and not closed["pending"]
+        until(lambda: failed not in pending())
+        restart_service()
+        assert {s["id"] for s in sessions()} == {target} and not pending()
+        print("Failed delayed exec emitted no start and closed across restart.", flush=True)
+
+        marker = root / "unexpected-launch"
+        delay.touch()
+        cli(*new, "--", "/usr/bin/touch", str(marker), error=True)
+        held, = [s["id"] for s in sessions() if s["id"] != target]
+        assert info(held)["pid"] == 0
+        cli("session", "close", "--target", held, "--force", error=True)
+        assert held in pending()
+        restart_service()
+        assert held in pending() and all(s.get("session") != held for s in cli("tree")["surfaces"])
+        delay.unlink()
+        until(lambda: held not in pending())
+        held_record = json.loads((bad.parent / (held.replace("-", "") + ".json")).read_text())
+        assert held_record["unstarted"] and held_record["info"]["pid"] == 0
+        assert not marker.exists() and not any(e["kind"] == "started" for e in events(held))
+        restart_service()
+        assert {s["id"] for s in sessions()} == {target} and not pending()
+        assert not list(bad.parent.glob(held.replace("-", "") + ".*"))
+        assert not marker.exists() and damaged.read_text() == bad.read_text() == "{"
+        print("Held launch cancelled before exec across restart.", flush=True)
+
+        # Leave one failed, unclosed placeholder bound during the next restart.
+        delay.touch()
+        fail.touch()
+        cli(*new, "--", "/bin/sh", error=True)
+        stale, = [s["id"] for s in sessions() if s["id"] != target]
+        delay.unlink()
+        until(lambda: info(stale)["status"]["state"] == "failed")
+        assert info(stale)["pid"] == 0
+        fail.unlink()
 
         # A timed-out New Tab must report the uncertain launch truthfully.
         # Restart during that launch. Only the owned placeholder should survive.
@@ -146,10 +180,11 @@ exec '{BIN}/tuty-session' "$@"
                 raise AssertionError("unconfirmed New Tab claimed success")
         finally:
             wire.close()
-        delayed, = [s["id"] for s in sessions() if s["id"] not in (target, failed)]
+        delayed, = [s["id"] for s in sessions() if s["id"] not in (target, stale)]
         assert info(delayed)["pid"] == 0 and not events(delayed)
         restart_service()
         assert {s["id"] for s in sessions()} == {target, delayed}
+        assert not list(bad.parent.glob(stale.replace("-", "") + ".*"))
         assert info(delayed)["pid"] == 0 and not events(delayed)
         delay.unlink()
         until(lambda: events(delayed))
