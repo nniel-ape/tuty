@@ -8,6 +8,8 @@ The running Tuty application owns workspaces, control events and hooks. CLI comm
 
 A launch prints the session ID. Add `--json` to include the surface ID and launch metadata. Use `tuty tree --json` to find workspace, tab and surface IDs and the session bound to each surface.
 
+A new child can run `tuty session current` with its inherited session ID or send mail immediately. The service waits up to four seconds for that session to register and confirm its PID. If confirmation is still pending, the request returns `SessionUnavailable`. Other clients can still read the previous layout. If startup cannot be confirmed, check `tuty session list --json` before retrying. A helper that still owns its session remains listed, including standalone sessions without a surface. A retained binding emits the usual layout and selection changes even if the caller received a timeout. The `started` event waits for a confirmed PID.
+
 ```sh
 workspace=$(tuty workspace create "$PWD")
 tuty workspace rename "$workspace" "Product"

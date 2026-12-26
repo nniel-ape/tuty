@@ -83,6 +83,215 @@ async fn serve<T: Send + 'static>(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_helpers_keep_the_launch_error_and_publish_each_transition_once() {
+    let runtime = support::Runtime::new();
+    let socket = runtime.path().join("control.sock");
+    std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let helper = runtime.path().join("helper");
+    let release = runtime.path().join("release");
+    std::fs::write(
+        &helper,
+        format!(
+            r#"#!/bin/sh
+for i in $(seq 1 200); do
+    if test -f '{}'; then exec '{}' "$@"; fi
+    sleep 0.05
+done
+exit 1
+"#,
+            release.display(),
+            env!("CARGO_BIN_EXE_tuty-session")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut service = support::service(&socket);
+    service.set_session_executable(helper);
+    let (shutdown, done) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(service.run(async {
+        let _ = done.await;
+    }));
+    let result = tokio::task::spawn_blocking(move || check_late_helpers(&socket, &release)).await;
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    result.unwrap();
+}
+
+fn check_late_helpers(socket: &Path, release: &Path) {
+    use tuty_protocol::{Create, EventKind, EventTarget};
+    let root = socket.parent().unwrap();
+    let mut client = Client::connect(socket).unwrap();
+    let workspace = workspace(&mut client, root);
+    action(
+        &mut client,
+        LayoutAction::SetWorkspaceCollapsed {
+            workspace,
+            collapsed: true,
+        },
+    );
+    let Response::EventBatch(before) = client.request(Request::Events { after: None }).unwrap()
+    else {
+        panic!()
+    };
+    let request = |request| {
+        let error = Client::connect(socket)
+            .unwrap()
+            .request(request)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("startup could not be confirmed"),
+            "{error}"
+        );
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            request(Request::Create(Create {
+                cwd: root.into(),
+                program: Some("/bin/sh".into()),
+                args: vec![],
+                size: Default::default(),
+            }))
+        });
+        request(Request::NewTerminalTab { workspace });
+    });
+
+    let layout = tree(&mut client);
+    assert_eq!(
+        layout.tree.workspace(workspace).unwrap().collapsed,
+        Some(true)
+    );
+    let tab = layout
+        .tree
+        .active_workspace()
+        .unwrap()
+        .visible_tab()
+        .unwrap();
+    let bound = live_surface(&layout, tab.focus);
+    let Response::Sessions(sessions) = client.request(Request::List).unwrap() else {
+        panic!()
+    };
+    assert_eq!(sessions.len(), 2);
+    assert!(
+        sessions
+            .iter()
+            .all(|s| s.pid == 0 && s.status == Status::Running)
+    );
+    let standalone = sessions.iter().find(|s| s.id != bound).unwrap().id;
+    let target = EventTarget {
+        session: Some(bound),
+        workspace: Some(workspace),
+        surface: Some(tab.focus),
+    };
+    let events = |client: &mut Client| {
+        let Response::EventBatch(batch) = client
+            .request(Request::Events {
+                after: Some(before.cursor),
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        batch.events
+    };
+    let published = events(&mut client);
+    assert_eq!(published.len(), 2, "{published:?}");
+    assert!(published.iter().all(|e| e.target == target));
+    assert!(
+        matches!(published[0].kind, EventKind::Layout { revision } if revision == layout.tree.revision)
+    );
+    assert!(
+        matches!(published[1].kind, EventKind::SessionSelected { tab: Some(id) } if id == tab.id)
+    );
+
+    // Send the first child requests while both late helpers are still gated.
+    // Using the sender itself as recipient isolates its readiness from the other helper.
+    let mut caller = Client::connect(socket).unwrap();
+    let mut sender = Client::connect(socket).unwrap();
+    let (done, completion) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let current = scope.spawn(|| {
+            let response = caller.request(Request::CurrentSession {
+                session: Some(bound),
+                thread: None,
+            });
+            done.send(()).unwrap();
+            response
+        });
+        let send = scope.spawn(|| {
+            let response = sender.request(Request::SendMessage {
+                from: Some(standalone),
+                target: tuty_protocol::MessageTarget::Sessions {
+                    ids: vec![standalone],
+                },
+                body: "ready".into(),
+            });
+            done.send(()).unwrap();
+            response
+        });
+        let early = completion.recv_timeout(Duration::from_millis(100));
+        assert_eq!(tree(&mut client).tree.revision, layout.tree.revision);
+        std::fs::write(release, "").unwrap();
+        assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        let Response::CurrentSession {
+            session_id,
+            surface_id,
+            ..
+        } = current.join().unwrap().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((session_id, surface_id), (bound, Some(tab.focus)));
+        let Response::MessageDelivery(delivery) = send.join().unwrap().unwrap() else {
+            panic!()
+        };
+        assert_eq!(delivery.queued, [standalone]);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let batch = events(&mut client);
+        let starts: Vec<_> = batch
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::Started { .. }))
+            .collect();
+        if starts.len() >= 2 {
+            let Response::Sessions(live) = client.request(Request::List).unwrap() else {
+                panic!()
+            };
+            assert_eq!(starts.len(), 2);
+            for id in [bound, standalone] {
+                let info = live.iter().find(|s| s.id == id).unwrap();
+                assert_ne!(info.pid, 0);
+                let expected = if id == bound {
+                    target
+                } else {
+                    EventTarget {
+                        session: Some(id),
+                        ..Default::default()
+                    }
+                };
+                assert!(starts.iter().any(|e| e.target == expected
+                    && matches!(e.kind, EventKind::Started { pid } if pid == info.pid)));
+            }
+            assert_eq!(
+                batch
+                    .iter()
+                    .filter(|e| matches!(
+                        e.kind,
+                        EventKind::Layout { .. }
+                            | EventKind::SessionSelected { .. }
+                            | EventKind::PaneFocused { .. }
+                    ))
+                    .count(),
+                2
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "{batch:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_terminal_tab_expands_only_its_destination_after_success() {
     let runtime = support::Runtime::new();
     let socket = runtime.path().join("control.sock");

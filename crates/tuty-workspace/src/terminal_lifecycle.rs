@@ -5,12 +5,13 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tuty_protocol::{EventKind, SessionId, Status};
 use tuty_session::Session;
 
 #[derive(Default)]
 pub(super) struct Lifecycle {
+    launching: HashMap<SessionId, watch::Sender<()>>,
     running: HashSet<SessionId>,
     observing: HashSet<SessionId>,
     awaiting_pid: HashSet<SessionId>,
@@ -18,6 +19,14 @@ pub(super) struct Lifecycle {
 }
 
 impl Lifecycle {
+    pub(super) fn begin_launch(&mut self, id: SessionId) {
+        self.launching.insert(id, watch::channel(()).0);
+    }
+
+    pub(super) fn finish_launch(&mut self, id: SessionId) {
+        self.launching.remove(&id);
+    }
+
     pub(super) fn from_discovered(sessions: &HashMap<SessionId, Arc<Session>>) -> Self {
         let mut lifecycle = Self::default();
         for (&id, session) in sessions {
@@ -60,6 +69,18 @@ pub(super) fn refresh(registry: &Shared, store: &Arc<Mutex<Store>>) {
 }
 
 impl Registry {
+    pub(super) fn launch_waiter(&self, id: SessionId) -> Option<watch::Receiver<()>> {
+        if let Some(launch) = self.lifecycle.launching.get(&id) {
+            return Some(launch.subscribe());
+        }
+        // A timed-out helper may have started its child before the
+        // metadata watcher picked up the first confirmed PID.
+        self.lifecycle
+            .awaiting_pid
+            .contains(&id)
+            .then(|| self.changes.subscribe())
+    }
+
     pub(super) fn register(&mut self, session: Arc<Session>) {
         self.lifecycle.running.insert(session.id);
         let pid = session.info().pid;

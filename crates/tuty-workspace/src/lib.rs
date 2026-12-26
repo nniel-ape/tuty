@@ -258,6 +258,64 @@ fn event_target(layout: &Model, session: &Session) -> EventTarget {
 }
 
 type Shared = Arc<Mutex<Registry>>;
+
+// A child can call back over IPC before its helper answers the first info request.
+// Closing the per-ID channel releases every waiter after publication or rollback.
+struct PendingLaunch<'a> {
+    registry: &'a Shared,
+    id: SessionId,
+}
+
+impl<'a> PendingLaunch<'a> {
+    fn new(registry: &'a Shared, id: SessionId) -> Self {
+        registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lifecycle
+            .begin_launch(id);
+        Self { registry, id }
+    }
+
+    fn spawn(
+        &self,
+        create: Create,
+        target: EventTarget,
+        login_shell: bool,
+    ) -> Result<(Arc<Session>, Option<Failure>), Failure> {
+        let (socket, executable) = {
+            let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            (registry.socket.clone(), registry.session_executable.clone())
+        };
+        match Session::spawn(
+            self.id,
+            create,
+            &socket,
+            target,
+            executable.as_deref(),
+            login_shell,
+        ) {
+            Ok(session) => Ok((Arc::new(session), None)),
+            Err(error) => match Session::recover_launch(&socket, self.id) {
+                Ok(Some(session)) => Ok((Arc::new(session), Some(invalid(error)))),
+                Ok(None) => Err(invalid(error)),
+                Err(recovery) => Err(internal(format!(
+                    "{error}. Cannot recover launch: {recovery}"
+                ))),
+            },
+        }
+    }
+}
+
+impl Drop for PendingLaunch<'_> {
+    fn drop(&mut self) {
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lifecycle
+            .finish_launch(self.id);
+    }
+}
+
 #[derive(Clone)]
 struct Workspaces {
     store: Arc<Mutex<Store>>,
@@ -1286,10 +1344,6 @@ impl Connection {
                 surface: Some(surface),
                 session: None,
             };
-            let (socket, executable) = {
-                let registry = registry.lock().unwrap_or_else(|e| e.into_inner());
-                (registry.socket.clone(), registry.session_executable.clone())
-            };
             let id = SessionId::new();
             let previous = store.model.clone();
             next.bind(surface, id, create.cwd.clone())
@@ -1298,39 +1352,20 @@ impl Connection {
             // Keep the previous tree visible until the owner can be registered.
             let next = store.persist(next).map_err(internal)?;
             drop(store);
-            let session = match Session::spawn(
-                id,
-                create,
-                &socket,
-                target,
-                executable.as_deref(),
-                login_shell,
-            ) {
-                Ok(session) => Arc::new(session),
+            let pending = PendingLaunch::new(&registry, id);
+            let result = pending.spawn(create, target, login_shell);
+            let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
+            // Rollback must advance past the revision already on disk.
+            store.model = next;
+            let (session, launch_error) = match result {
+                Ok(owner) => owner,
                 Err(error) => {
-                    let recovered = Session::recover_launch(&socket, id);
-                    let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
-                    // Rollback must advance past the revision already on disk.
-                    store.model = next;
-                    if let Ok(Some(session)) = recovered {
-                        registry
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .register(Arc::new(session));
-                    } else {
-                        store.commit(previous).map_err(internal)?;
-                        if let Err(recovery) = recovered {
-                            return Err(internal(format!(
-                                "{error}. Cannot recover launch: {recovery}"
-                            )));
-                        }
-                    }
-                    return Err(invalid(error));
+                    store.commit(previous).map_err(internal)?;
+                    return Err(error);
                 }
             };
-            let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
-            store.model = next;
             let disclosure = expand
+                .filter(|_| launch_error.is_none())
                 .map(|workspace| store.expand_workspace(workspace))
                 .transpose();
             let info = session.info();
@@ -1343,6 +1378,9 @@ impl Connection {
             );
             registry.register(session);
             registry.publish_selection(previous_selection, store.model.selection());
+            if let Some(error) = launch_error {
+                return Err(error);
+            }
             disclosure.map_err(internal)?;
             Ok(Response::Launched(LaunchInfo {
                 surface,
@@ -1351,6 +1389,27 @@ impl Connection {
         })
         .await
         .map_err(internal)?
+    }
+
+    async fn wait_for_launch(&self, id: SessionId) -> Result<(), Failure> {
+        // Leave time for the response within the client's five-second read deadline.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let mut pending = {
+                let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(waiter) = registry.launch_waiter(id) else {
+                    return Ok(());
+                };
+                waiter
+            };
+            // Closing the launch channel and a metadata update both require a recheck.
+            if tokio::time::timeout_at(deadline, pending.changed())
+                .await
+                .is_err()
+            {
+                return Err(operation_error(ErrorCode::SessionUnavailable));
+            }
+        }
     }
 
     async fn dispatch(&mut self, request: Request) -> Response {
@@ -1376,29 +1435,17 @@ impl Connection {
                 }
                 Request::Create(create) => {
                     validate_create(&create)?;
-                    let (socket, executable) = {
-                        let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-                        (registry.socket.clone(), registry.session_executable.clone())
-                    };
-                    let session = tokio::task::spawn_blocking(move || {
-                        Session::spawn(
-                            SessionId::new(),
-                            create,
-                            &socket,
-                            EventTarget::default(),
-                            executable.as_deref(),
-                            false,
-                        )
-                    })
-                    .await
-                    .map_err(internal)?
-                    .map_err(invalid)?;
-                    let info = session.info();
-                    self.registry
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .register(Arc::new(session));
-                    Response::Created(info)
+                    let registry = self.registry.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let pending = PendingLaunch::new(&registry, SessionId::new());
+                        let (session, launch_error) = pending.spawn(create, EventTarget::default(), false)?;
+                        let info = session.info();
+                        registry.lock().unwrap_or_else(|e| e.into_inner()).register(session);
+                        if let Some(error) = launch_error {
+                            return Err(error);
+                        }
+                        Ok(Response::Created(info))
+                    }).await.map_err(internal)??
                 }
                 Request::Attach { id } => {
                     let session = self.session(id, false)?;
@@ -1655,16 +1702,14 @@ impl Connection {
                 }
                 Request::PasteText { id, text } => {
                     let text = automation::paste_text(text)?;
-                    self.session(id, false)?
-                        .input(tuty_protocol::Input::Paste(text))
-                        .map_err(operation_error)?;
+                    let session = self.session(id, false)?;
+                    helper_call(move || session.input(tuty_protocol::Input::Paste(text))).await?;
                     Response::Ok
                 }
-                Request::SessionText { id, scroll_offset } => Response::Text(
-                    self.session(id, false)?
-                        .text(scroll_offset)
-                        .map_err(operation_error)?,
-                ),
+                Request::SessionText { id, scroll_offset } => {
+                    let session = self.session(id, false)?;
+                    Response::Text(helper_call(move || session.text(scroll_offset)).await?)
+                }
                 Request::SessionBuffer { id, lines } => {
                     let session = self.session(id, false)?;
                     Response::Text(tokio::task::spawn_blocking(move || session.buffer_text(lines))
@@ -1711,6 +1756,9 @@ impl Connection {
                     }).await.map_err(internal)??
                 }
                 Request::CurrentSession { thread, session } => {
+                    if let Some(id) = session {
+                        self.wait_for_launch(id).await?;
+                    }
                     let store = self.workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
                     let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                     registry.current_session(&store.model, thread, session)?
@@ -1755,6 +1803,9 @@ impl Connection {
                     }
                     if matches!(&target, MessageTarget::Sessions { ids } if ids.is_empty() || ids.len() > 256) {
                         return Err(invalid("provide 1 to 256 recipient IDs"));
+                    }
+                    if let Some(id) = from {
+                        self.wait_for_launch(id).await?;
                     }
                     let store = self.workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
                     let layout = store.model.projection(None).expect("unconditional projection");

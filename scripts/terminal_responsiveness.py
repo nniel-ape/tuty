@@ -1,7 +1,7 @@
 """Measure public IPC in ms with 50 active PTYs and five retained viewports.
 
 Run after a workspace build. Use --bin target/release for optimized timings.
-Two runtime workers expose starvation from one Screen and one SessionInput.
+Two runtime workers expose starvation from concurrent reads and writes to a paused helper.
 Quick Terminal timing includes CLI startup, Tree, input delivery and shell execution.
 """
 import argparse
@@ -14,6 +14,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import uuid
 
 import smoke
 
@@ -30,7 +31,7 @@ def run(root, stack, check):
     wrapper.write_text("""#!/bin/sh
 echo $$ > "$2.pid"
 if [ -f "$HOME/delay" ]; then
-    touch "$HOME/starting"
+    echo "$2" > "$HOME/starting"
     sleep 0.4
 fi
 exec "$HELPER" "$@"
@@ -99,9 +100,22 @@ exec "$HELPER" "$@"
 
     (root / "delay").touch()
     starting = pool.submit(launch)
-    smoke.until((root / "starting").exists)
+    # Exercise callbacks from a child while its identity is still private to the helper.
+    marker = root / "starting"
+    record = smoke.until(lambda: marker.read_text().strip() if marker.exists() else None)
+    pending = str(uuid.UUID(Path(record).stem))
+    caller = dict(env, TUTY_SOCKET=str(path), TUTY_SESSION_ID=pending)
+
+    def cli(*args):
+        return json.loads(subprocess.check_output([smoke.BIN / "tuty", "--json", *args],
+                                                  env=caller, timeout=5))
+
+    current = pool.submit(cli, "session", "current")
+    message = pool.submit(cli, "msg", "send", "--to", fg, "starting")
     result["launch"] = probe(starting, 54)
-    starting.result()
+    launched = starting.result()
+    assert current.result()["surface_id"] == launched["surface"]
+    assert message.result()["queued"] == [fg]
 
     pid = int((root / "sessions" / (sid.replace("-", "") + ".json.pid")).read_text())
     parent = subprocess.check_output(["/bin/ps", "-o", "ppid=", "-p", str(paused["session"]["pid"])])
@@ -111,24 +125,34 @@ exec "$HELPER" "$@"
         closing_tab = pool.submit(control.request, "close_terminals", dict(target=target, confirmed=False))
         result["close"] = probe(closing_tab, 55)
         assert closing_tab.result()["result"] == "confirm_close"
-        screen = pool.submit(slow.request, "screen", dict(id=sid, revision=None, scroll_offset=0))
-        sending = pool.submit(sender.request, "session_input", dict(id=sid, input={"Text": "x"}))
-
-        def resume_helper():
-            time.sleep(.35)
-            os.kill(pid, signal.SIGCONT)
-
-        resume = pool.submit(resume_helper)
-        result["screen_input"] = probe(screen, 55)
-        resume.result()
     finally:
         os.kill(pid, signal.SIGCONT)
-    screen.result()
-    try:
-        sending.result()
-    except AssertionError as error:
-        if "session_unavailable" not in str(error):
-            raise
+
+    def resume_helper():
+        time.sleep(.35)
+        os.kill(pid, signal.SIGCONT)
+
+    for label, read, write in (
+        ("screen_input", ("screen", dict(id=sid, revision=None, scroll_offset=0)),
+         ("session_input", dict(id=sid, input={"Text": "x"}))),
+        ("text_paste", ("session_text", dict(id=sid, scroll_offset=0)),
+         ("paste_text", dict(id=sid, text="x"))),
+    ):
+        os.kill(pid, signal.SIGSTOP)
+        try:
+            reading = pool.submit(slow.request, *read)
+            sending = pool.submit(sender.request, *write)
+            resume = pool.submit(resume_helper)
+            result[label] = probe(reading, 55)
+            resume.result()
+        finally:
+            os.kill(pid, signal.SIGCONT)
+        reading.result()
+        try:
+            sending.result()
+        except AssertionError as error:
+            if "session_unavailable" not in str(error):
+                raise
     os.kill(pid, signal.SIGSTOP)
     try:
         discarding = pool.submit(control.request, "close_terminals", dict(target=target, confirmed=True))
