@@ -73,6 +73,46 @@ fn text(screen: &tuty_protocol::Screen) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_find_returns_the_selected_history_viewport() {
+    with_terminals(|path, terminals| {
+        let mut client = Client::connect(path).unwrap();
+        let id = create(
+            &mut client,
+            "/bin/sh",
+            &[
+                "-c",
+                "echo first-needle; seq 100; echo second-needle; seq 100; echo READY; read line",
+            ],
+        )
+        .id;
+        client.request(Request::Attach { id }).unwrap();
+        wait_screen(&mut client, id, |s| text(s).contains("READY"));
+        for (index, line) in [(0, "first-needle"), (1, "second-needle")] {
+            let hits = terminals
+                .find(
+                    id,
+                    tuty_session::Find {
+                        text: "needle".into(),
+                        sensitive: false,
+                        index,
+                    },
+                )
+                .unwrap();
+            assert_eq!((hits.index, hits.count), (index, 2));
+            let screen = hits.viewport.unwrap();
+            assert_eq!(screen.revision, hits.revision);
+            assert_eq!(screen.scroll_offset, hits.offset);
+            let &(start, end, _) = hits.spans.iter().find(|span| span.2).unwrap();
+            let row = start / usize::from(screen.size.columns);
+            assert!(text(&screen)[row * usize::from(screen.size.columns)..].starts_with(line));
+            assert_eq!(&text(&screen)[start..=end], "needle");
+        }
+        client.request(Request::Terminate { id }).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resize_rejects_one_column_and_transfers_the_largest_screen() {
     with_server(|path| {
         let mut client = Client::connect(path).unwrap();

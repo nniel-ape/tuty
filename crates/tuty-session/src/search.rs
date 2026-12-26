@@ -8,6 +8,8 @@ pub struct Find {
 }
 #[derive(Default, Serialize, Deserialize)]
 pub struct Matches {
+    /// Exact viewport for a history hit. Live output can move it before a scroll round trip.
+    pub viewport: Option<Box<Screen>>,
     pub revision: u64,
     pub count: usize,
     pub index: usize,
@@ -46,7 +48,17 @@ pub(super) fn find(session: &terminal::Session, query: Find) -> Result<Matches, 
             wrap,
         );
     }
-    Ok(scan.finish(query.index, revision, (-first) as usize, rows, width))
+    let mut hits = scan.finish(query.index, revision, (-first) as usize, rows, width);
+    if hits.offset != 0 {
+        let state = session.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.terminal.revision() != revision {
+            return Err(ErrorCode::StaleScreen);
+        }
+        hits.viewport = Some(Box::new(
+            state.terminal.screen(hits.offset, state.status.clone()),
+        ));
+    }
+    Ok(hits)
 }
 
 #[derive(Default)]
@@ -118,6 +130,7 @@ impl Scan {
             .take(65536)
             .collect();
         Matches {
+            viewport: None,
             revision,
             count,
             index,

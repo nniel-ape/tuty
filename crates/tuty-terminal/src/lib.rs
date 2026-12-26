@@ -444,10 +444,24 @@ impl Terminal {
     /// Copy a row with its UTF-8 byte to display column mapping, including combining marks.
     pub fn search_row(&self, row: i32) -> (String, Vec<usize>, bool) {
         let last = usize::from(self.size.columns) - 1;
-        let mut text = String::new();
-        let mut columns = Vec::new();
-        for col in 0..=last {
-            let cell = &self.term.grid()[Line(row)][Column(col)];
+        let wrap = self.row_wraps(Line(row), last);
+        let line = &self.term.grid()[Line(row)];
+        // Log lines are often much shorter than the PTY. Skip padding
+        // before building a byte-to-column map, preserving wrapped spaces.
+        let mut end = last + 1;
+        if !wrap {
+            while end > 0 {
+                let cell = &line[Column(end - 1)];
+                if cell.c != ' ' || cell.zerowidth().is_some() {
+                    break;
+                }
+                end -= 1;
+            }
+        }
+        let mut text = String::with_capacity(end);
+        let mut columns = Vec::with_capacity(end);
+        for col in 0..end {
+            let cell = &line[Column(col)];
             if cell
                 .flags
                 .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
@@ -460,7 +474,6 @@ impl Terminal {
             }
             columns.resize(text.len(), col);
         }
-        let wrap = self.row_wraps(Line(row), last);
         if !wrap {
             text.truncate(text.trim_end().len());
             columns.truncate(text.len());
@@ -620,6 +633,25 @@ mod tests {
         t.clear_output();
         assert_eq!(before, t.visible_text(0));
     }
+    #[test]
+    fn search_keeps_wrapped_spaces_and_mapped_combining_marks() {
+        let mut terminal = Terminal::new(Size {
+            columns: 8,
+            rows: 3,
+            ..Size::default()
+        });
+        terminal.advance("log     界 \u{301}".as_bytes());
+        assert_eq!(
+            terminal.search_row(0),
+            ("log     ".into(), (0..8).collect(), true)
+        );
+        assert_eq!(
+            terminal.search_row(1),
+            ("界 \u{301}".into(), vec![0, 0, 0, 2, 2, 2], false)
+        );
+        assert_eq!(terminal.search_row(2), (String::new(), vec![], false));
+    }
+
     #[test]
     fn buffer_text_reads_wrapped_history_and_excludes_inactive_alternate_buffer() {
         let mut terminal = Terminal::new(Size {

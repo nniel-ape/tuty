@@ -9,6 +9,9 @@ pub(super) struct Panel {
     index: usize,
     pub(super) hits: Option<tuty_session::Matches>,
     task: Option<Task<()>>,
+    scanning: bool,
+    pending: Option<Duration>,
+    pub(super) viewport: Option<Arc<Screen>>,
     error: bool,
     _observe: Subscription,
 }
@@ -29,7 +32,7 @@ impl TerminalView {
                 if panel.query != query {
                     panel.query = query;
                     panel.index = 0;
-                    view.search(cx);
+                    view.edit_search(cx);
                 }
             });
             self.find = Some(Panel {
@@ -39,6 +42,9 @@ impl TerminalView {
                 index: 0,
                 hits: None,
                 task: None,
+                scanning: false,
+                pending: None,
+                viewport: None,
                 error: false,
                 _observe: observe,
             });
@@ -54,41 +60,86 @@ impl TerminalView {
         } else if let Some(hits) = &panel.hits
             && hits.count > 0
         {
-            panel.index = (hits.index
+            panel.index = (panel.index
                 + if action == Builtin::FindPrevious {
                     hits.count - 1
                 } else {
                     1
                 })
                 % hits.count;
-            self.search(cx);
+            self.schedule_search(Duration::ZERO, cx);
         }
         cx.notify();
     }
-    pub(super) fn search(&mut self, cx: &mut Context<Self>) {
-        let Some(panel) = self.find.as_mut() else {
-            return;
-        };
-        panel.task = None;
-        panel.error = false;
-        panel.hits = None;
+
+    fn edit_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = &mut self.find {
+            panel.hits = None;
+            panel.viewport = None;
+            panel.error = false;
+        }
         cx.notify();
+        self.schedule_search(Duration::from_millis(80), cx);
+    }
+
+    pub(super) fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = &self.find else { return };
+        if panel.task.is_none()
+            && panel.hits.as_ref().is_none_or(|hits| {
+                self.screen
+                    .as_ref()
+                    .is_some_and(|screen| hits.revision < screen.revision)
+            })
+        {
+            self.schedule_search(Duration::from_millis(100), cx);
+        }
+    }
+
+    pub(super) fn visible_screen(&self) -> Option<&Arc<Screen>> {
+        let live = self.screen.as_ref()?;
+        // A history result and its highlights are one snapshot. Keep the
+        // live stream running independently for input, resize and dismissal.
+        self.find
+            .as_ref()
+            .and_then(|panel| panel.viewport.as_ref())
+            .filter(|frame| {
+                frame.size == live.size
+                    && !live.modes.alternate_screen
+                    && frame.scroll_offset == self.scroll_offset
+                    && frame.history_lines <= live.history_lines
+            })
+            .or(Some(live))
+    }
+
+    fn schedule_search(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.find else { return };
+        // Replace a pending timer on user input, but never start a second
+        // history scan. A running scan checks for edits when it completes.
+        if panel.scanning {
+            panel.pending = Some(delay);
+            return;
+        }
+        panel.task = None;
         let Some(id) = self.active.as_ref().map(|s| s.id) else {
             return;
         };
         if panel.query.is_empty() {
             return;
         }
-        let query = tuty_session::Find {
-            text: panel.query.clone(),
-            sensitive: panel.sensitive,
-            index: panel.index,
-        };
         let terminals = cx.global::<crate::Terminals>().0.clone();
         panel.task = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(80))
-                .await;
+            cx.background_executor().timer(delay).await;
+            let Ok(Some(query)) = view.update(cx, |view, _| {
+                let panel = view.find.as_mut()?;
+                panel.scanning = true;
+                Some(tuty_session::Find {
+                    text: panel.query.clone(),
+                    sensitive: panel.sensitive,
+                    index: panel.index,
+                })
+            }) else {
+                return;
+            };
             let result = cx
                 .background_executor()
                 .spawn(async move { terminals.find(id, query) })
@@ -97,22 +148,33 @@ impl TerminalView {
                 let Some(panel) = view.find.as_mut() else {
                     return;
                 };
+                panel.task = None;
+                panel.scanning = false;
+                if let Some(delay) = panel.pending.take() {
+                    view.schedule_search(delay, cx);
+                    return;
+                }
+                panel.error = false;
                 match result {
-                    Ok(hits)
-                        if view
-                            .screen
-                            .as_ref()
-                            .is_some_and(|s| s.revision == hits.revision) =>
-                    {
+                    Ok(mut hits) => {
                         let offset = hits.offset;
                         let scroll = hits.count > 0 && offset != view.scroll_offset;
+                        panel.viewport = hits
+                            .viewport
+                            .take()
+                            .map(|screen| Arc::new(Screen::from(*screen)));
                         panel.index = hits.index;
                         panel.hits = Some(hits);
                         if scroll {
                             view.scroll(offset, cx);
                         }
+                        view.update_selection();
+                        view.refresh_search(cx);
                     }
-                    _ => panel.error = true,
+                    Err(tuty_protocol::ErrorCode::StaleScreen) => {
+                        view.schedule_search(Duration::from_millis(100), cx)
+                    }
+                    Err(_) => panel.error = true,
                 }
                 cx.notify();
             });
@@ -198,7 +260,7 @@ impl TerminalView {
                             if let Some(p) = &mut view.find {
                                 p.sensitive = !p.sensitive;
                                 p.index = 0;
-                                view.search(cx);
+                                view.edit_search(cx);
                             }
                         })),
                 )

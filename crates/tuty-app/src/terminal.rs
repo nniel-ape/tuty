@@ -380,7 +380,7 @@ impl TerminalView {
                     .is_none_or(|old| old.revision != screen.revision);
             self.screen = Some(screen);
             if refresh {
-                self.search(cx);
+                self.refresh_search(cx);
             }
             self.update_selection();
             changed = true;
@@ -461,11 +461,11 @@ impl TerminalView {
     }
     fn select_screen(&mut self, _: &SelectScreen, _: &mut Window, cx: &mut Context<Self>) {
         self.clear_selection();
-        if let Some(screen) = &self.screen
-            && let Some(range) = selection::screen_text(screen)
+        if let Some(screen) = self.visible_screen().cloned()
+            && let Some(range) = selection::screen_text(&screen)
         {
             self.selection = Some(range);
-            self.selection_screen = Some(screen.clone());
+            self.selection_screen = Some(screen);
         }
         cx.notify();
     }
@@ -619,12 +619,14 @@ impl TerminalView {
         if self.selection_anchor.is_some() {
             return;
         }
-        if let (Some(range), Some(old), Some(current)) =
-            (self.selection, &self.selection_screen, &self.screen)
-            && !Arc::ptr_eq(old, current)
+        if let (Some(range), Some(old), Some(current)) = (
+            self.selection,
+            &self.selection_screen,
+            self.visible_screen().cloned(),
+        ) && !Arc::ptr_eq(old, &current)
         {
-            self.selection = selection::reproject(range, old, current);
-            self.selection_screen = self.selection.map(|_| current.clone());
+            self.selection = selection::reproject(range, old, &current);
+            self.selection_screen = self.selection.map(|_| current);
         }
     }
 
@@ -724,7 +726,7 @@ impl TerminalView {
         }
     }
     fn link_at(&self, point: Point<Pixels>) -> Option<(Range<usize>, tuty_editor::Link)> {
-        let screen = self.screen.as_ref()?;
+        let screen = self.visible_screen()?;
         if !self.bounds.contains(&point) {
             return None;
         }
@@ -749,14 +751,14 @@ impl TerminalView {
         self.clear_selection();
         self.left_pressed = self.mouse(event.position, 0, false, event.modifiers, cx);
         if !self.left_pressed
-            && let Some(screen) = &self.screen
+            && let Some(screen) = self.visible_screen().cloned()
         {
             let (col, row) = self.position(event.position);
             let index = row * usize::from(screen.size.columns) + col;
-            let anchor = selection::Anchor::new(screen, index, event.click_count);
-            self.selection = anchor.extend(screen, index);
+            let anchor = selection::Anchor::new(&screen, index, event.click_count);
+            self.selection = anchor.extend(&screen, index);
             self.selection_anchor = Some(anchor);
-            self.selection_screen = Some(screen.clone());
+            self.selection_screen = Some(screen);
         }
         cx.notify();
     }
@@ -900,9 +902,9 @@ impl TerminalView {
         let screen = if self.selection_anchor.is_some() {
             self.selection_screen
                 .clone()
-                .or_else(|| self.screen.clone())
+                .or_else(|| self.visible_screen().cloned())
         } else {
-            self.screen.clone()
+            self.visible_screen().cloned()
         };
         self.blink_active = prefs.blink
             && window.is_window_active()
