@@ -22,6 +22,14 @@ enum DisplayMode {
     Colored,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Motion {
+    None,
+    Pulse,
+    Sweep,
+}
+
 const STATES: [(AgentState, &str); 4] = [
     (AgentState::Working, "Working"),
     (AgentState::Waiting, "Waiting for input"),
@@ -67,6 +75,17 @@ impl Agents {
         title
     }
 
+    pub(crate) fn motion(&self, state: AgentState, reduce_motion: bool) -> Motion {
+        if !self.animate || reduce_motion {
+            return Motion::None;
+        }
+        match state {
+            AgentState::Working => self.working_motion,
+            AgentState::Waiting => self.waiting_motion,
+            _ => Motion::None,
+        }
+    }
+
     pub(crate) fn indicator(
         &self,
         state: AgentState,
@@ -89,11 +108,13 @@ pub(crate) struct Agents {
     pub focus: bool,
     pub clear: Clear,
     pub animate: bool,
+    pub(super) working_motion: Motion,
+    pub(super) waiting_motion: Motion,
     modes: [DisplayMode; 4],
     colors: [u32; 4],
 }
-const PALETTE: [u32; 7] = [
-    0xa083e7, 0xe29b26, 0x33ac77, 0xe45454, 0x419be2, 0xdf67aa, 0x85909f,
+const PALETTE: [u32; 8] = [
+    0xa083e7, 0xe29b26, 0x33ac77, 0xe45454, 0x419be2, 0xdf67aa, 0x85909f, 0x508ac9,
 ];
 impl Default for Agents {
     fn default() -> Self {
@@ -102,13 +123,10 @@ impl Default for Agents {
             focus: true,
             clear: Clear::Visit,
             animate: true,
-            modes: [
-                DisplayMode::Neutral,
-                DisplayMode::Colored,
-                DisplayMode::Colored,
-                DisplayMode::Colored,
-            ],
-            colors: [PALETTE[0], PALETTE[1], PALETTE[2], PALETTE[3]],
+            working_motion: Motion::Sweep,
+            waiting_motion: Motion::Pulse,
+            modes: [DisplayMode::Colored; 4],
+            colors: [PALETTE[7], PALETTE[1], PALETTE[2], PALETTE[3]],
         }
     }
 }
@@ -399,6 +417,36 @@ impl Panel {
             )
     }
 
+    pub(super) fn motion_choice(
+        &self,
+        option: Setting,
+        field: Field<Motion>,
+        cx: &Context<Self>,
+    ) -> Row {
+        let current = *(field.get)(&self.store.read(cx).appearance);
+        let edit = field.edit;
+        option
+            .row(
+                div().flex().justify_end().flex_wrap().gap_1().children(
+                    [
+                        ("None", Motion::None),
+                        ("Pulse", Motion::Pulse),
+                        ("Sweep", Motion::Sweep),
+                    ]
+                    .map(|(label, motion)| {
+                        choice_button(format!("{}-{label}", option.id()), label, current == motion)
+                            .on_click(cx.listener(move |panel, _, w, cx| {
+                                panel.store.update(cx, |store, cx| {
+                                    store.change(w, cx, |prefs| *edit(prefs) = motion)
+                                })
+                            }))
+                    }),
+                ),
+            )
+            .preference(self, field, cx)
+            .keywords("None Pulse Sweep")
+    }
+
     pub(super) fn agent_options(&self, cx: &Context<Self>) -> Group {
         let prefs = &self.store.read(cx).appearance.agents;
         group("Status colors")
@@ -507,6 +555,9 @@ impl Panel {
                                 let defaults = Agents::default();
                                 a.agents.colors = defaults.colors;
                                 a.agents.modes = defaults.modes;
+                                a.agents.animate = defaults.animate;
+                                a.agents.working_motion = defaults.working_motion;
+                                a.agents.waiting_motion = defaults.waiting_motion;
                             })
                         })
                     })),
@@ -582,11 +633,39 @@ mod tests {
     }
     #[test]
     fn default_indicator_fills() {
-        use super::DisplayMode::{Colored, Neutral};
+        use super::DisplayMode::Colored;
         let prefs = super::Agents::default();
-        assert!(prefs.modes == [Neutral, Colored, Colored, Colored]);
-        assert_eq!(&prefs.colors[1..], &[0xe29b26, 0x33ac77, 0xe45454]);
+        assert!(prefs.modes == [Colored; 4]);
+        assert_eq!(&prefs.colors, &[0x508ac9, 0xe29b26, 0x33ac77, 0xe45454]);
         assert!(!toml::to_string(&prefs).unwrap().contains("placement"));
+    }
+
+    #[test]
+    fn motion_defaults_and_saved_preferences() {
+        use super::{Agents, DisplayMode, Motion};
+        use tuty_protocol::AgentState::*;
+        let mut prefs: Agents = toml::from_str(
+            r#"
+            modes = ["neutral", "hidden", "colored", "colored"]
+            colors = [10519527, 14850854, 3386487, 14963796]
+        "#,
+        )
+        .unwrap();
+        assert!(prefs.modes[0] == DisplayMode::Neutral && prefs.modes[1] == DisplayMode::Hidden);
+        assert_eq!(prefs.colors[0], 0xa083e7);
+        assert!(prefs.motion(Working, false) == Motion::Sweep);
+        assert!(prefs.motion(Waiting, false) == Motion::Pulse);
+        for state in [Completed, Failed, Idle] {
+            assert!(prefs.motion(state, false) == Motion::None);
+        }
+        prefs.working_motion = Motion::None;
+        prefs.waiting_motion = Motion::Sweep;
+        let mut saved: Agents = toml::from_str(&toml::to_string(&prefs).unwrap()).unwrap();
+        assert!(saved.motion(Working, false) == Motion::None);
+        assert!(saved.motion(Waiting, false) == Motion::Sweep);
+        assert!(saved.motion(Waiting, true) == Motion::None);
+        saved.animate = false;
+        assert!(saved.motion(Waiting, false) == Motion::None);
     }
 
     #[test]

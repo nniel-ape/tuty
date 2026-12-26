@@ -1600,9 +1600,22 @@ impl Panel {
                 .child(toggle(
                     setting(
                         "Animate indicators",
-                        "Gently pulse the fill while agents work or wait for input.",
+                        "Enable motion unless Reduce Motion is on.",
                     ),
                     field!(agents.animate),
+                ))
+                .child(self.motion_choice(
+                    setting(
+                        "Working motion",
+                        "Choose how an active agent shows progress.",
+                    ),
+                    field!(agents.working_motion),
+                    cx,
+                ))
+                .child(self.motion_choice(
+                    setting("Waiting motion", "Choose how an agent asks for input."),
+                    field!(agents.waiting_motion),
+                    cx,
                 )),
             self.integration(cx),
             self.agent_options(cx).child(toggle(

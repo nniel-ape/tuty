@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 from interaction_smoke import UI
@@ -12,6 +13,10 @@ from smoke import AppProcess, BIN, Wire, until
 def main():
     root = Path(tempfile.mkdtemp(prefix="tuty-titles-", dir="/tmp"))
     print(root, flush=True)
+    theme = "light" if "--light" in sys.argv else "dark"
+    animate = "false" if "--static" in sys.argv else "true"
+    (root / "settings.toml").write_text(
+        f'[appearance]\ntheme = "{theme}"\n[agents]\nanimate = {animate}\n')
     control = root / "control.sock"
     app = AppProcess(control, env=dict(os.environ, SHELL="/bin/sh"))
     wire = ui = None
@@ -111,6 +116,22 @@ def main():
         ui.escape()
         ui.command("drag id:sidebar-divider to 150 280 duration=200")
         check_pair("Build", "Tests", True, "narrow")
+
+        def active_frames(name, second):
+            ids = [prefix + pane for prefix in ("agent-", "pane-title-") for pane in (left, right)]
+            geometry = [bounds(element) for element in ids]
+            for pane, state in ((left, "working"), (right, second)):
+                cli("agent-status", state, "--id", sessions[pane])
+                until(lambda: state.capitalize() in ui.by_id("agent-"+pane)[0]["label"])
+            for index in range(5):
+                ui.command("wait 110")
+                ui.shot(f"{name}-{index}")
+                assert [bounds(element) for element in ids] == geometry
+            print(name, geometry, flush=True)
+            for pane in (left, right):
+                cli("agent-status", "idle", "--id", sessions[pane])
+
+        active_frames("vertical", "working")
         # Same character counts, different glyph advances.
         title(left, "iiiii")
         title(right, "lllll")
@@ -121,6 +142,7 @@ def main():
         cli("split", "visibility", "on", "--target", sessions[left], "--axis", "horizontal")
         until(lambda: "Top" in ui.by_id("agent-"+left)[0]["label"])
         check_pair("Build", "Tests", False, "horizontal")
+        active_frames("horizontal", "waiting")
         a, b = "Build the release package", "Run integration tests with fixtures"
         title(left, a)
         title(right, b)

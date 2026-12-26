@@ -23,6 +23,52 @@ const TAB_RIGHT: f32 = 4.;
 const ICON_SIZE: f32 = 16.;
 const GAP: f32 = 5.;
 
+// Keep the full hit target. A 13 px outline leaves a 9 px fill, or two
+// 3 px fills separated by the divider and a pixel of space on either side.
+const OUTLINE_INSET: f32 = 1.5;
+const FILL_LENGTH: f32 = ICON_SIZE - 2. * (OUTLINE_INSET + 2.);
+
+fn agent_fill(
+    color: Hsla,
+    motion: settings::agents::Motion,
+    surface: SurfaceId,
+    vertical: bool,
+) -> AnyElement {
+    use settings::agents::Motion;
+    use std::{
+        hash::{DefaultHasher, Hash, Hasher},
+        time::Duration,
+    };
+    let fill = div().size_full().rounded(px(1.)).bg(color);
+    if motion == Motion::None {
+        return fill.into_any_element();
+    }
+    // Stagger panes by stable identity, including after scrolling back into view.
+    let mut hash = DefaultHasher::new();
+    surface.hash(&mut hash);
+    let offset = (hash.finish() % 1200) as f32 / 1200.;
+    let period = if motion == Motion::Sweep { 1200 } else { 2000 };
+    fill.with_animation(
+        "agent-motion",
+        Animation::new(Duration::from_millis(period)).repeat(),
+        move |fill, phase| {
+            let phase = (phase + offset).fract();
+            if motion == Motion::Pulse {
+                return fill.opacity(0.78 + 0.22 * (phase * std::f32::consts::TAU).cos());
+            }
+            let band = 3.;
+            let pos = px((FILL_LENGTH + band) * phase - band);
+            let light = div().absolute().rounded(px(1.)).bg(rgba(0xffffff99));
+            fill.relative().overflow_hidden().child(if vertical {
+                light.top(pos).left_0().h(px(band)).w_full()
+            } else {
+                light.left(pos).top_0().w(px(band)).h_full()
+            })
+        },
+    )
+    .into_any_element()
+}
+
 enum TabTitle {
     Single(String),
     Pair([(SurfaceId, String); 2]),
@@ -385,7 +431,7 @@ impl WorkspaceView {
                     })
                     .child(
                         Icon::new(project_icon.unwrap_or(IconName::LayoutGrid))
-                            .with_size(px(14.))
+                            .with_size(px(ICON_SIZE))
                             .when_some(project_color, |icon, color| icon.text_color(color)),
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -621,13 +667,17 @@ impl WorkspaceView {
                     self.extension_icon(tab.focus)
                         .unwrap_or(IconName::SquareTerminal)
                 };
-                return Some(frame.child(Icon::new(icon).with_size(px(16.)).text_color(
-                    if selected {
-                        cx.theme().primary
-                    } else {
-                        outline
-                    },
-                )));
+                return Some(
+                    frame.child(
+                        Icon::new(icon)
+                            .with_size(px(ICON_SIZE))
+                            .text_color(if selected {
+                                cx.theme().primary
+                            } else {
+                                outline
+                            }),
+                    ),
+                );
             }
         }
         let stacked = split && tab.split_axis == tuty_protocol::SplitAxis::Horizontal;
@@ -637,7 +687,7 @@ impl WorkspaceView {
             .collect::<Vec<_>>()
             .join("\n")
             .into();
-        let animate = agents.animate && !cx.reduce_motion();
+        let reduce_motion = cx.reduce_motion();
         Some(
             frame
                 .when(stacked, |d| d.flex_col())
@@ -647,7 +697,9 @@ impl WorkspaceView {
                     // without resetting the pane buttons or their animations.
                     self.hint(hint.clone(), hint)
                         .absolute()
-                        .inset_0()
+                        .top(px(OUTLINE_INSET))
+                        .left(px(OUTLINE_INSET))
+                        .size(px(ICON_SIZE - 2. * OUTLINE_INSET))
                         .rounded(px(3.))
                         .border_1()
                         .border_color(outline),
@@ -655,9 +707,17 @@ impl WorkspaceView {
                 .when(split, |d| {
                     let divider = div().absolute().bg(outline);
                     d.child(if stacked {
-                        divider.left_0().top(px(7.5)).w_full().h(px(1.))
+                        divider
+                            .left(px(OUTLINE_INSET))
+                            .top(px(7.5))
+                            .w(px(13.))
+                            .h(px(1.))
                     } else {
-                        divider.top_0().left(px(7.5)).h_full().w(px(1.))
+                        divider
+                            .top(px(OUTLINE_INSET))
+                            .left(px(7.5))
+                            .h(px(13.))
+                            .w(px(1.))
                     })
                 })
                 .children(panes.into_iter().map(
@@ -680,28 +740,20 @@ impl WorkspaceView {
                             .flex_1()
                             .when(stacked, |d| d.w_full())
                             .when(!stacked, |d| d.h_full())
-                            .p(px(2.))
+                            .p(px(OUTLINE_INSET + 2.))
+                            .when(split, |d| match (stacked, surface == tab.left) {
+                                (true, true) => d.pb(px(1.5)),
+                                (true, false) => d.pt(px(1.5)),
+                                (false, true) => d.pr(px(1.5)),
+                                (false, false) => d.pl(px(1.5)),
+                            })
                             .when_some(color, |d, color| {
-                                let fill = div().size_full().rounded(px(1.)).bg(color);
-                                if animate
-                                    && matches!(state, AgentState::Working | AgentState::Waiting)
-                                {
-                                    d.child(
-                                        fill.with_animation(
-                                            "breathe",
-                                            Animation::new(std::time::Duration::from_millis(2400))
-                                                .repeat(),
-                                            |d, phase| {
-                                                d.opacity(
-                                                    0.75 + 0.25
-                                                        * (phase * std::f32::consts::TAU).cos(),
-                                                )
-                                            },
-                                        ),
-                                    )
-                                } else {
-                                    d.child(fill)
-                                }
+                                d.child(agent_fill(
+                                    color,
+                                    agents.motion(state, reduce_motion),
+                                    surface,
+                                    split && !stacked,
+                                ))
                             })
                             .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                             .on_click(cx.listener(move |v, _, w, cx| {

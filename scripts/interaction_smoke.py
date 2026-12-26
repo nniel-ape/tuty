@@ -451,8 +451,8 @@ def main():
         assert json.loads(legacy.read_text())["hooks"] == {}
         ui.click('"section-Status colors"')
         ui.shot("agent-colors")
-        working_color = f"agent-0-{0xa083e7}"
-        ui.click("agent-0-Colored")
+        working_color = f"agent-0-{0x508ac9}"
+        ui.frame()
         until(lambda: ui.by_id(working_color))
         ui.click("agent-0-Hidden")
         until(lambda: not ui.by_id(working_color))
