@@ -95,6 +95,18 @@ impl TabTitle {
             Self::Pair([(_, a), (_, b)]) => format!("{a} │ {b}"),
         }
     }
+
+    fn dimmed_range(&self, focus: SurfaceId) -> Option<std::ops::Range<usize>> {
+        let Self::Pair([(first, a), (_, b)]) = self else {
+            return None;
+        };
+        if *first == focus {
+            let start = a.len() + " │ ".len();
+            Some(start..start + b.len())
+        } else {
+            Some(0..a.len())
+        }
+    }
 }
 
 impl WorkspaceView {
@@ -130,6 +142,15 @@ impl WorkspaceView {
 
     pub(super) fn tab_title(&self, tab: &Tab, cx: &App) -> String {
         self.titles_for_tab(tab, cx).compact()
+    }
+
+    pub(super) fn toolbar_title(
+        &self,
+        tab: &Tab,
+        cx: &App,
+    ) -> (String, Option<std::ops::Range<usize>>) {
+        let title = self.titles_for_tab(tab, cx);
+        (title.compact(), title.dimmed_range(tab.focus))
     }
 
     pub(super) fn sidebar_allowed(&self, window: &Window) -> bool {
@@ -955,12 +976,12 @@ impl WorkspaceView {
                 let available = width
                     - px(TAB_INDENT + TAB_LEFT + TAB_RIGHT + super::ICON_BUTTON_SIZE)
                     - px(if icon.is_some() { ICON_SIZE + GAP } else { 0. });
-                let (label, minimum) = split_label(pair, target, available, size, window, cx);
+                let (label, minimum) = split_label(pair, tab.focus, available, size, window, cx);
                 (label, height.max(minimum))
             }
         };
         // Only the tooltip changes identity when titles or pane sides change.
-        // Keep the clickable labels and their measured layout intact.
+        // Keep the labels and their measured layout intact.
         let label = label.child(self.hint(hint.clone(), hint).absolute().inset_0());
         let row =
             self.tab_drag_source(source, title.clone(), cx)
@@ -1063,31 +1084,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let prefs = &settings::current(cx).agents;
-        if prefs.show
-            && prefs.focus
-            && let Some(tab) = self
-                .layout
-                .as_ref()
-                .and_then(|l| l.tree.workspace(source.workspace))
-                .and_then(|w| w.tabs.iter().find(|t| t.id == source.tab))
-            && tab.right.is_some()
-        {
-            let waiting = |s| {
-                self.activity(s)
-                    .and_then(|a| a.agent.as_ref())
-                    .is_some_and(|a| a.state == AgentState::Waiting)
-            };
-            if let Some(surface) = tab
-                .right
-                .map(|right| if tab.focus == right { tab.left } else { right })
-                && !waiting(tab.focus)
-                && waiting(surface)
-            {
-                self.navigate(Request::Layout(LayoutAction::Focus { surface }), window, cx);
-                return;
-            }
-        }
         if self.origin().source() == Some(source) {
             self.restore_focus(window, cx);
             return;
@@ -1105,15 +1101,15 @@ impl WorkspaceView {
 
 fn split_label(
     pair: [(SurfaceId, String); 2],
-    target: Origin,
+    focus: SurfaceId,
     available: Pixels,
     size: Pixels,
     window: &Window,
-    cx: &Context<WorkspaceView>,
+    cx: &App,
 ) -> (Div, Pixels) {
     let theme = cx.theme();
     // Shape with the inherited interface font. Focus only changes the color,
-    // so both hit areas keep their exact widths when switching panes.
+    // so both labels keep their exact widths when switching panes.
     let widths = pair.each_ref().map(|(_, text)| {
         window
             .text_system()
@@ -1153,28 +1149,23 @@ fn split_label(
                     .bg(theme.muted_foreground.opacity(0.55)),
             );
         }
-        let focused = Some(surface) == target.surface;
         label = label.child(
             div()
                 .id(format!("pane-title-{surface}"))
                 .test_support()
-                .role(Role::Button)
+                .role(Role::Label)
                 .aria_label(name.clone())
                 .min_w_0()
                 .truncate()
                 .h(line)
                 .when(stacked, |d| d.w_full())
                 .when(!stacked, |d| d.w(widths[i]).flex_shrink_0())
-                .when(!focused, |d| d.text_color(theme.muted_foreground))
-                .child(name)
-                .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    if event.click_count() == 2 {
-                        view.start_rename(target, window, cx);
-                    } else {
-                        view.navigate(Request::Layout(LayoutAction::Focus { surface }), window, cx);
-                    }
-                })),
+                .text_color(if surface == focus {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .child(name),
         );
     }
     (label, if stacked { line * 2. + px(4.) } else { line })
@@ -1292,7 +1283,11 @@ mod tests {
                 tab.split_hidden = hidden;
                 for focus in [left, right] {
                     tab.focus = focus;
-                    assert_eq!(TabTitle::resolve(&tab, name).compact(), "Build │ Tests");
+                    let title = TabTitle::resolve(&tab, name);
+                    let text = title.compact();
+                    assert_eq!(text, "Build │ Tests");
+                    let dimmed = title.dimmed_range(focus).unwrap();
+                    assert_eq!(&text[dimmed], if focus == left { "Tests" } else { "Build" });
                 }
             }
         }

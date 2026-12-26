@@ -105,7 +105,6 @@ impl Agents {
 #[serde(default)]
 pub(crate) struct Agents {
     pub show: bool,
-    pub focus: bool,
     pub clear: Clear,
     pub animate: bool,
     pub(super) working_motion: Motion,
@@ -120,7 +119,6 @@ impl Default for Agents {
     fn default() -> Self {
         Self {
             show: true,
-            focus: true,
             clear: Clear::Visit,
             animate: true,
             working_motion: Motion::Sweep,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check split titles in a hidden native window with two isolated shells."""
+"""Check split titles in a hidden native window with isolated shells."""
 import os
 from pathlib import Path
 import subprocess
@@ -43,6 +43,11 @@ def main():
         left = launch("tab")
         tab = wire.request("tree", {"revision": None})["value"]["tree"]["workspaces"][0]["tabs"][0]["id"]
         right = launch("right", tab=tab)
+        other = launch("tab")
+
+        def tabs():
+            return wire.request("tree", {"revision": None})["value"]["tree"]["workspaces"][0]["tabs"]
+
         sessions = {s["id"]: s["session"] for s in wire.request("tree", {"revision": None})["value"]["surfaces"]}
         layout("use_terminal_title", tab=tab)
         layout("focus", surface=right)
@@ -61,7 +66,7 @@ def main():
         def bounds(name):
             return ui.by_id(name)[0]["bounds"]
 
-        def check_pair(a, b, stacked, shot):
+        def check_pair(a, b, stacked, shot, hidden=False):
             text = a + " │ " + b
             expect(text)
             names = ["pane-title-"+pane for pane in (left, right)]
@@ -75,13 +80,38 @@ def main():
             row = bounds("tab-"+tab)
             assert second["x"] + second["width"] <= row["x"] + row["width"]
             icon = bounds("agent-"+left)
-            for pane, name, side in zip((left, right), names, ("first", "second")):
-                ui.click(name)
+            toolbar = bounds("title-session")
+            for pane, sibling, side in ((left, right, "first"), (right, left, "second")):
+                ui.click("agent-"+pane)
                 until(lambda: ui.ready(pane))
+                cli("agent-status", "waiting", "--id", sessions[sibling])
+                until(lambda: "Waiting" in ui.by_id("agent-"+sibling)[0]["label"])
+                for index, name in enumerate(names + [None]):
+                    layout("focus", surface=other)
+                    until(lambda: ui.ready(other))
+                    if index == 0:
+                        ui.command("move 500 350")
+                        ui.shot(f"{shot}-{side}-inactive")
+                    if name:
+                        ui.click(name)
+                    else:
+                        # Trailing whitespace, including after a truncated second line.
+                        x = round(row["x"] + row["width"] - 2)
+                        y = round(second["y"] + second["height"] / 2)
+                        ui.command(f"click {x} {y}")
+                    until(lambda: ui.ready(pane))
+                    state = next(t for t in tabs() if t["id"] == tab)
+                    assert state["focus"] == pane and state["split_hidden"] == hidden, state
+                    assert bool(ui.by_id("split-divider")) != hidden
+                    expect(text)
+                    assert [bounds(n) for n in names] == geometry
+                    assert bounds("tab-"+tab) == row and bounds("agent-"+left) == icon
+                    assert bounds("title-session") == toolbar
+                ui.command("move 500 350")
                 ui.shot(shot+"-"+side)
-                assert [bounds(n) for n in names] == geometry
-                assert bounds("tab-"+tab) == row and bounds("agent-"+left) == icon
-                expect(text)
+                ui.check_input(pane, sessions[pane], f"input-{shot}-{side}")
+                cli("agent-status", "idle", "--id", sessions[sibling])
+                until(lambda: "Idle" in ui.by_id("agent-"+sibling)[0]["label"])
 
         title(left, "Build")
         title(right, "Tests")
@@ -156,7 +186,7 @@ def main():
         until(lambda: not ui.by_id("split-divider"))
         title(left, "Hidden")
         title(right, "Tests")
-        check_pair("Hidden", "Tests", False, "collapsed")
+        check_pair("Hidden", "Tests", False, "collapsed", hidden=True)
         assert not ui.by_id("split-divider")
         before = bounds("pane-title-"+left)
         cli("type", r"printf '\033]7501;state=working:app=codex\007\033]0;⠋ Hidden\007'",
@@ -195,13 +225,12 @@ def main():
         layout("move", surface=editor, placement={"placement": "right", "tab": tab})
         until(lambda: ui.by_id("tab-"+tab) and ui.by_id("split-divider"))
         expect("Release │ Editor")
-        ui.click("pane-title-"+left)
+        ui.click("agent-"+left)
         until(lambda: ui.ready(left))
+        ui.click("pane-title-"+editor)
+        ui.check_input(left, sessions[left], "input-native")
         expect("Release │ Editor")
         ui.shot("native")
-        def tabs():
-            return wire.request("tree", {"revision": None})["value"]["tree"]["workspaces"][0]["tabs"]
-
         anchor = tabs()[1]["id"]
         start = bounds("pane-title-"+left)
         end = bounds("tab-"+anchor)

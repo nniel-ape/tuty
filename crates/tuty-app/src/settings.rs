@@ -1618,13 +1618,7 @@ impl Panel {
                     cx,
                 )),
             self.integration(cx),
-            self.agent_options(cx).child(toggle(
-                setting(
-                    "Focus agent waiting for input",
-                    "Select the waiting pane when opening a split from the sidebar.",
-                ),
-                field!(agents.focus),
-            )),
+            self.agent_options(cx),
         ]
     }
 

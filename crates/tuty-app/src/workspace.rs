@@ -1402,18 +1402,18 @@ impl WorkspaceView {
             .and_then(|id| self.extensions.get(&id))
             .filter(|_| !dashboard);
         let session = dashboard
-            .then(|| "Dashboard".into())
-            .or_else(|| tool.map(|view| view.title(cx)))
+            .then(|| ("Dashboard".into(), None))
+            .or_else(|| tool.map(|view| (view.title(cx), None)))
             .or_else(|| {
                 tab.filter(|_| opts.session_name)
-                    .map(|tab| self.tab_title(tab, cx))
+                    .map(|tab| self.toolbar_title(tab, cx))
             });
         let context = tab
             .filter(|_| tool.is_none() && !dashboard)
             .and_then(|tab| tab.context.clone());
         let full = name
             .iter()
-            .chain(session.iter())
+            .chain(session.iter().map(|(name, _)| name))
             .chain(context.iter())
             .cloned()
             .collect::<Vec<_>>()
@@ -1488,17 +1488,29 @@ impl WorkspaceView {
                     .child(s)
             }))
             .children(both.then(|| div().flex_shrink_0().child("/")))
-            .children(session.map(|s| {
+            .children(session.map(|(s, dimmed)| {
+                let label = match dimmed {
+                    Some(range) => StyledText::new(s.clone())
+                        .with_highlights([(
+                            range,
+                            HighlightStyle {
+                                color: Some(theme.muted_foreground),
+                                ..Default::default()
+                            },
+                        )])
+                        .into_any_element(),
+                    None => s.clone().into_any_element(),
+                };
                 div()
                     .id("title-session")
                     .test_support()
                     .role(Role::Group)
-                    .aria_label(s.clone())
+                    .aria_label(s)
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
-                    .child(s)
+                    .child(label)
             }))
             .children(show_context_separator.then(|| div().flex_shrink_0().child("·")))
             .children(context.map(|context| {

@@ -87,6 +87,7 @@ NewTab = "cmd-alt-8"
         command("click id:working-motion-None")
         command("click id:waiting-motion-Sweep")
         until(lambda: saved()["agents"]["waiting_motion"] == "sweep")
+        assert "focus" not in saved()["agents"]
         assert saved()["agents"]["working_motion"] == "none"
         shot("motion")
         command("click id:reset-working-motion")

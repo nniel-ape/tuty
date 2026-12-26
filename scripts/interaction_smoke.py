@@ -563,7 +563,11 @@ def main():
         until(lambda: "Waiting for input" in ui.by_id("agent-"+left)[0]["label"])
         assert check_agent_bounds(stacked=True) == icon_x
         ui.shot("agents-waiting")
+        assert first()["focus"] == right
         ui.click("tab-"+build)
+        ui.check_input(right, session(right), "waiting-sibling")
+        assert first()["split_hidden"] and first()["focus"] == right
+        ui.click("agent-"+left)
         until(lambda: ui.ready(left))
         assert first()["split_hidden"]
         cli("session", "split", "visibility", "on", "--target", session(left), "--axis", "vertical")
