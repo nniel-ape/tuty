@@ -315,7 +315,6 @@ fn show_window(path: PathBuf, session: Option<SessionId>, cx: &mut App) -> Resul
     let cwd = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
-    let appearance = settings::Startup::load();
     Ok(open_window(
         WindowOptions {
             show: !background_test(),
@@ -338,7 +337,7 @@ fn show_window(path: PathBuf, session: Option<SessionId>, cx: &mut App) -> Resul
         },
         cx,
         move |window, cx| {
-            appearance.install(window, cx);
+            settings::Startup::install_for_window(window, cx);
             let (content, workspace) = if let Some(id) = session {
                 (
                     AnyView::from(cx.new(|cx| TerminalView::new(path, Some(id), cwd, window, cx))),

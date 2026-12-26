@@ -49,7 +49,7 @@ case "$1" in
         fi
         for test in workspace auxiliary extension_bar dashboard project_config interaction \
                     multiselect undo splits titles navigation new_tab terminal_links \
-                    terminal_find preferences usage_limits inbox; do
+                    terminal_find preferences sidebar_width usage_limits inbox; do
             run "${test}_smoke"
         done
         ;;

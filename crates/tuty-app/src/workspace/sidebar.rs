@@ -159,13 +159,13 @@ impl WorkspaceView {
 
     /// The title bar and workspace must project the same width, including
     /// the live drag preview and the point where it snaps shut.
-    pub(super) fn sidebar_extent(&self, window: &Window) -> Option<Pixels> {
+    pub(super) fn sidebar_extent(&self, window: &Window, cx: &App) -> Option<Pixels> {
         if self.sidebar_hidden || !self.sidebar_allowed(window) {
             return None;
         }
         let width = match self.divider_preview() {
             Some(Divider::Sidebar { width }) => width,
-            _ => self.sidebar_width,
+            _ => settings::sidebar_width(cx),
         };
         (width > 0.).then(|| px(width).min(window.viewport_size().width - px(200.)))
     }

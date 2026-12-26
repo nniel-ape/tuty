@@ -116,7 +116,7 @@ impl WorkspaceView {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let target = self.rename.as_ref()?.target;
-        if self.sidebar_extent(window).is_some() {
+        if self.sidebar_extent(window, cx).is_some() {
             return None;
         }
         let label = if target.tab.is_some() {

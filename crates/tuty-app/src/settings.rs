@@ -36,6 +36,9 @@ const SYSTEM_FONT: &str = "System Default";
 const TERMINAL_FONT: &str = "Menlo";
 const MIN_SIZE: u16 = 10;
 const MAX_SIZE: u16 = 32;
+pub(crate) const MIN_SIDEBAR_WIDTH: u16 = 150;
+pub(crate) const MAX_SIDEBAR_WIDTH: u16 = 520;
+const DEFAULT_SIDEBAR_WIDTH: u16 = 220;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,6 +168,7 @@ impl TitleAction {
 }
 
 preferences!(Interface {
+    sidebar_width: u16 = DEFAULT_SIDEBAR_WIDTH,
     sidebar_toggle: bool = true,
     workspace_name: bool = true,
     session_name: bool = true,
@@ -278,6 +282,28 @@ pub(crate) fn current(cx: &App) -> &Appearance {
     &cx.global::<Settings>().0.read(cx).appearance
 }
 
+pub(crate) fn sidebar_width(cx: &App) -> f32 {
+    f32::from(
+        cx.try_global::<Settings>()
+            .map_or(DEFAULT_SIDEBAR_WIDTH, |settings| {
+                settings.0.read(cx).appearance.interface.sidebar_width
+            }),
+    )
+}
+
+pub(crate) fn set_sidebar_width(width: u16, cx: &mut App) {
+    let Some(settings) = cx.try_global::<Settings>() else {
+        return;
+    };
+    settings.0.clone().update(cx, |store, cx| {
+        if store.appearance.interface.sidebar_width != width || store.error.is_some() {
+            store.appearance.interface.sidebar_width = width;
+            store.write(Edit::sidebar_width(width));
+            cx.notify();
+        }
+    });
+}
+
 pub(crate) fn observe_workspace_preferences(cx: &mut Context<crate::workspace::WorkspaceView>) {
     let store = cx.global::<Settings>().0.clone();
     cx.observe(&store, |view, _, cx| view.sync_contributions(cx))
@@ -313,6 +339,21 @@ pub(super) struct Startup {
 }
 
 impl Startup {
+    pub(super) fn install_for_window(window: &mut Window, cx: &mut App) {
+        // A newly opened window must see pending edits and quit must still drain them.
+        if cx.try_global::<Settings>().is_some_and(|settings| {
+            let store = settings.0.read(cx);
+            store.writer.as_ref().is_none_or(|writer| {
+                let result = writer.results.borrow();
+                result.revision < store.revision || result.error.is_some()
+            })
+        }) {
+            Self::apply_to_window(window, cx);
+        } else {
+            Self::load().install(window, cx);
+        }
+    }
+
     pub(crate) fn enabled_extensions(&self) -> &projects::EnabledExtensions {
         &self.appearance.extensions
     }
@@ -418,6 +459,10 @@ impl Startup {
         }
         cx.set_global(Settings(state));
         cx.on_app_quit(|cx| drain_writes(cx)).detach();
+        Self::apply_to_window(window, cx);
+    }
+
+    fn apply_to_window(window: &mut Window, cx: &mut App) {
         apply_theme(window, cx);
         window
             .observe_window_appearance(|window, cx| {
@@ -483,20 +528,23 @@ impl Store {
             return;
         }
 
+        let edit = match reset {
+            Some(Reset::ExtensionBar) => Edit::reset_extension_bar(&self.appearance),
+            Some(Reset::All) => Edit::reset_preferences(&previous, &self.appearance),
+            None => Edit::between(&previous, &self.appearance, false),
+        };
+        self.write(edit);
+        cx.notify();
+    }
+
+    fn write(&mut self, edit: Edit) {
         if let Some(writer) = &self.writer {
             self.revision += 1;
-            writer.send(
-                self.revision,
-                match reset {
-                    Some(Reset::ExtensionBar) => Edit::reset_extension_bar(&self.appearance),
-                    _ => Edit::between(&previous, &self.appearance, reset.is_some()),
-                },
-            );
+            writer.send(self.revision, edit);
         } else {
             self.error =
                 Some("Could not save appearance. The home directory is unavailable.".into());
         }
-        cx.notify();
     }
 }
 
@@ -1028,10 +1076,11 @@ impl Panel {
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let defaults = Appearance::default();
         self.store.update(cx, |store, cx| {
             store.edit(window, cx, Some(Reset::All), |appearance| {
-                *appearance = defaults
+                let width = appearance.interface.sidebar_width;
+                *appearance = Appearance::default();
+                appearance.interface.sidebar_width = width;
             })
         });
         self.sync_selects(window, cx);

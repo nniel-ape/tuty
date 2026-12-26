@@ -70,7 +70,6 @@ use tuty_protocol::{
 actions!(workspace, [OpenPalette]);
 
 pub(super) const TITLE_BAR_HEIGHT: f32 = 32.;
-const SIDEBAR_WIDTH: f32 = 220.;
 const DIVIDER_WIDTH: f32 = 6.;
 const ICON_BUTTON_SIZE: f32 = 22.;
 const TOOL_TRANSITION_DURATION: Duration = Duration::from_millis(130);
@@ -136,13 +135,15 @@ impl DividerDrag {
         match self.divider {
             Divider::Sidebar { width } => {
                 let proposed = width + f32::from(delta);
-                let max_width = (f32::from(viewport) - 200.).clamp(150., 520.);
+                let min = f32::from(settings::MIN_SIDEBAR_WIDTH);
+                let max_width =
+                    (f32::from(viewport) - 200.).clamp(min, f32::from(settings::MAX_SIDEBAR_WIDTH));
                 // Leave a gap between the minimum width and snapping shut.
                 Divider::Sidebar {
                     width: if proposed < 96. {
                         0.
                     } else {
-                        proposed.clamp(150., max_width)
+                        proposed.clamp(min, max_width)
                     },
                 }
             }
@@ -222,7 +223,6 @@ pub(super) struct WorkspaceView {
     custom: custom::Commands,
     message: String,
     split_bounds: Rc<Cell<Bounds<Pixels>>>,
-    sidebar_width: f32,
     sidebar_hidden: bool,
     drag: Option<DividerDrag>,
     pending_resize: Option<(TabId, u16)>,
@@ -375,7 +375,6 @@ impl WorkspaceView {
             custom: custom::Commands::default(),
             message: "Connecting…".into(),
             split_bounds: Rc::new(Cell::new(Bounds::default())),
-            sidebar_width: SIDEBAR_WIDTH,
             sidebar_hidden: false,
             drag: None,
             pending_resize: None,
@@ -905,8 +904,11 @@ impl WorkspaceView {
             Divider::Sidebar { width } => {
                 if width == 0. {
                     self.sidebar_hidden = true;
-                } else if (drag.current - drag.start).abs() > px(2.) {
-                    self.sidebar_width = width;
+                } else if let Divider::Sidebar { width: start } = drag.divider
+                    && (drag.current - drag.start).abs() > px(2.)
+                    && width.round() != start.round()
+                {
+                    settings::set_sidebar_width(width.round() as u16, cx);
                 }
                 self.restore_focus(window, cx);
             }
@@ -1686,7 +1688,7 @@ impl Render for WorkspaceView {
         let sidebar = if zoomed || fullscreen.is_some() {
             None
         } else {
-            self.sidebar_extent(window)
+            self.sidebar_extent(window, cx)
         };
         if sidebar.is_none() {
             self.tab_selection.clear();

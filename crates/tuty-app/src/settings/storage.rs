@@ -1,5 +1,5 @@
 //! Serializes appearance edits across windows and app processes.
-use super::{Appearance, MAX_SIZE, MIN_SIZE};
+use super::{Appearance, MAX_SIDEBAR_WIDTH, MAX_SIZE, MIN_SIDEBAR_WIDTH, MIN_SIZE};
 use anyhow::{Context as _, Result};
 use fs2::FileExt;
 use std::{
@@ -32,6 +32,8 @@ fn parse(source: &str) -> Result<Appearance> {
     style.row_height = style.row_height.clamp(22, 40);
     style.inactive_mute = style.inactive_mute.min(80);
     appearance.general.scroll_speed = appearance.general.scroll_speed.clamp(1, 10);
+    let width = &mut appearance.interface.sidebar_width;
+    *width = (*width).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
     let terminal = &mut appearance.terminal;
     terminal.terminal_size = terminal.terminal_size.clamp(MIN_SIZE, MAX_SIZE);
     terminal.padding = terminal.padding.min(32);
@@ -82,6 +84,26 @@ impl Edit {
         let mut edit = Self::default();
         edit.collect(&mut vec!["extension_bar".into()], section, section, true);
         edit
+    }
+
+    pub(super) fn sidebar_width(width: u16) -> Self {
+        Self(
+            [(
+                Self::sidebar_width_key(),
+                Some(toml::Value::from(i64::from(width))),
+            )]
+            .into(),
+        )
+    }
+
+    pub(super) fn reset_preferences(previous: &Appearance, next: &Appearance) -> Self {
+        let mut edit = Self::between(previous, next, true);
+        edit.0.remove(&Self::sidebar_width_key());
+        edit
+    }
+
+    fn sidebar_width_key() -> Vec<String> {
+        vec!["interface".into(), "sidebar_width".into()]
     }
 
     fn collect(
@@ -250,6 +272,31 @@ mod tests {
         fs,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn sidebar_width_survives_stale_preference_edits_and_reset() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.toml");
+        fs::write(&path, "[terminal]\npadding = 17").unwrap();
+        let original = load(&path).unwrap();
+        assert_eq!(original.interface.sidebar_width, 220);
+
+        save(&path, &Edit::sidebar_width(331)).unwrap();
+        let mut preference = original.clone();
+        preference.general.scroll_speed = 2;
+        save(&path, &Edit::between(&original, &preference, false)).unwrap();
+        let saved = load(&path).unwrap();
+        assert_eq!(saved.interface.sidebar_width, 331);
+        assert_eq!(saved.terminal.padding, 17);
+        assert_eq!(saved.general.scroll_speed, 2);
+
+        let defaults = Appearance::default();
+        save(&path, &Edit::reset_preferences(&preference, &defaults)).unwrap();
+        let reset = load(&path).unwrap();
+        assert_eq!(reset.interface.sidebar_width, 331);
+        assert_eq!(reset.terminal.padding, defaults.terminal.padding);
+        assert_eq!(reset.general.scroll_speed, defaults.general.scroll_speed);
+    }
 
     #[test]
     fn warning_threshold_round_trips_and_resets_independently() {
