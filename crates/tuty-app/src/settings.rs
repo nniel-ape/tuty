@@ -1508,11 +1508,11 @@ impl Render for Panel {
                     setting("Show status indicators", "Display each agent’s state in the sidebar."),
                     |a| &mut a.agents.show,
                 )).child(toggle(
-                    setting("Animate indicators", "Rotate working icons and gently pulse waiting icons."),
+                    setting("Animate indicators", "Gently pulse the fill while agents work or wait for input."),
                     |a| &mut a.agents.animate,
                 )))
                 .child(group("Integrations").child(self.integration(cx)))
-                .child(group("Status icons and behavior")
+                .child(group("Status colors and behavior")
                     .child(self.agent_options(cx))
                     .child(toggle(
                         setting("Focus agent waiting for input", "Select the waiting pane when opening a split from the sidebar."),

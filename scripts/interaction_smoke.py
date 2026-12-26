@@ -368,6 +368,15 @@ def main():
         ui.check_input(left, session(left), "after-disclosure")
         checks.append("settings focus, help, label toggling, compact header and disambiguated workspace clicks")
 
+        layout("use_terminal_title", tab=build)
+        ui.type(r"printf '\033]7501;state=idle:app=codex\007\033]0;⠋ tuty\007'")
+        until(lambda: ui.by_id("tab-"+build)[0]["label"] == "tuty")
+        ui.shot("codex-idle-title")
+        layout("rename_tab", tab=build, name="⠋ Build")
+        until(lambda: ui.by_id("tab-"+build)[0]["label"] == "⠋ Build")
+        layout("rename_tab", tab=build, name="Build")
+        checks.append("idle Codex startup spinner removed only from automatic titles")
+
         ui.click("new-tab")
         until(lambda: "Split Right" in ui.menu())
         assert "New Terminal Tab" in ui.menu()
@@ -404,11 +413,20 @@ def main():
             subprocess.run([BIN / "tuty", "--socket", root / "control.sock", "session", "type", command,
                             "--id", session(surface), "--enter"], check=True, timeout=5)
 
+        def check_agent_bounds(stacked=False):
+            a, b = [ui.by_id("agent-"+pane)[0]["bounds"] for pane in (left, right)]
+            width, height = (16, 8) if stacked else (8, 16)
+            assert all((box["width"], box["height"]) == (width, height) for box in (a, b)), (a, b)
+            assert (b["x"] - a["x"], b["y"] - a["y"]) == ((0, 8) if stacked else (8, 0)), (a, b)
+            return a["x"]
+
+        icon_x = check_agent_bounds()
         report(left, "working")
         report(right, "working")
         report(right, "done")
-        until(lambda: ui.by_id("agent-"+right))
-        assert not ui.by_id("agent-"+left)
+        until(lambda: "Completed" in ui.by_id("agent-"+right)[0]["label"])
+        assert "Working" not in ui.by_id("agent-"+left)[0]["label"]
+        assert check_agent_bounds() == icon_x
         ui.shot("agent-hidden")
         ui.command("key cmd-,")
         until(lambda: ui.by_id("Agents"))
@@ -423,19 +441,14 @@ def main():
         assert "Working" in ui.by_id("agent-"+left)[0]["label"]
         assert "Completed" in ui.by_id("agent-"+right)[0]["label"]
         ui.shot("agent-split")
-        ui.command("key cmd-,")
-        until(lambda: ui.by_id("Agents"))
-        ui.click("Agents")
-        ui.command("scroll 600 400 0 -500 line")
-        ui.frame()
-        ui.click("placement-After")
-        ui.escape()
-        until(lambda: ui.ready(right))
-        ui.shot("agent-after")
+        assert check_agent_bounds() == icon_x
+        ui.command("move id:agent-"+left)
+        until(lambda: any("Working" in e["label"] and "Completed" in e["label"]
+                          for e in ui.by_id("hint-content")))
         ui.click("agent-"+left)
         until(lambda: ui.ready(left))
         ui.click("agent-"+right)
-        until(lambda: ui.ready(right) and not ui.by_id("agent-"+right))
+        until(lambda: ui.ready(right) and "Idle" in ui.by_id("agent-"+right)[0]["label"])
         def cli(*args):
             subprocess.run([BIN / "tuty", "--socket", root / "control.sock", *args],
                            stdout=subprocess.DEVNULL, check=True, timeout=5)
@@ -460,13 +473,19 @@ def main():
         cli("session", "agent-status", "failed", "--id", session(right))
         cli("session", "split", "visibility", "on", "--target", session(left), "--axis", "horizontal")
         until(lambda: ui.by_id("agent-"+right) and "Bottom" in ui.by_id("agent-"+right)[0]["label"])
+        assert check_agent_bounds(stacked=True) == icon_x
         ui.shot("agents-stacked")
+        ui.click("agent-"+left)
+        until(lambda: ui.ready(left))
+        ui.click("agent-"+right)
+        until(lambda: ui.ready(right))
         cli("session", "split", "visibility", "off", "--target", session(left))
         ui.click("tab-"+second)
         until(lambda: ui.ready(other))
         cli("session", "type", "echo; echo 'Press enter to confirm'", "--id", session(left), "--enter")
         report(left, "blocked:kind=permission")
         until(lambda: "Waiting for input" in ui.by_id("agent-"+left)[0]["label"])
+        assert check_agent_bounds(stacked=True) == icon_x
         ui.shot("agents-waiting")
         ui.click("tab-"+build)
         until(lambda: ui.ready(left))
@@ -476,7 +495,8 @@ def main():
         cli("session", "focus", "right", "--target", session(left))
         until(lambda: ui.ready(right))
         report(left, "idle")
-        until(lambda: not ui.by_id("agent-"+left))
+        until(lambda: "Idle" in ui.by_id("agent-"+left)[0]["label"])
+        assert check_agent_bounds() == icon_x
         checks.append("Codex hook cleanup, independent OSC indicators, invalid state rejection and pane focus")
         ui.hover("switch-pane", "Switch to Left Pane")
         ui.shot("split")

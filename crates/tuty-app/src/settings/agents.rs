@@ -1,7 +1,6 @@
 //! Agent display preferences, native integrations and legacy hook cleanup.
 use super::*;
 use anyhow::{Context as _, Result, ensure};
-use gpui_kit::component::Icon;
 use serde_json::Value;
 use std::{fs, io::Write, path::Path};
 use tuty_protocol::AgentState;
@@ -17,28 +16,17 @@ pub(crate) enum Clear {
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Placement {
-    Replace,
-    After,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
 enum DisplayMode {
     Hidden,
     Neutral,
     Colored,
 }
 
-const STATES: [(AgentState, &str, IconName); 4] = [
-    (AgentState::Working, "Working", IconName::LoaderCircle),
-    (
-        AgentState::Waiting,
-        "Waiting for input",
-        IconName::CircleQuestionMark,
-    ),
-    (AgentState::Completed, "Completed", IconName::Check),
-    (AgentState::Failed, "Failed", IconName::TriangleAlert),
+const STATES: [(AgentState, &str); 4] = [
+    (AgentState::Working, "Working"),
+    (AgentState::Waiting, "Waiting for input"),
+    (AgentState::Completed, "Completed"),
+    (AgentState::Failed, "Failed"),
 ];
 
 impl Agents {
@@ -49,20 +37,11 @@ impl Agents {
     ) -> &'a str {
         use tuty_protocol::AgentSource;
         let Some(agent) = agent else { return title };
-        if !self.show
-            || agent.source != Some(AgentSource::Osc)
-            || agent.name.as_deref() != Some("Codex")
-            || !STATES
-                .iter()
-                .position(|s| s.0 == agent.state)
-                .is_some_and(|i| self.modes[i] != DisplayMode::Hidden)
-        {
+        if agent.source != Some(AgentSource::Osc) || agent.name.as_deref() != Some("Codex") {
             return title;
         }
-        let Some((prefix, rest)) = title.split_once(' ') else {
-            return title;
-        };
-        if matches!(agent.state, AgentState::Working | AgentState::Waiting)
+        // Codex can animate the title even while its native status is idle.
+        if let Some((prefix, rest)) = title.split_once(' ')
             && matches!(
                 prefix,
                 "⠋" | "⠙" | "⠹" | "⠸" | "⠼" | "⠴" | "⠦" | "⠧" | "⠇" | "⠏"
@@ -72,6 +51,11 @@ impl Agents {
             return rest;
         }
         if agent.state == AgentState::Waiting
+            && self.show
+            && STATES
+                .iter()
+                .position(|s| s.0 == agent.state)
+                .is_some_and(|i| self.modes[i] != DisplayMode::Hidden)
             && let Some((frame, name)) = title.split_once("Action Required | ")
             && frame.starts_with('[')
             && frame.ends_with("] ")
@@ -87,17 +71,14 @@ impl Agents {
         &self,
         state: AgentState,
         theme: &Theme,
-    ) -> Option<(&'static str, Icon)> {
+    ) -> Option<(&'static str, Hsla)> {
         let i = STATES.iter().position(|entry| entry.0 == state)?;
         let color = match self.modes[i] {
             DisplayMode::Hidden => return None,
             DisplayMode::Neutral => theme.muted_foreground,
             DisplayMode::Colored => rgb(self.colors[i]).into(),
         };
-        Some((
-            STATES[i].1,
-            Icon::new(STATES[i].2).with_size(px(12.)).text_color(color),
-        ))
+        Some((STATES[i].1, color))
     }
 }
 
@@ -107,7 +88,6 @@ pub(crate) struct Agents {
     pub show: bool,
     pub focus: bool,
     pub clear: Clear,
-    pub placement: Placement,
     pub animate: bool,
     modes: [DisplayMode; 4],
     colors: [u32; 4],
@@ -121,12 +101,11 @@ impl Default for Agents {
             show: true,
             focus: true,
             clear: Clear::Visit,
-            placement: Placement::Replace,
             animate: true,
             modes: [
                 DisplayMode::Neutral,
                 DisplayMode::Colored,
-                DisplayMode::Neutral,
+                DisplayMode::Colored,
                 DisplayMode::Colored,
             ],
             colors: [PALETTE[0], PALETTE[1], PALETTE[2], PALETTE[3]],
@@ -414,33 +393,7 @@ impl Panel {
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_sm().child("Indicator placement"))
-            .child(
-                div().flex().flex_wrap().gap_1().children(
-                    [
-                        (
-                            "placement-Replace",
-                            "Replace session icon",
-                            Placement::Replace,
-                        ),
-                        ("placement-After", "After session icon", Placement::After),
-                    ]
-                    .map(|(id, label, placement)| {
-                        Button::new(id)
-                            .small()
-                            .outline()
-                            .label(label)
-                            .selected(prefs.placement == placement)
-                            .aria_selected(prefs.placement == placement)
-                            .on_click(cx.listener(move |p, _, w, cx| {
-                                p.store.update(cx, |s, cx| {
-                                    s.change(w, cx, |a| a.agents.placement = placement)
-                                })
-                            }))
-                    }),
-                ),
-            )
-            .children(STATES.into_iter().enumerate().map(|(i, (state, name, _))| {
+            .children(STATES.into_iter().enumerate().map(|(i, (state, name))| {
                 div()
                     .flex()
                     .items_center()
@@ -448,8 +401,16 @@ impl Panel {
                     .gap_1()
                     .child(
                         div()
-                            .w(px(16.))
-                            .children(prefs.indicator(state, cx.theme()).map(|(_, icon)| icon)),
+                            .size(px(16.))
+                            .border_1()
+                            .border_color(cx.theme().muted_foreground)
+                            .rounded(px(3.))
+                            .p(px(1.))
+                            .children(
+                                prefs
+                                    .indicator(state, cx.theme())
+                                    .map(|(_, color)| div().size_full().rounded(px(1.)).bg(color)),
+                            ),
                     )
                     .child(div().w(px(135.)).child(name))
                     .children(
@@ -543,11 +504,7 @@ mod tests {
     fn native_titles_and_defaults() {
         use tuty_protocol::{AgentSource, AgentState, AgentStatus};
         let mut prefs: super::Agents = toml::from_str("").unwrap();
-        assert!(
-            prefs.animate
-                && prefs.placement == super::Placement::Replace
-                && prefs.clear == super::Clear::Visit
-        );
+        assert!(prefs.animate && prefs.clear == super::Clear::Visit);
         let mut agent = AgentStatus {
             source: Some(AgentSource::Osc),
             name: Some("Codex".into()),
@@ -557,16 +514,39 @@ mod tests {
         let title = "⠋ Review | tuty";
         assert_eq!(prefs.display_title(title, Some(&agent)), "Review | tuty");
         assert_eq!(prefs.display_title(title, None), title);
+        // Codex animates its title during startup while OSC 7501 still reports idle.
+        agent.state = AgentState::Idle;
+        assert_eq!(prefs.display_title("⠋ tuty", Some(&agent)), "tuty");
+        assert_eq!(prefs.display_title("tuty ⠋", Some(&agent)), "tuty ⠋");
+        assert_eq!(prefs.display_title("⠋ ", Some(&agent)), "⠋ ");
+        agent.state = AgentState::Working;
         prefs.modes[0] = super::DisplayMode::Hidden;
-        assert_eq!(prefs.display_title(title, Some(&agent)), title);
+        assert_eq!(prefs.display_title(title, Some(&agent)), "Review | tuty");
         agent.state = AgentState::Waiting;
         assert_eq!(
             prefs.display_title("[ . ] Action Required | Review", Some(&agent)),
             "Review"
         );
+        prefs.show = false;
+        assert_eq!(prefs.display_title("⠙ tuty", Some(&agent)), "tuty");
+        let waiting = "[ . ] Action Required | Review";
+        assert_eq!(prefs.display_title(waiting, Some(&agent)), waiting);
+        prefs.show = true;
+        agent.name = Some("Other".into());
+        assert_eq!(prefs.display_title(title, Some(&agent)), title);
+        agent.name = Some("Codex".into());
         agent.source = Some(AgentSource::Cli);
         assert_eq!(prefs.display_title(title, Some(&agent)), title);
     }
+    #[test]
+    fn default_indicator_fills() {
+        use super::DisplayMode::{Colored, Neutral};
+        let prefs = super::Agents::default();
+        assert!(prefs.modes == [Neutral, Colored, Colored, Colored]);
+        assert_eq!(&prefs.colors[1..], &[0xe29b26, 0x33ac77, 0xe45454]);
+        assert!(!toml::to_string(&prefs).unwrap().contains("placement"));
+    }
+
     #[test]
     fn remove_only_tuty_handlers() {
         use serde_json::json;

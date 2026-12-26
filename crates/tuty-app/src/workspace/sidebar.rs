@@ -428,117 +428,162 @@ impl WorkspaceView {
         }
     }
 
-    fn agent_indicators(&self, tab: &Tab, cx: &Context<Self>) -> Option<Div> {
-        let prefs = &settings::current(cx).agents;
-        if !prefs.show {
+    fn tab_icon(&self, tab: &Tab, exited: bool, selected: bool, cx: &Context<Self>) -> Option<Div> {
+        let prefs = settings::current(cx);
+        let agents = &prefs.agents;
+        let split = tab.right.is_some();
+        let show_icon = prefs.interface.session_icons || exited;
+        if !show_icon && !agents.show {
             return None;
         }
-        let indicator = |surface| {
-            let agent = self.activity(surface)?.agent.as_ref()?;
-            let (label, icon) = prefs.indicator(agent.state, cx.theme())?;
-            Some((agent, label, icon))
-        };
-        let left = indicator(tab.left);
-        let right = tab.right.and_then(indicator);
-        if left.is_none() && right.is_none() {
-            return None;
+        let frame = div()
+            .size(px(16.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center();
+        let outline = cx.theme().muted_foreground;
+        struct Pane {
+            surface: tuty_protocol::SurfaceId,
+            state: AgentState,
+            label: String,
+            color: Option<Hsla>,
         }
-        let fill = prefs.placement == settings::agents::Placement::Replace
-            && settings::current(cx).interface.session_icons;
-        let paired = fill || left.is_some() && right.is_some();
-        let animate = prefs.animate && !cx.reduce_motion();
-        let stacked =
-            paired && tab.right.is_some() && tab.split_axis == tuty_protocol::SplitAxis::Horizontal;
-        let slot = |surface, item: Option<(&tuty_protocol::AgentStatus, &str, Icon)>| {
-            let slot = div()
-                .w(px(16.))
-                .h(px(if stacked { 11. } else { 18. }))
-                .flex()
-                .items_center()
-                .justify_center();
-            let Some((agent, label, icon)) = item else {
-                return slot.child(
-                    Icon::new(
-                        self.extension_icon(surface)
-                            .unwrap_or(IconName::SquareTerminal),
-                    )
-                    .with_size(px(if stacked { 10. } else { 12. }))
-                    .text_color(cx.theme().muted_foreground),
-                );
-            };
-            let hint = format!(
-                "{}{} · {label}",
-                pane_label(tab, surface),
-                agent.name.as_deref().unwrap_or("Agent")
-            );
-            let hint = agent
-                .reason
-                .as_ref()
-                .map_or_else(|| hint.clone(), |reason| format!("{hint} · {reason}"));
-            let session = self
-                .layout
-                .as_ref()
-                .and_then(|l| l.surface(surface)?.session);
-            let icon = icon.with_size(px(if stacked { 10. } else { 12. }));
-            let animation = || Animation::new(std::time::Duration::from_secs(2)).repeat();
-            let icon = match agent.state {
-                AgentState::Working if animate => icon
-                    .with_animation("rotate", animation(), |icon, phase| {
-                        icon.rotate(percentage(phase))
-                    })
-                    .into_any_element(),
-                AgentState::Waiting if animate => div()
-                    .child(icon)
-                    .with_animation("pulse", animation(), |d, phase| {
-                        d.opacity(0.78 + 0.22 * (phase * std::f32::consts::TAU).cos())
-                    })
-                    .into_any_element(),
-                _ => icon.into_any_element(),
-            };
-            slot.child(
-                self.hint(format!("agent-{surface}"), hint.clone())
-                    .test_support()
-                    .role(Role::Button)
-                    .aria_label(hint)
-                    .cursor_pointer()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon)
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        cx.stop_propagation();
-                        if let Some(id) = session {
-                            v.clear_agent(id, settings::agents::Clear::Manual, cx);
-                            v.navigate(Request::Layout(LayoutAction::Focus { surface }), w, cx);
-                        }
-                    })),
-            )
-        };
-        Some(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .when(stacked, |d| d.flex_col())
-                .when(paired || left.is_some(), |d| d.child(slot(tab.left, left)))
-                .when_some(
-                    tab.right.filter(|_| paired || right.is_some()),
-                    |d, surface| {
-                        let separator = div()
-                            .bg(cx.theme().muted_foreground.opacity(0.52))
-                            .flex_shrink_0();
-                        d.when(paired, |d| {
-                            d.child(if stacked {
-                                separator.w(px(12.)).h(px(1.))
-                            } else {
-                                separator.w(px(1.)).h(px(12.))
-                            })
-                        })
-                        .child(slot(surface, right))
+        let panes = tab
+            .surfaces()
+            .map(|surface| {
+                let agent = self
+                    .activity(surface)
+                    .and_then(|a| a.agent.as_ref())
+                    .filter(|_| agents.show);
+                let state = agent.map_or(AgentState::Idle, |a| a.state);
+                let indicator = agents.indicator(state, cx.theme());
+                let mut label = pane_label(tab, surface).to_owned();
+                if let Some((name, _)) = indicator {
+                    label.push_str(agent.and_then(|a| a.name.as_deref()).unwrap_or("Agent"));
+                    label.push_str(" · ");
+                    label.push_str(name);
+                    if let Some(reason) = agent.and_then(|a| a.reason.as_deref()) {
+                        label.push_str(" · ");
+                        label.push_str(reason);
+                    }
+                } else if agents.show
+                    && state == AgentState::Idle
+                    && self.extension_icon(surface).is_none()
+                {
+                    label.push_str("Idle");
+                } else {
+                    label.push_str("Pane");
+                }
+                Pane {
+                    surface,
+                    state,
+                    label,
+                    color: indicator.map(|(_, color)| color),
+                }
+            })
+            .collect::<Vec<_>>();
+        if panes.iter().all(|pane| pane.color.is_none()) {
+            if !show_icon {
+                // Keep the title aligned when a visible status arrives.
+                return Some(frame);
+            }
+            if !split {
+                let icon = if exited {
+                    IconName::CircleStop
+                } else {
+                    self.extension_icon(tab.focus)
+                        .unwrap_or(IconName::SquareTerminal)
+                };
+                return Some(frame.child(Icon::new(icon).with_size(px(16.)).text_color(
+                    if selected {
+                        cx.theme().primary
+                    } else {
+                        outline
                     },
-                ),
+                )));
+            }
+        }
+        let stacked = split && tab.split_axis == tuty_protocol::SplitAxis::Horizontal;
+        let hint = panes
+            .iter()
+            .map(|pane| pane.label.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let animate = agents.animate && !cx.reduce_motion();
+        Some(
+            frame
+                .when(stacked, |d| d.flex_col())
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(outline),
+                )
+                .when(split, |d| {
+                    let divider = div().absolute().bg(outline);
+                    d.child(if stacked {
+                        divider.left_0().top(px(7.5)).w_full().h(px(1.))
+                    } else {
+                        divider.top_0().left(px(7.5)).h_full().w(px(1.))
+                    })
+                })
+                .children(panes.into_iter().map(
+                    |Pane {
+                         surface,
+                         state,
+                         label,
+                         color,
+                     }| {
+                        let session = self
+                            .layout
+                            .as_ref()
+                            .and_then(|l| l.surface(surface)?.session);
+                        self.hint(format!("agent-{surface}"), hint.clone())
+                            .test_support()
+                            .role(Role::Button)
+                            .aria_label(label)
+                            .cursor_pointer()
+                            .flex_1()
+                            .when(stacked, |d| d.w_full())
+                            .when(!stacked, |d| d.h_full())
+                            .p(px(2.))
+                            .when_some(color, |d, color| {
+                                let fill = div().size_full().rounded(px(1.)).bg(color);
+                                if animate
+                                    && matches!(state, AgentState::Working | AgentState::Waiting)
+                                {
+                                    d.child(
+                                        fill.with_animation(
+                                            "breathe",
+                                            Animation::new(std::time::Duration::from_millis(2400))
+                                                .repeat(),
+                                            |d, phase| {
+                                                d.opacity(
+                                                    0.75 + 0.25
+                                                        * (phase * std::f32::consts::TAU).cos(),
+                                                )
+                                            },
+                                        ),
+                                    )
+                                } else {
+                                    d.child(fill)
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                cx.stop_propagation();
+                                if color.is_some()
+                                    && let Some(id) = session
+                                {
+                                    v.clear_agent(id, settings::agents::Clear::Manual, cx);
+                                }
+                                v.navigate(Request::Layout(LayoutAction::Focus { surface }), w, cx);
+                            }))
+                    },
+                )),
         )
     }
 
@@ -679,14 +724,6 @@ impl WorkspaceView {
             .panes
             .get(&tab.focus)
             .is_some_and(|pane| pane.view.read(cx).exited());
-        let icon = if exited {
-            IconName::CircleStop
-        } else if tab.right.is_some() {
-            IconName::Columns2
-        } else {
-            self.extension_icon(tab.focus)
-                .unwrap_or(IconName::SquareTerminal)
-        };
         let action = if tab.surfaces().any(|s| self.extension_icon(s).is_some()) {
             "Close tab"
         } else if tab.right.is_some() {
@@ -696,11 +733,7 @@ impl WorkspaceView {
         } else {
             "Close tab and stop the session"
         };
-        let indicators = self.agent_indicators(tab, cx);
-        let show_icon = exited
-            || (prefs.interface.session_icons
-                && (indicators.is_none()
-                    || prefs.agents.placement == settings::agents::Placement::After));
+        let icon = self.tab_icon(tab, exited, selected, cx);
         let row =
             self.tab_drag_source(source, title.clone(), cx)
                 .ml(px(19.))
@@ -737,18 +770,8 @@ impl WorkspaceView {
                                 .min_w_0()
                                 .h_full()
                                 .flex()
-                                .children(show_icon.then(|| {
-                                    Icon::new(icon)
-                                        .with_size(px(14.))
-                                        .flex_shrink_0()
-                                        .text_color(if selected {
-                                            theme.primary
-                                        } else {
-                                            theme.muted_foreground
-                                        })
-                                }))
-                                .when(show_icon || indicators.is_some(), |d| d.gap(px(5.)))
-                                .children(indicators)
+                                .gap(px(5.))
+                                .children(icon)
                                 .items_center()
                                 .flex_1()
                                 .child(
