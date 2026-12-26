@@ -33,7 +33,7 @@ surface cursor --target SURFACE|active|quick
 surface cursor --target SESSION|active --pane-id SURFACE
 ```
 
-Sidebar collapse keeps the active project expanded. Tab ratios use thousandths. Terminal move relocates an existing surface. Terminal close detaches it while leaving its process running. Restore can launch a new shell for an exited binding. Cursor columns are zero-based. Terminal run executes a shell command at project root. Prefer direct argv for structured arguments.
+Sidebar collapse keeps the active project expanded. Tab ratios use thousandths. Terminal move relocates an existing surface. Terminal close detaches it while leaving its process running. Restore can replace an exited or failed binding with a new session ID. For temporary disconnects, [reconnect to the same session](troubleshooting.md). Cursor columns are zero-based. Terminal run executes a shell command at project root. Prefer direct argv for structured arguments.
 
 ## Sessions
 
@@ -67,7 +67,7 @@ recent open [ID_OR_PREFIX]
 recent clear
 ```
 
-New accepts `--command STRING` as a shell alternative to argv. Duplicate starts a fresh shell. Relative placement uses the anchor's workspace. Move and close operate on whole tabs and accept repeated targets. Split launch uses the invoking directory and requires a single-pane primary terminal. It keeps that pane selected locally without changing the active workspace, tab or pane. Split close removes the secondary pane regardless of which pane identified the tab. Check busy processes and scope before force. For undoable closes use the returned `undoID` within the grace period. Check `pending` even on close failure. Recent history is separate from undo.
+New accepts `--command STRING` as a shell alternative to argv. Duplicate starts a fresh shell. Relative placement uses the anchor's workspace. Move and close operate on whole tabs and accept repeated targets. Split launch uses the invoking directory and requires a single-pane primary terminal. It keeps that pane selected locally without changing the active workspace, tab or pane. Split close removes the secondary pane regardless of which pane identified the tab. A failed owner may leave a running child. Never add `--force` without authorization to close the affected sessions despite that risk. For undoable closes use the returned `undoID` within the grace period. Check `pending` even on close failure. Recent history is separate from undo.
 
 ## I/O and activity
 

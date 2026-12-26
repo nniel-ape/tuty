@@ -123,6 +123,16 @@ struct SessionCache {
     cwd_confirmed: bool,
 }
 
+fn child_exited(info: &SessionInfo) -> bool {
+    // A positive PID can be reused. Probe only for absence, never send a signal.
+    matches!(info.status, Status::Exited { .. })
+        || (2..=i32::MAX as u32).contains(&info.pid)
+            && matches!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(info.pid as i32), None),
+                Err(nix::errno::Errno::ESRCH)
+            )
+}
+
 fn sibling() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("TUTY_SESSION_BIN") {
         return Ok(path.into());
@@ -176,8 +186,12 @@ fn session_endpoint(control: &Path, id: SessionId) -> Result<PathBuf> {
 use std::os::unix::fs::DirBuilderExt;
 
 impl Session {
-    /// Rediscover owners and retain records needed to confirm committed closes.
-    pub fn discover(control: &Path, pending_close: &[SessionId]) -> Result<Vec<Self>> {
+    /// Rediscover owners and preserve records referenced by the workspace or pending closes.
+    pub fn discover(
+        control: &Path,
+        protected: &[SessionId],
+        bound: &[SessionId],
+    ) -> Result<Vec<Self>> {
         let directory = session_directory(control)?;
         let mut sessions = Vec::new();
         for entry in fs::read_dir(&directory)? {
@@ -185,51 +199,80 @@ impl Session {
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
-            let Record {
-                target,
-                info,
-                revision,
-            } = serde_json::from_reader(File::open(&path)?)?;
-            let session = Self {
-                id: info.id,
-                target,
-                endpoint: session_endpoint(control, info.id)?,
-                record: path.clone(),
-                cached: Mutex::new(SessionCache {
-                    info,
-                    revision,
-                    cwd_confirmed: false,
-                }),
-            };
-            if session.is_owned()? {
-                sessions.push(session);
-                continue;
-            }
-
-            // Opening the old metadata inode does not pin the daemon's
-            // state. Re-read after the lifetime lock has been released.
-            let mut record = session.read_record()?;
-            let owner_lost = matches!(record.info.status, Status::Running);
-            if pending_close.contains(&session.id) || (!owner_lost && !session.discard_requested())
+            let record = serde_json::from_reader(File::open(&path)?)?;
+            let session = Self::from_record(control, path, record)?;
+            let id = session.id;
+            if let Some(session) =
+                session.reconcile(protected.contains(&id), bound.contains(&id))?
             {
-                if owner_lost {
-                    // Closing still needs the child PID. An absent owner
-                    // cannot confirm that its child stopped.
-                    record.info.status = Status::Failed {
-                        message: "terminal owner exited without a result".into(),
-                    };
-                }
-                *session.cached.lock().unwrap_or_else(|e| e.into_inner()) = SessionCache {
-                    info: record.info,
-                    revision: record.revision,
-                    cwd_confirmed: !owner_lost,
-                };
                 sessions.push(session);
-            } else {
-                session.remove_records()?;
             }
         }
         Ok(sessions)
+    }
+
+    fn from_record(control: &Path, path: PathBuf, record: Record) -> Result<Self> {
+        Ok(Self {
+            id: record.info.id,
+            target: record.target,
+            endpoint: session_endpoint(control, record.info.id)?,
+            record: path,
+            cached: Mutex::new(SessionCache {
+                info: record.info,
+                revision: record.revision,
+                cwd_confirmed: false,
+            }),
+        })
+    }
+
+    fn reconcile(self, protected: bool, bound: bool) -> Result<Option<Self>> {
+        if self.is_owned()? {
+            return Ok(Some(self));
+        }
+
+        // Opening the old metadata inode does not pin the daemon's
+        // state. Re-read after the lifetime lock has been released.
+        let mut record = self.read_record()?;
+        let owner_lost = matches!(record.info.status, Status::Running);
+        if protected
+            || (owner_lost && bound && record.info.pid != 0 && !child_exited(&record.info))
+            || (!owner_lost && !self.discard_requested())
+        {
+            if owner_lost {
+                record.info.status = Status::Failed {
+                    message: "Terminal owner lost. The process may still be running.".into(),
+                };
+            }
+            *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = SessionCache {
+                info: record.info,
+                revision: record.revision,
+                cwd_confirmed: !owner_lost,
+            };
+            Ok(Some(self))
+        } else {
+            self.remove_records()?;
+            Ok(None)
+        }
+    }
+
+    fn record_path(control: &Path, id: SessionId) -> Result<PathBuf> {
+        Ok(session_directory(control)?
+            .join(id.to_string().replace('-', ""))
+            .with_extension("json"))
+    }
+
+    /// Examine only the attempted launch. A failed spawn may not have written
+    /// its first record, and unrelated sessions must never affect rollback.
+    pub fn recover_launch(control: &Path, id: SessionId) -> Result<Option<Self>> {
+        let path = Self::record_path(control, id)?;
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let record: Record = serde_json::from_reader(file)?;
+        anyhow::ensure!(record.info.id == id, "terminal session identity mismatch");
+        Self::from_record(control, path, record)?.reconcile(false, true)
     }
 
     pub fn is_owned(&self) -> Result<bool> {
@@ -255,9 +298,7 @@ impl Session {
     ) -> Result<Self> {
         target.session = Some(id);
         let endpoint = session_endpoint(control, id)?;
-        let record = session_directory(control)?
-            .join(id.to_string().replace('-', ""))
-            .with_extension("json");
+        let record = Self::record_path(control, id)?;
         let initial = SessionInfo {
             id,
             pid: 0,
@@ -412,8 +453,11 @@ impl Session {
                     anyhow::bail!("terminal owner is unavailable");
                 } else {
                     let mut info = self.info();
+                    if info.pid == 0 {
+                        info.pid = record.info.pid;
+                    }
                     info.status = Status::Failed {
-                        message: "terminal owner exited without a result".into(),
+                        message: "Terminal owner lost. The process may still be running.".into(),
                     };
                     (info, None, false)
                 }
@@ -444,10 +488,19 @@ impl Session {
         self.record.with_extension("discard").exists()
     }
 
-    /// A pane can use this session if its owner still holds the PTY or left a retained viewport.
+    /// A lost owner can leave an unreachable child. Keep its identity until
+    /// absence is confirmed even when another shell replaces it in the layout.
+    pub fn needs_exit_tracking(&self) -> bool {
+        let info = self.info();
+        // An abandoned PID-zero launch record has no child identity to track.
+        info.pid != 0 && matches!(info.status, Status::Failed { .. }) && !child_exited(&info)
+    }
+
+    /// Keep a lost binding visible on Undo if its child might still exist.
     pub fn can_restore_surface(&self) -> bool {
         !self.discard_requested()
-            && (!matches!(self.is_owned(), Ok(false))
+            && (self.needs_exit_tracking()
+                || !matches!(self.is_owned(), Ok(false))
                 || matches!(self.record.with_extension("exit").try_exists(), Ok(true)))
     }
 
@@ -475,12 +528,7 @@ impl Session {
             .read_record()
             .map(|record| record.info)
             .unwrap_or_else(|_| self.info());
-        matches!(info.status, Status::Exited { .. })
-            || (info.pid > 1
-                && matches!(
-                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(info.pid as i32), None),
-                    Err(nix::errno::Errno::ESRCH)
-                ))
+        child_exited(&info)
     }
 
     /// Request termination and report whether it has already been confirmed.
@@ -520,7 +568,13 @@ impl Session {
     pub fn close_state(&self) -> CloseState {
         match self.call(Operation::CloseState) {
             Ok(Reply::CloseState(state)) => state,
-            _ if !self.is_owned().unwrap_or(true) => CloseState::Idle,
+            _ if matches!(self.is_owned(), Ok(false))
+                && self
+                    .read_record()
+                    .is_ok_and(|record| child_exited(&record.info)) =>
+            {
+                CloseState::Idle
+            }
             _ => CloseState::Busy,
         }
     }
@@ -616,10 +670,9 @@ impl Session {
         match self.call(operation) {
             Ok(Reply::Done) => Ok(()),
             Ok(Reply::Error(code)) => Err(code),
-            _ if !matches!(
-                self.try_info().map(|info| info.status),
-                Ok(Status::Running) | Err(_)
-            ) =>
+            _ if self
+                .try_info()
+                .is_ok_and(|info| info.status != Status::Running && child_exited(&info)) =>
             {
                 Err(ErrorCode::Exited)
             }

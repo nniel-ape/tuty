@@ -23,7 +23,7 @@ left=$("$tuty" session new --after "$caller" --no-select --cwd "$PWD" -- "$left_
 right=$("$tuty" session split launch --target "$left" -- "$right_program") || exit 1
 ```
 
-The split preserves the current selection even if the user moved elsewhere. Verify both IDs with `"$agent" list` before sending mail. If the second launch fails, inspect the left session before retrying.
+The split preserves the current selection even if the user moved elsewhere. Verify both IDs with `"$agent" list` before sending mail. If the second launch times out, [check both panes and their PIDs](troubleshooting.md) before retrying.
 
 ## Move a whole split tab and retain both addresses
 

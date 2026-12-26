@@ -306,10 +306,21 @@ impl TerminalView {
         self.connected && self.snapshot_ready && !self.exited()
     }
 
-    pub fn exited(&self) -> bool {
-        self.screen
+    fn final_status(&self) -> Option<&Status> {
+        self.active
             .as_ref()
-            .is_some_and(|screen| !matches!(screen.status, Status::Running))
+            .map(|session| &session.status)
+            .filter(|status| **status != Status::Running)
+            .or_else(|| {
+                self.screen
+                    .as_ref()
+                    .map(|screen| &screen.status)
+                    .filter(|status| **status != Status::Running)
+            })
+    }
+
+    pub fn exited(&self) -> bool {
+        self.final_status().is_some()
     }
 
     pub(super) fn title(&self) -> Option<&str> {
@@ -333,6 +344,9 @@ impl TerminalView {
             changed = true;
         }
         if let Some(active) = updates.active {
+            if active.status != Status::Running {
+                cx.emit(PaneEvent::StateChanged);
+            }
             self.snapshot_ready = false;
             self.right_pressed = false;
             self.left_pressed = false;
@@ -1182,10 +1196,8 @@ impl TerminalView {
             }
             .into();
         }
-        let Some(screen) = &self.screen else {
-            return "Connected".into();
-        };
-        match &screen.status {
+        match self.final_status().unwrap_or(&Status::Running) {
+            Status::Running if self.screen.is_none() => "Connected".into(),
             Status::Running => self.title().unwrap_or("Terminal").to_owned(),
             Status::Exited { code } => format!("Exited ({code})"),
             Status::Failed { message } => format!("Failed · {message}"),
@@ -1346,13 +1358,17 @@ impl Render for TerminalView {
                     .overflow_hidden()
                     .test_support()
                     .role(Role::Group)
-                    .aria_label(if self.exited() {
-                        "Terminal exited"
-                    } else if self.running() {
-                        "Terminal ready"
-                    } else {
-                        "Terminal pending"
-                    })
+                    .aria_label(
+                        if matches!(self.final_status(), Some(Status::Failed { .. })) {
+                            "Terminal failed"
+                        } else if self.exited() {
+                            "Terminal exited"
+                        } else if self.running() {
+                            "Terminal ready"
+                        } else {
+                            "Terminal pending"
+                        },
+                    )
                     .bg(canvas_background)
                     .p(px(f32::from(padding)))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))

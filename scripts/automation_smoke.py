@@ -620,6 +620,8 @@ def close_after_losing_helper(root, socket, workspace, finish, cli):
                       for item in cli("session", "list", json_result=True)))
     size = heartbeat.stat().st_size
     until(lambda: heartbeat.stat().st_size > size)
+    assert "--force" in cli("session", "close", "--target", session["id"], expect_error=True)
+    assert session["id"] not in json.loads((root / "layout.json").read_text()).get("pending_close", [])
     result = subprocess.run(
         [BIN / "tuty", "--socket", socket, "--json", "session", "close", "--force",
          "--target", session["id"]], capture_output=True, text=True, timeout=5,

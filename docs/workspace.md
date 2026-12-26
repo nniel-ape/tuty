@@ -87,7 +87,7 @@ Closing a terminal-only tab shows **Undo** with the tab title and current shortc
 
 When the window closes, its terminal attachments are released. Reopening the window reconnects to the saved workspace and live sessions. The split ratio, selected tab, and focused pane are stored by the workspace service.
 
-Tuty checkpoints the terminal's current working directory. Reopening the app reconnects to live session owners and keeps their IDs. If a session is lost, its surface can start a new shell in the saved directory or the workspace root. The replacement gets a new session ID. A naturally exited session retains its final viewport for reading and copying. Earlier scrollback is available while its terminal owner is running. Closing the terminal releases the saved viewport.
+Tuty checkpoints the terminal's current working directory. Reopening the app reconnects to live session owners and keeps their IDs. If a session is lost, its surface can start a new shell in the saved directory or the workspace root. The replacement gets a new session ID. If the owner disappears without a final screen, **Restart Shell** becomes available once Tuty confirms the loss. The previous child may still be running. Tuty tracks its unconfirmed exit separately, and input for the old ID cannot reach the replacement. A naturally exited session retains its final viewport for reading and copying. Earlier scrollback is available while its terminal owner is running. Closing the terminal releases the saved viewport.
 
 ## Project configuration
 

@@ -98,11 +98,11 @@ impl Attached {
             u.message = Some(String::new());
         });
         let Some((mut channel, mut display)) = streams else {
-            let frame = session
-                .screen(None, 0)
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?
-                .context("no final screen")?;
-            out.publish(|u| u.screen = Some(Arc::new(frame.into())));
+            // The final status is authoritative even when a crashed owner
+            // could not archive its viewport.
+            if let Ok(Some(frame)) = session.screen(None, 0) {
+                out.publish(|u| u.screen = Some(Arc::new(frame.into())));
+            }
             return Ok(Self {
                 channel: None,
                 reader: None,
@@ -134,6 +134,13 @@ impl Attached {
                             && !matches!(screen.status, Status::Running)
                         {
                             out.publish(|u| u.screen = Some(Arc::new(screen.into())));
+                        } else if let Ok(info) = session.try_info()
+                            && info.status != Status::Running
+                        {
+                            out.publish(|u| {
+                                u.active = Some(info);
+                                u.message = Some(String::new());
+                            });
                         } else {
                             out.publish(|u| {
                                 u.connected = Some(false);

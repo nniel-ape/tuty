@@ -90,13 +90,13 @@ impl WorkspaceView {
                 format!("{} selected tabs", targets.len()),
                 "Close selected tabs?",
                 "Close Tabs",
-                "Processes may still be running. Closing these tabs stops all their terminal sessions.".to_owned(),
+                "Processes may still be running. Tuty will try to stop all terminal sessions in these tabs.".to_owned(),
             ),
             PendingClose::Workspace(t) => {
                 let Some(workspace) = layout.tree.workspace(t.workspace) else {
                     return;
                 };
-                let detail = "Processes may still be running. Closing this workspace closes all its tabs and tools and stops their terminal sessions.";
+                let detail = "Processes may still be running. Closing this workspace closes all its tabs and tools. Tuty will try to stop their terminal sessions.";
                 (
                     self.effective_workspace_name(workspace).to_owned(),
                     "Close workspace?",
@@ -119,7 +119,7 @@ impl WorkspaceView {
                         "Close pane?",
                         "Close Pane",
                         format!(
-                            "A process may still be running in {side}. Closing it stops its session."
+                            "A process may still be running in {side}. Tuty will try to stop its session."
                         ),
                     )
                 } else if tab.right.is_some() {
@@ -143,13 +143,13 @@ impl WorkspaceView {
                     (
                         "Close tab?",
                         "Close Tab",
-                        format!("{activity} Closing this tab stops {sessions}."),
+                        format!("{activity} Tuty will try to stop {sessions}."),
                     )
                 } else {
                     (
                         "Close tab?",
                         "Close Tab",
-                        "A process may still be running. Closing this tab stops the session."
+                        "A process may still be running. Tuty will try to stop the session."
                             .to_string(),
                     )
                 };

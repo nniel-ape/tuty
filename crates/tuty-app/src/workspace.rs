@@ -994,7 +994,7 @@ impl WorkspaceView {
             .children(restored.then(|| {
                 self.notice(
                     format!("restored-{id}"),
-                    "New shell started. The previous process is no longer running.".into(),
+                    "New shell started with a new session ID.".into(),
                     false,
                     cx,
                 )

@@ -42,6 +42,7 @@ struct Registry {
     running: HashSet<SessionId>,
     lifecycle: Arc<tokio::sync::Notify>,
     observing: HashSet<SessionId>,
+    awaiting_pid: HashSet<SessionId>,
     changes: tokio::sync::watch::Sender<()>,
     automation: Automation,
     sidebar_reveal: Option<SidebarReveal>,
@@ -96,14 +97,31 @@ impl Registry {
 
     fn register(&mut self, session: Arc<Session>) {
         self.running.insert(session.id);
-        self.automation.publish(
-            session.target,
-            EventKind::Started {
-                pid: session.info().pid,
-            },
-        );
+        let pid = session.info().pid;
+        if pid == 0 {
+            self.awaiting_pid.insert(session.id);
+        } else {
+            self.automation
+                .publish(session.target, EventKind::Started { pid });
+        }
         self.sessions.insert(session.id, session);
         self.lifecycle.notify_one();
+    }
+
+    fn observe_start(&mut self, id: SessionId, layout: &Model) {
+        if self.awaiting_pid.contains(&id) {
+            let session = &self.sessions[&id];
+            let info = session.info();
+            if info.pid != 0 {
+                self.awaiting_pid.remove(&id);
+                self.automation.publish(
+                    event_target(layout, session),
+                    EventKind::Started { pid: info.pid },
+                );
+            } else if info.status != Status::Running {
+                self.awaiting_pid.remove(&id);
+            }
+        }
     }
 
     fn subscribe_sessions(&mut self, registry: &Shared, store: &Arc<Mutex<Store>>) {
@@ -119,12 +137,12 @@ impl Registry {
                 let registry = Arc::downgrade(registry);
                 let store = Arc::downgrade(store);
                 match session.watch(move |exited, progress| {
-                    if let Some((snapshot, agent, binding)) = progress
-                        && let (Some(store), Some(registry)) = (store.upgrade(), registry.upgrade())
-                    {
+                    if let (Some(store), Some(registry)) = (store.upgrade(), registry.upgrade()) {
                         let store = store.lock().unwrap_or_else(|e| e.into_inner());
                         let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
-                        if registry.running.contains(&id)
+                        registry.observe_start(id, &store.model);
+                        if let Some((snapshot, agent, binding)) = progress
+                            && registry.running.contains(&id)
                             && let Some(session) = registry.sessions.get(&id)
                         {
                             let target = event_target(&store.model, session);
@@ -159,6 +177,11 @@ impl Registry {
 
     fn observe_exits(&mut self, layout: &Model) {
         self.running.retain(|id| {
+            // The watcher updates the cache before acquiring the registry.
+            // Let it publish the confirmed start before processing a fast exit.
+            if self.awaiting_pid.contains(id) {
+                return true;
+            }
             let session = &self.sessions[id];
             let status = session.status();
             if matches!(status, Status::Running) {
@@ -179,7 +202,9 @@ impl Registry {
 
     fn live_session(&self, id: SessionId) -> Result<(), ErrorCode> {
         let session = self.sessions.get(&id).ok_or(ErrorCode::UnknownSession)?;
-        match session.status() {
+        let info = session.info();
+        match info.status {
+            Status::Running if info.pid == 0 => Err(ErrorCode::SessionUnavailable),
             Status::Running => Ok(()),
             Status::Exited { .. } => Err(ErrorCode::Exited),
             Status::Failed { .. } => Err(ErrorCode::SessionUnavailable),
@@ -563,15 +588,25 @@ impl Server {
         }
         let mut store = Store::open(directory.join("layout.json"))?;
         store.expire_undoable_closes()?;
-        let sessions: HashMap<_, _> = Session::discover(path, &store.protected_close_sessions())?
-            .into_iter()
-            .map(|session| (session.id, Arc::new(session)))
-            .collect();
-        let running = sessions
-            .iter()
-            .filter(|(_, session)| matches!(session.status(), Status::Running))
-            .map(|(&id, _)| id)
-            .collect();
+        let bound: Vec<_> = store.model.bound_sessions().map(|(_, id)| id).collect();
+        let sessions: HashMap<_, _> =
+            Session::discover(path, &store.protected_close_sessions(), &bound)?
+                .into_iter()
+                .map(|session| (session.id, Arc::new(session)))
+                .collect();
+        let mut running = HashSet::new();
+        let mut awaiting_pid = HashSet::new();
+        for (&id, session) in &sessions {
+            let info = session.info();
+            if info.status == Status::Running {
+                running.insert(id);
+                // Only an owned startup placeholder needs a future Started event.
+                // Rediscovered live shells have already announced their PID.
+                if info.pid == 0 {
+                    awaiting_pid.insert(id);
+                }
+            }
+        }
         store.reconcile(|id| sessions.contains_key(&id))?;
         let completed: Vec<_> = store
             .pending_close()
@@ -601,6 +636,7 @@ impl Server {
                 attachments: HashMap::new(),
                 lifecycle: Default::default(),
                 observing: HashSet::new(),
+                awaiting_pid,
                 changes: tokio::sync::watch::channel(()).0,
                 running,
                 mailboxes: Default::default(),
@@ -1324,10 +1360,18 @@ impl Connection {
                     let mut cwd = saved.to_path_buf();
                     if let Some(session) = existing {
                         let mut info = session.info();
+                        if session.needs_exit_tracking() {
+                            next.queue_close([session.id]);
+                        }
                         if let Some(directory) = session.confirmed_directory() {
                             cwd = directory;
                         }
                         if matches!(info.status, Status::Running) {
+                            if info.pid == 0 {
+                                return Err(invalid(
+                                    "terminal session startup could not be confirmed",
+                                ));
+                            }
                             // Before the first successful Info, keep the same cwd
                             // already published in the restored workspace tree.
                             info.cwd = cwd;
@@ -1379,7 +1423,6 @@ impl Connection {
                 .map_err(internal)?;
             next.remember_detached_targets(&previous);
             // Keep the previous tree visible until the owner can be registered.
-            let pending = store.protected_close_sessions();
             let next = store.persist(next).map_err(internal)?;
             drop(store);
             let session = match Session::spawn(
@@ -1392,22 +1435,22 @@ impl Connection {
             ) {
                 Ok(session) => Arc::new(session),
                 Err(error) => {
-                    let discovered = Session::discover(&socket, &pending);
+                    let recovered = Session::recover_launch(&socket, id);
                     let mut store = workspaces.store.lock().unwrap_or_else(|e| e.into_inner());
-                    // Preserve the durable binding if discovery itself fails.
+                    // Rollback must advance past the revision already on disk.
                     store.model = next;
-                    let recovered = discovered
-                        .map_err(internal)?
-                        .into_iter()
-                        .find(|s| s.id == id);
-                    if let Some(session) = recovered {
+                    if let Ok(Some(session)) = recovered {
                         registry
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .sessions
-                            .insert(id, Arc::new(session));
+                            .register(Arc::new(session));
                     } else {
                         store.commit(previous).map_err(internal)?;
+                        if let Err(recovery) = recovered {
+                            return Err(internal(format!(
+                                "{error}. Cannot recover launch: {recovery}"
+                            )));
+                        }
                     }
                     return Err(invalid(error));
                 }
