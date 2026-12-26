@@ -155,6 +155,14 @@ def main():
         restored = {s["id"]: s["session"] for s in tree()["surfaces"]}
         assert (restored[left], restored[right], restored[peer]) == (one, two, three)
         assert before == pids()
+        # A restored tree can look correct while the driver still delivers
+        # input to the tab that was active during Undo.
+        ui.click("tab-" + end)
+        ui.check_input(peer, three, "restored-peer")
+        ui.click("agent-" + left)
+        ui.check_input(left, one, "restored-split")
+        ui.click("tab-" + base)
+        ui.check_input(active, original, "returned-base")
         ui.click("tab-" + split, "mods=cmd")
         ui.click("tab-" + end, "mods=cmd")
         check_menu(end, "Close 2 Tabs")

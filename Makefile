@@ -1,4 +1,4 @@
-.PHONY: help build app up test-interactive fmt fmt-check check test lint verify
+.PHONY: help build app up test-interactive fmt fmt-check check test lint verify verify-ui verify-integration verify-load verify-all verify-driver
 
 help:
 	@printf '%s\n' \
@@ -11,7 +11,11 @@ help:
 		'make check      Check all workspace targets' \
 		'make test       Run workspace tests' \
 		'make lint       Run Clippy with warnings denied' \
-		'make verify     Run formatting, compilation, tests and Clippy'
+		'make verify     Run formatting, compilation, tests and Clippy' \
+		'make verify-ui  Run hidden macOS workspace and terminal scenarios' \
+		'make verify-integration  Run PTY recovery, automation and local Codex scenarios' \
+		'make verify-load  Run interactive and background PTY workloads' \
+		'make verify-all  Run verify and all three native suites in order'
 
 build:
 	cargo build --workspace --locked
@@ -43,3 +47,14 @@ lint:
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 
 verify: fmt-check check test lint
+
+verify-driver:
+	cargo build --workspace --locked --features tuty-app/ui-driver
+
+verify-ui verify-integration verify-load: verify-driver
+	sh scripts/check_terminal.sh $@
+
+# Finish workspace tests before building the instrumented binaries. Share one
+# driver build and keep timing-sensitive suites serial even under make -j.
+verify-all: verify
+	$(MAKE) -j1 verify-ui verify-integration verify-load

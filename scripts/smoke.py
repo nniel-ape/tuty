@@ -19,7 +19,7 @@ import tempfile
 import time
 from xml.etree import ElementTree
 
-BIN = Path(__file__).resolve().parents[1] / "target/debug"
+BIN = Path(os.environ.get("TUTY_TEST_BIN", Path(__file__).resolve().parents[1] / "target/debug"))
 
 
 def until(check, timeout=8):
@@ -278,7 +278,11 @@ def main():
 
         htop = shutil.which("htop") or "/opt/homebrew/bin/htop"
         assert Path(htop).is_file(), "htop is required for the native smoke"
-        top = json.loads(subprocess.check_output([BIN / "tuty", "--socket", root / "control.sock", "session", "create", "--json", "--", htop], text=True))
+        # Keep unrelated process command lines out of both screenshots.
+        top = json.loads(subprocess.check_output([
+            BIN / "tuty", "--socket", root / "control.sock", "session", "create",
+            "--json", "--", htop, "-p", str(pid),
+        ], text=True))
         top_id = top["id"]
         wire.request("attach", {"id": top_id})
         until(lambda: wire.request("screen", {"id": top_id, "revision": None, "scroll_offset": 0})["value"]["modes"]["alternate_screen"])

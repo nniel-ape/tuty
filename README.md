@@ -40,6 +40,8 @@ Use `make up` to build the release app and restart the GUI for `TUTY_SOCKET` or 
 
 Run `make fmt` to apply formatting or `make verify` to check formatting, compile all workspace targets, run tests and run Clippy with warnings denied. The individual checks are available as `make fmt-check`, `make check`, `make test` and `make lint`.
 
+Run [native verification](docs/terminal-prototype.md) with `make verify-ui`, `make verify-integration` or `make verify-load`. Use `make verify-all` to run `make verify` followed by all three suites with one debug driver build.
+
 ### Development build storage
 
 Dev and test builds keep line numbers for workspace backtraces and omit debug information for dependencies. Keep incremental compilation enabled for day-to-day edits. Use `CARGO_INCREMENTAL=0` only for disposable worker builds.

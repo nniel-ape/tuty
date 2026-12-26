@@ -1,6 +1,7 @@
 # Diagnostics
 
 - Missing executable — check `"$agent" bin`, TUTY_BIN and CODEX_BIN. The app can have a different PATH from a login shell. Choose the CLI matching the running app. From source, `make app` packages `target/Tuty.app/Contents/MacOS/tuty` and `make build` produces `target/debug/tuty` with the default Cargo target directory.
+- Verify a source checkout — use `make verify` for workspace checks. On a logged-in macOS desktop, use `make verify-ui` for hidden windows, `make verify-integration` for recovery, peer launch and automation, or `make verify-load` for responsiveness under load. `make verify-all` runs all four in order. See `docs/terminal-prototype.md` in the checkout for prerequisites.
 - Socket denied — request scoped access for the specific CLI action under the current sandbox policy. The mail MCP tool can send without shell socket access. Do not change socket permissions.
 - Missing service — closing windows preserves the API. Quitting Tuty stops it. Reopen Tuty if requested and refresh the tree. Processes can survive while pending mail and manual activity are lost. Live helpers restore native agent status and conversation bindings. An old adapter may have lost its listener. Report this before further dispatch.
 - Unexpected focus change — older apps could activate the target of `session split launch`. Verify the running workspace service matches the fixed build before relying on background placement. Updating the CLI alone is insufficient. Never switch back automatically, since the user may have changed focus meanwhile.

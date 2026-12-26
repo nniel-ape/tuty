@@ -154,12 +154,6 @@ stream_max_retries = 0
         cli("type", "\x1b", "--id", second, check=True)
         until(lambda: state(second) == "idle")
         print("Codex native statuses, shared daemon, duplicate resume and /new passed")
-    except Exception:
-        if wire and "first" in locals():
-            print(cli("text", first).stdout[-600:])
-            if "thread" in locals():
-                print(current(thread))
-        raise
     finally:
         model.release.set()
         if wire:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the UI driver and exercise the Extension Bar in an isolated macOS profile."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -26,7 +27,8 @@ def build_driver():
 
 
 def main():
-    smoke.BIN = build_driver()
+    if "TUTY_TEST_BIN" not in os.environ:
+        smoke.BIN = build_driver()
     root = Path(tempfile.mkdtemp(prefix="tuty-extension-bar-", dir="/tmp"))
     print(f"Extension Bar artifacts: {root}", flush=True)
     project = root / "Project"

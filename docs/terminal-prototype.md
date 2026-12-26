@@ -2,16 +2,20 @@
 
 Each terminal helper owns its PTY, emulator and scrollback. A workspace window restores its layout and reconnects to live terminals. A dedicated window can also open a specific session by ID.
 
-Run the verification suite from a logged-in macOS desktop session with the Xcode Metal Toolchain, Vim, htop and Python 3 installed:
+Run `make verify` for formatting, workspace checks, tests and Clippy. The following native suites require a logged-in macOS desktop, the Xcode Metal Toolchain and Python 3.11 or newer. Each target builds the workspace with the debug UI driver and runs hidden windows against private sockets and temporary settings.
 
-```sh
-sh scripts/check_terminal.sh
-sh scripts/check_terminal.sh --trace
-```
+| Target | Scenarios |
+| --- | --- |
+| `make verify-ui` | Workspace, auxiliary windows, extension bar, dashboard, project configuration, interaction and settings, multiselect, Undo, splits, titles, navigation, new tabs, terminal links and find, preferences, usage limits and Inbox |
+| `make verify-integration` | Native PTY reattachment and recovery, CLI automation, commands and hooks, peer launch, Codex status, mail and goals |
+| `make verify-load` | Interactive input under scrolling, background title updates, the 32-PTY load test and responsiveness with 50 active PTYs |
+| `make verify-all` | `make verify`, then UI, integration and load in sequence with one driver build |
 
-The first command runs formatting, type checks, Clippy, workspace tests, hidden native macOS windows, the background load test, headless CLI scenarios and command and hook verification. The second runs the same suite and brings the isolated test window to the foreground for a five-second Metal System Trace. Each native run prints its own artifact directory with PNG screenshots and a JSON summary. The trace run also saves the Instruments recording and the exported event tables. Trace files can include system events from other apps. Keep them local unless reviewed before sharing.
+Integration also requires Vim, htop and a Codex CLI supporting the app-server daemon and goals on `PATH`. The Codex scenarios use temporary homes and loopback model servers without accounts. The goal scenario needs `websockets.sync.client.unix_connect`. The runner checks `python3` first and then tries `uv run --offline --no-python-downloads --no-project --with websockets python` using the local cache. Missing prerequisites fail the suite. Dedicated Git, Editor, LSP and mixed-agent scenarios remain separate.
 
-Set `TUTY_TEST_DARK_THEME` to an installed Zed theme name to exercise the theme picker and capture its preview. Normal smoke runs request hidden windows and use the debug driver to render them offscreen. The trace scenario explicitly requests foreground presentation.
+`sh scripts/check_terminal.sh` runs `make verify-all`. Add `--trace` to bring the isolated native PTY test window to the foreground for a five-second Metal System Trace. Native scripts print local artifact directories for screenshots and results. The trace run also saves the Instruments recording and exported event tables. Trace files can include system events from other apps. Keep them local unless reviewed before sharing.
+
+Set `TUTY_TEST_DARK_THEME` to a theme name from an installed Zed extension to exercise the theme picker and capture its preview. Normal smoke runs request hidden windows and use the debug driver to render them offscreen. The trace scenario explicitly requests foreground presentation.
 
 The workspace scenario uses two projects with identically named tabs. It drags the divider, navigates through the palette, moves a live terminal through the split and overlay, and verifies the actual receiving session after reopening the window. Server integration tests restart the daemon with the same state directory to exercise cold restoration. They also change the live shell directory before restart and verify that the replacement shell starts in that directory with a fresh ID.
 
@@ -62,6 +66,8 @@ One debug run on an Apple M4 Pro with 24 GB RAM and macOS 27.3 used Rust 1.100.1
 The IPC measurement includes polling and JSON decoding. The screenshot timing includes rendering, readback and writing a PNG. The CPU sample includes the screenshot workload. These figures do not establish native frame times or input-to-present latency.
 
 ## Background load and snapshot size
+
+`make verify-load` runs `terminal_responsiveness.py --check` with the debug driver to catch blocking operations and partially published layout changes. For performance measurements, use an existing optimized build with `python3 -B scripts/terminal_responsiveness.py --bin target/release`. Point `--bin` at the directory containing the matching app, CLI and session helper if the build lives elsewhere.
 
 Run `python3 -B scripts/terminal_load.py` against the debug workspace build. The workload keeps one foreground shell attached while 32 background PTYs each write 12,800 lines. One background subscriber requests a viewport and stops reading. The script checks that every background process exits successfully. It takes 20 input samples per scenario and estimates incremental traffic by serializing changed rows from consecutive foreground snapshots.
 

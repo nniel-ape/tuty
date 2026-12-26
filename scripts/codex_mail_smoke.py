@@ -47,7 +47,7 @@ class ModelFixture(BaseHTTPRequestHandler):
 
 def main():
     codex = shutil.which("codex")
-    assert codex, "Codex CLI is required for this optional smoke test"
+    assert codex, "Codex CLI is required for this smoke test"
     root = Path(tempfile.mkdtemp(prefix="tuty-codex-mail-", dir="/tmp"))
     root.chmod(0o700)
     print(f"Codex mail artifacts: {root}", flush=True)
@@ -81,7 +81,9 @@ model = "gpt-5.4"
 model_provider = "fixture"
 approval_policy = "never"
 sandbox_mode = "workspace-write"
+check_for_update_on_startup = false
 [features]
+plugins = false
 enable_request_compression = false
 [model_providers.fixture]
 name = "Isolated model fixture"
@@ -90,7 +92,7 @@ wire_api = "responses"
 request_max_retries = 0
 stream_max_retries = 0
 ''')
-    environment = dict(REVIEW_MODEL="gpt-5.4", TUTY_BIN=str(BIN / "tuty"), CODEX_BIN=str(traced_codex), PATH=os.environ["PATH"], HOME=str(root), CODEX_HOME=str(codex_home), SHELL="/bin/sh")
+    environment = dict(GIT_ALLOW_PROTOCOL="file", REVIEW_MODEL="gpt-5.4", TUTY_BIN=str(BIN / "tuty"), CODEX_BIN=str(traced_codex), PATH=os.environ["PATH"], HOME=str(root), CODEX_HOME=str(codex_home), SHELL="/bin/sh")
     server = wire = None
     launches = []
 
