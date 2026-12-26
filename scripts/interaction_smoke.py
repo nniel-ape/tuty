@@ -208,6 +208,10 @@ def main():
     print(f"Interaction artifacts: {root}", flush=True)
     if "--light" in sys.argv:
         (root / "settings.toml").write_text('[appearance]\ntheme = "light"\n')
+    legacy = root / "codex/hooks.json"
+    legacy.parent.mkdir()
+    command = """[ -n "$TUTY_SESSION_ID" ] && [ -n "$TUTY_SOCKET" ] && '/old/tuty' agent codex-status >/dev/null 2>&1 || true"""
+    legacy.write_text(json.dumps({"hooks":{"Stop":[{"hooks":[{"type":"command","command":command}]}]}}))
     server = AppProcess(root / "control.sock",
                               env=dict(os.environ, SHELL="/bin/sh", CODEX_HOME=str(root / "codex")))
     wire = ui = None
@@ -374,38 +378,47 @@ def main():
         ui.command("key cmd-,")
         until(lambda: ui.by_id("Agents"))
         ui.click("Agents")
-        until(lambda: ui.by_id("codex-Install"))
+        until(lambda: ui.by_id("codex-Remove"))
         ui.shot("agents")
+        shell_env = dict(os.environ, TUTY_SESSION_ID=session(left))
+        shell_env.pop("CODEX_THREAD_ID", None)
+        current = json.loads(subprocess.check_output(
+            [BIN / "tuty", "--socket", root / "control.sock", "session", "current", "--json"], env=shell_env))
+        assert current == dict(session_id=session(left), surface_id=left, workspace_id=alpha,
+                               tab_id=build, source="environment"), current
+        ui.click("codex-Remove")
+        until(lambda: not ui.by_id("codex-Remove"))
+        assert json.loads(legacy.read_text())["hooks"] == {}
+        ui.command("scroll 600 400 0 -500 line")
+        ui.frame()
         working_color = f"agent-0-{0xa083e7}"
         ui.click("agent-0-Colored")
         until(lambda: ui.by_id(working_color))
         ui.click("agent-0-Hidden")
         until(lambda: not ui.by_id(working_color))
-        ui.click("codex-Install")
-        until(lambda: ui.by_id("codex-Remove"))
-        hooks = json.loads((root / "codex/hooks.json").read_text())["hooks"]
         ui.escape()
         until(lambda: ui.ready(right))
 
-        def report(surface, event, turn="1"):
-            command = hooks[event][0]["hooks"][0]["command"]
-            subprocess.run(["/bin/sh", "-c", command], check=True, text=True, timeout=5,
-                           input=json.dumps(dict(session_id=surface, turn_id=turn, hook_event_name=event)),
-                           env=dict(os.environ,TUTY_SOCKET=str(root/"control.sock"),TUTY_SESSION_ID=session(surface)))
+        def report(surface, state):
+            command = rf"printf '\033]7501;state={state}:app=codex\007'"
+            subprocess.run([BIN / "tuty", "--socket", root / "control.sock", "session", "type", command,
+                            "--id", session(surface), "--enter"], check=True, timeout=5)
 
-        report(left, "UserPromptSubmit")
-        report(right, "UserPromptSubmit")
-        report(right, "Stop")
+        report(left, "working")
+        report(right, "working")
+        report(right, "done")
         until(lambda: ui.by_id("agent-"+right))
         assert not ui.by_id("agent-"+left)
         ui.shot("agent-hidden")
         ui.command("key cmd-,")
         until(lambda: ui.by_id("Agents"))
         ui.click("Agents")
+        ui.command("scroll 600 400 0 -500 line")
+        ui.frame()
         until(lambda: ui.by_id("agent-0-Neutral"))
         ui.click("agent-0-Neutral")
         ui.escape()
-        report(left, "Stop", "obsolete")
+        report(left, "invalid")
         until(lambda: ui.by_id("agent-"+right) and "Completed" in ui.by_id("agent-"+right)[0]["label"] and ui.by_id("agent-"+left))
         assert "Working" in ui.by_id("agent-"+left)[0]["label"]
         assert "Completed" in ui.by_id("agent-"+right)[0]["label"]
@@ -434,6 +447,7 @@ def main():
         cli("session", "progress", "--id", session(left))
         until(lambda: not ui.by_id("activity-"+right) and not activity_contains(left, "38%"))
         checks.append("OSC and CLI progress, independent split states and explicit clear")
+        report(right, "clear")
         cli("session", "agent-status", "failed", "--id", session(right))
         cli("session", "split", "visibility", "on", "--target", session(left), "--axis", "horizontal")
         until(lambda: ui.by_id("agent-"+right) and "Bottom" in ui.by_id("agent-"+right)[0]["label"])
@@ -442,6 +456,7 @@ def main():
         ui.click("tab-"+second)
         until(lambda: ui.ready(other))
         cli("session", "type", "echo; echo 'Press enter to confirm'", "--id", session(left), "--enter")
+        report(left, "blocked:kind=permission")
         until(lambda: "Waiting for input" in ui.by_id("agent-"+left)[0]["label"])
         ui.shot("agents-waiting")
         ui.click("tab-"+build)
@@ -451,9 +466,9 @@ def main():
         cli("session", "agent-status", "idle", "--id", session(right))
         cli("session", "focus", "right", "--target", session(left))
         until(lambda: ui.ready(right))
-        report(left, "Interrupt")
+        report(left, "idle")
         until(lambda: not ui.by_id("agent-"+left))
-        checks.append("Codex hooks, independent split indicators, stale turn rejection and pane focus")
+        checks.append("Codex hook cleanup, independent OSC indicators, invalid state rejection and pane focus")
         ui.hover("switch-pane", "Switch to Left Pane")
         ui.shot("split")
         ui.command("click 290 160 right")
