@@ -9,10 +9,17 @@ use tuty_protocol::AgentState;
 #[derive(Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Clear {
-    #[default]
     Typing,
+    #[default]
     Visit,
     Manual,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Placement {
+    Replace,
+    After,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -35,6 +42,47 @@ const STATES: [(AgentState, &str, IconName); 4] = [
 ];
 
 impl Agents {
+    pub(crate) fn display_title<'a>(
+        &self,
+        title: &'a str,
+        agent: Option<&tuty_protocol::AgentStatus>,
+    ) -> &'a str {
+        use tuty_protocol::AgentSource;
+        let Some(agent) = agent else { return title };
+        if !self.show
+            || agent.source != Some(AgentSource::Osc)
+            || agent.name.as_deref() != Some("Codex")
+            || !STATES
+                .iter()
+                .position(|s| s.0 == agent.state)
+                .is_some_and(|i| self.modes[i] != DisplayMode::Hidden)
+        {
+            return title;
+        }
+        let Some((prefix, rest)) = title.split_once(' ') else {
+            return title;
+        };
+        if matches!(agent.state, AgentState::Working | AgentState::Waiting)
+            && matches!(
+                prefix,
+                "⠋" | "⠙" | "⠹" | "⠸" | "⠼" | "⠴" | "⠦" | "⠧" | "⠇" | "⠏"
+            )
+            && !rest.is_empty()
+        {
+            return rest;
+        }
+        if agent.state == AgentState::Waiting
+            && let Some((frame, name)) = title.split_once("Action Required | ")
+            && frame.starts_with('[')
+            && frame.ends_with("] ")
+            && frame.len() <= 10
+            && !name.is_empty()
+        {
+            return name;
+        }
+        title
+    }
+
     pub(crate) fn indicator(
         &self,
         state: AgentState,
@@ -59,6 +107,8 @@ pub(crate) struct Agents {
     pub show: bool,
     pub focus: bool,
     pub clear: Clear,
+    pub placement: Placement,
+    pub animate: bool,
     modes: [DisplayMode; 4],
     colors: [u32; 4],
 }
@@ -70,7 +120,9 @@ impl Default for Agents {
         Self {
             show: true,
             focus: true,
-            clear: Clear::Typing,
+            clear: Clear::Visit,
+            placement: Placement::Replace,
+            animate: true,
             modes: [
                 DisplayMode::Neutral,
                 DisplayMode::Colored,
@@ -362,6 +414,32 @@ impl Panel {
             .flex()
             .flex_col()
             .gap_2()
+            .child(div().text_sm().child("Indicator placement"))
+            .child(
+                div().flex().flex_wrap().gap_1().children(
+                    [
+                        (
+                            "placement-Replace",
+                            "Replace session icon",
+                            Placement::Replace,
+                        ),
+                        ("placement-After", "After session icon", Placement::After),
+                    ]
+                    .map(|(id, label, placement)| {
+                        Button::new(id)
+                            .small()
+                            .outline()
+                            .label(label)
+                            .selected(prefs.placement == placement)
+                            .aria_selected(prefs.placement == placement)
+                            .on_click(cx.listener(move |p, _, w, cx| {
+                                p.store.update(cx, |s, cx| {
+                                    s.change(w, cx, |a| a.agents.placement = placement)
+                                })
+                            }))
+                    }),
+                ),
+            )
             .children(STATES.into_iter().enumerate().map(|(i, (state, name, _))| {
                 div()
                     .flex()
@@ -461,6 +539,34 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::{HookAction, Installation, PREFIX, SUFFIX, Value, configure, fs};
+    #[test]
+    fn native_titles_and_defaults() {
+        use tuty_protocol::{AgentSource, AgentState, AgentStatus};
+        let mut prefs: super::Agents = toml::from_str("").unwrap();
+        assert!(
+            prefs.animate
+                && prefs.placement == super::Placement::Replace
+                && prefs.clear == super::Clear::Visit
+        );
+        let mut agent = AgentStatus {
+            source: Some(AgentSource::Osc),
+            name: Some("Codex".into()),
+            state: AgentState::Working,
+            ..Default::default()
+        };
+        let title = "⠋ Review | tuty";
+        assert_eq!(prefs.display_title(title, Some(&agent)), "Review | tuty");
+        assert_eq!(prefs.display_title(title, None), title);
+        prefs.modes[0] = super::DisplayMode::Hidden;
+        assert_eq!(prefs.display_title(title, Some(&agent)), title);
+        agent.state = AgentState::Waiting;
+        assert_eq!(
+            prefs.display_title("[ . ] Action Required | Review", Some(&agent)),
+            "Review"
+        );
+        agent.source = Some(AgentSource::Cli);
+        assert_eq!(prefs.display_title(title, Some(&agent)), title);
+    }
     #[test]
     fn remove_only_tuty_handlers() {
         use serde_json::json;

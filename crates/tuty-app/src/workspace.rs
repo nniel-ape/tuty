@@ -1304,6 +1304,13 @@ impl WorkspaceView {
         {
             return instance.title(cx);
         }
+        let display = |title: &str| {
+            let agent = self.activity(tab.focus).and_then(|a| a.agent.as_ref());
+            settings::current(cx)
+                .agents
+                .display_title(title, agent)
+                .to_owned()
+        };
         if tab.automatic_title
             && self.panes.get(&tab.focus).is_none_or(|p| !p.visible)
             && let Some(id) = self
@@ -1316,7 +1323,7 @@ impl WorkspaceView {
             return if title.is_empty() {
                 tab.name.clone()
             } else {
-                title.clone()
+                display(title)
             };
         }
         if tab.automatic_title
@@ -1325,7 +1332,7 @@ impl WorkspaceView {
                 .get(&tab.focus)
                 .and_then(|pane| pane.view.read(cx).title())
         {
-            return title.to_owned();
+            return display(title);
         }
         tab.name.clone()
     }

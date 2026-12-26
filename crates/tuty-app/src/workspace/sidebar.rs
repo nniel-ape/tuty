@@ -392,7 +392,7 @@ impl WorkspaceView {
             .occlude(true)
     }
 
-    fn activity(&self, surface: tuty_protocol::SurfaceId) -> Option<&Activity> {
+    pub(super) fn activity(&self, surface: tuty_protocol::SurfaceId) -> Option<&Activity> {
         let layout = self.layout.as_ref()?;
         layout.activity.get(&layout.surface(surface)?.session?)
     }
@@ -443,7 +443,12 @@ impl WorkspaceView {
         if left.is_none() && right.is_none() {
             return None;
         }
-        let stacked = tab.right.is_some() && tab.split_axis == tuty_protocol::SplitAxis::Horizontal;
+        let fill = prefs.placement == settings::agents::Placement::Replace
+            && settings::current(cx).interface.session_icons;
+        let paired = fill || left.is_some() && right.is_some();
+        let animate = prefs.animate && !cx.reduce_motion();
+        let stacked =
+            paired && tab.right.is_some() && tab.split_axis == tuty_protocol::SplitAxis::Horizontal;
         let slot = |surface, item: Option<(&tuty_protocol::AgentStatus, &str, Icon)>| {
             let slot = div()
                 .w(px(16.))
@@ -452,7 +457,14 @@ impl WorkspaceView {
                 .items_center()
                 .justify_center();
             let Some((agent, label, icon)) = item else {
-                return slot;
+                return slot.child(
+                    Icon::new(
+                        self.extension_icon(surface)
+                            .unwrap_or(IconName::SquareTerminal),
+                    )
+                    .with_size(px(if stacked { 10. } else { 12. }))
+                    .text_color(cx.theme().muted_foreground),
+                );
             };
             let hint = format!(
                 "{}{} · {label}",
@@ -467,6 +479,22 @@ impl WorkspaceView {
                 .layout
                 .as_ref()
                 .and_then(|l| l.surface(surface)?.session);
+            let icon = icon.with_size(px(if stacked { 10. } else { 12. }));
+            let animation = || Animation::new(std::time::Duration::from_secs(2)).repeat();
+            let icon = match agent.state {
+                AgentState::Working if animate => icon
+                    .with_animation("rotate", animation(), |icon, phase| {
+                        icon.rotate(percentage(phase))
+                    })
+                    .into_any_element(),
+                AgentState::Waiting if animate => div()
+                    .child(icon)
+                    .with_animation("pulse", animation(), |d, phase| {
+                        d.opacity(0.78 + 0.22 * (phase * std::f32::consts::TAU).cos())
+                    })
+                    .into_any_element(),
+                _ => icon.into_any_element(),
+            };
             slot.child(
                 self.hint(format!("agent-{surface}"), hint.clone())
                     .test_support()
@@ -477,7 +505,7 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon.with_size(px(if stacked { 10. } else { 12. })))
+                    .child(icon)
                     .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                     .on_click(cx.listener(move |v, _, w, cx| {
                         cx.stop_propagation();
@@ -494,18 +522,23 @@ impl WorkspaceView {
                 .flex_shrink_0()
                 .items_center()
                 .when(stacked, |d| d.flex_col())
-                .child(slot(tab.left, left))
-                .when_some(tab.right, |d, surface| {
-                    let separator = div()
-                        .bg(cx.theme().muted_foreground.opacity(0.52))
-                        .flex_shrink_0();
-                    d.child(if stacked {
-                        separator.w(px(12.)).h(px(1.))
-                    } else {
-                        separator.w(px(1.)).h(px(12.))
-                    })
-                    .child(slot(surface, right))
-                }),
+                .when(paired || left.is_some(), |d| d.child(slot(tab.left, left)))
+                .when_some(
+                    tab.right.filter(|_| paired || right.is_some()),
+                    |d, surface| {
+                        let separator = div()
+                            .bg(cx.theme().muted_foreground.opacity(0.52))
+                            .flex_shrink_0();
+                        d.when(paired, |d| {
+                            d.child(if stacked {
+                                separator.w(px(12.)).h(px(1.))
+                            } else {
+                                separator.w(px(1.)).h(px(12.))
+                            })
+                        })
+                        .child(slot(surface, right))
+                    },
+                ),
         )
     }
 
@@ -663,6 +696,11 @@ impl WorkspaceView {
         } else {
             "Close tab and stop the session"
         };
+        let indicators = self.agent_indicators(tab, cx);
+        let show_icon = exited
+            || (prefs.interface.session_icons
+                && (indicators.is_none()
+                    || prefs.agents.placement == settings::agents::Placement::After));
         let row =
             self.tab_drag_source(source, title.clone(), cx)
                 .ml(px(19.))
@@ -699,10 +737,7 @@ impl WorkspaceView {
                                 .min_w_0()
                                 .h_full()
                                 .flex()
-                                .gap(px(6.))
-                                .items_center()
-                                .flex_1()
-                                .children((prefs.interface.session_icons || exited).then(|| {
+                                .children(show_icon.then(|| {
                                     Icon::new(icon)
                                         .with_size(px(14.))
                                         .flex_shrink_0()
@@ -712,6 +747,10 @@ impl WorkspaceView {
                                             theme.muted_foreground
                                         })
                                 }))
+                                .when(show_icon || indicators.is_some(), |d| d.gap(px(5.)))
+                                .children(indicators)
+                                .items_center()
+                                .flex_1()
                                 .child(
                                     div()
                                         .min_w_0()
@@ -729,7 +768,6 @@ impl WorkspaceView {
                                     }
                                 })),
                         )
-                        .children(self.agent_indicators(tab, cx))
                         .child(
                             self.hint(format!("hint-close-{id}"), action)
                                 .invisible()

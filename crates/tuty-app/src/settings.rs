@@ -1507,6 +1507,9 @@ impl Render for Panel {
                 .child(group("Agent status").child(toggle(
                     setting("Show status indicators", "Display each agent’s state in the sidebar."),
                     |a| &mut a.agents.show,
+                )).child(toggle(
+                    setting("Animate indicators", "Rotate working icons and gently pulse waiting icons."),
+                    |a| &mut a.agents.animate,
                 )))
                 .child(group("Integrations").child(self.integration(cx)))
                 .child(group("Status icons and behavior")
