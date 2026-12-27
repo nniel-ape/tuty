@@ -192,6 +192,7 @@ impl Model {
         match *action {
             LayoutAction::OpenExtension { workspace, .. }
             | LayoutAction::ActivateWorkspace { workspace }
+            | LayoutAction::RememberWorkspaceExpanded { workspace }
             | LayoutAction::SetWorkspaceCollapsed { workspace, .. }
             | LayoutAction::RenameWorkspace { workspace, .. }
             | LayoutAction::CloseWorkspace { workspace }
@@ -479,6 +480,16 @@ impl Model {
                     item.active_tab = item.tabs.first().map(|tab| tab.id);
                 }
                 return Ok((self.tree.active.replace(workspace) != Some(workspace)) || needs_tab);
+            }
+            LayoutAction::RememberWorkspaceExpanded { workspace } => {
+                if self.tree.active != Some(workspace) {
+                    return Ok(false);
+                }
+                let item = self.workspace_mut(workspace)?;
+                if item.collapsed.is_some() {
+                    return Ok(false);
+                }
+                item.collapsed = Some(false);
             }
             LayoutAction::SetWorkspaceCollapsed {
                 workspace,
@@ -1464,6 +1475,46 @@ fn remove(workspace: &mut Workspace, surface: SurfaceId) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_workspace_visit_persists_without_overwriting_disclosure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("layout.json");
+        let mut store = Store::open(path.clone()).unwrap();
+        let mut model = Model::default();
+        let mut create = |name: &str| {
+            model
+                .create(root.path().to_path_buf(), Some(name.into()))
+                .unwrap();
+            model.tree.active.unwrap()
+        };
+        let inactive = create("Inactive");
+        let collapsed = create("Collapsed");
+        let initial = create("Initial");
+        let remember = |workspace| LayoutAction::RememberWorkspaceExpanded { workspace };
+        assert!(model.apply(remember(initial)).unwrap());
+        assert!(!model.apply(remember(initial)).unwrap());
+        assert!(!model.apply(remember(inactive)).unwrap());
+        model
+            .apply(LayoutAction::SetWorkspaceCollapsed {
+                workspace: collapsed,
+                collapsed: true,
+            })
+            .unwrap();
+        model
+            .apply(LayoutAction::ActivateWorkspace {
+                workspace: collapsed,
+            })
+            .unwrap();
+        let selection = model.selection();
+        assert!(!model.apply(remember(collapsed)).unwrap());
+        store.commit(model).unwrap();
+        let reopened = Store::open(path).unwrap().model;
+        assert_eq!(reopened.selection(), selection);
+        assert_eq!(reopened.workspace(initial).unwrap().collapsed, Some(false));
+        assert_eq!(reopened.workspace(collapsed).unwrap().collapsed, Some(true));
+        assert_eq!(reopened.workspace(inactive).unwrap().collapsed, None);
+    }
 
     #[test]
     fn adding_a_peer_preserves_the_current_tab_and_its_focused_pane() {

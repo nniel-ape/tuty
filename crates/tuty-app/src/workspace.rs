@@ -54,7 +54,7 @@ use palette::{Palette, Target};
 use rename::Rename;
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -230,7 +230,6 @@ pub(super) struct WorkspaceView {
     picker: Option<scenes::Picker>,
     project_reload: Arc<Notify>,
     project_settings: HashMap<WorkspaceId, settings::projects::Loaded>,
-    visited_workspaces: HashSet<WorkspaceId>,
     pending_fold: Option<Task<()>>,
     panes: HashMap<SurfaceId, Pane>,
     undo: close::UndoNotice,
@@ -395,7 +394,6 @@ impl WorkspaceView {
             picker: None,
             project_reload,
             project_settings: HashMap::new(),
-            visited_workspaces: HashSet::new(),
             pending_fold: None,
             panes: HashMap::new(),
             undo: Default::default(),
@@ -683,8 +681,6 @@ impl WorkspaceView {
             self.update_extensions(&layout, &update.closed_here, window, cx);
             self.sync_scratch(&layout, window, cx);
             let mut needs_focus = self.sync_panes(&layout, window, cx);
-            self.visited_workspaces
-                .retain(|id| layout.tree.workspace(*id).is_some());
 
             let sidebar_reveal = layout.sidebar_reveal.filter(|reveal| {
                 layout.tree.active == Some(reveal.workspace)
@@ -723,9 +719,6 @@ impl WorkspaceView {
             self.reconcile_switcher(window, cx);
             if previous_origin.workspace != current.workspace || previous_origin.tab != current.tab
             {
-                if let Some(id) = current.workspace {
-                    self.visited_workspaces.insert(id);
-                }
                 self.drag = None;
                 self.reveal_active();
             }

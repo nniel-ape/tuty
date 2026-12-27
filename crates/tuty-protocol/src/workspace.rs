@@ -97,7 +97,7 @@ pub struct Workspace {
     pub tabs: Vec<Tab>,
     pub fullscreen_tools: Vec<SurfaceId>,
     pub active_tab: Option<TabId>,
-    /// An explicit sidebar preference. Without one, visiting a workspace reveals its tabs.
+    /// Saved sidebar disclosure. An unset workspace is collapsed until first shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collapsed: Option<bool>,
 }
@@ -425,6 +425,10 @@ pub enum LayoutAction {
         name: String,
     },
     ActivateWorkspace {
+        workspace: WorkspaceId,
+    },
+    /// Save the initial disclosure if this project is still active and unset.
+    RememberWorkspaceExpanded {
         workspace: WorkspaceId,
     },
     SetWorkspaceCollapsed {

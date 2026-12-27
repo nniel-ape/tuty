@@ -373,10 +373,28 @@ impl Worker {
                 };
                 self.restores.insert(surface, state);
             }
-            if !changed {
-                return Ok(true);
+            if changed {
+                *layout = read_tree(client)?;
+                continue;
             }
-            *layout = read_tree(client)?;
+            let Some(workspace) = layout
+                .tree
+                .active_workspace()
+                .filter(|item| item.collapsed.is_none())
+                .map(|item| item.id)
+            else {
+                return Ok(true);
+            };
+            // Save the disclosure before publishing the sidebar rows. The
+            // owner checks that this visit is still current and the fold unset.
+            let Response::Layout(visited) =
+                client.request(Request::Layout(LayoutAction::RememberWorkspaceExpanded {
+                    workspace,
+                }))?
+            else {
+                anyhow::bail!("workspace visit did not return a layout");
+            };
+            *layout = visited;
         }
         Ok(false)
     }

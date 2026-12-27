@@ -184,9 +184,7 @@ impl WorkspaceView {
     pub(super) fn workspace_expanded(&self, workspace: &Workspace) -> bool {
         self.rename.as_ref().is_some_and(|rename| {
             rename.target.workspace == Some(workspace.id) && rename.target.tab.is_some()
-        }) || !workspace
-            .collapsed
-            .unwrap_or_else(|| !self.visited_workspaces.contains(&workspace.id))
+        }) || workspace.collapsed == Some(false)
     }
 
     pub(super) fn reveal_active(&self) {
