@@ -123,6 +123,13 @@ fn encode_key(key: Key, mode: TermMode) -> Vec<u8> {
         }
     };
 
+    if code == KeyCode::Enter
+        && modifiers == KeyModifiers::SHIFT
+        && mode.contains(TermMode::DISAMBIGUATE_ESC_CODES)
+    {
+        return b"\x1b[13;2u".to_vec();
+    }
+
     // Preserve ASCII control bytes and avoid terminput 0.5.16's lossy char-to-u8 conversion.
     if let KeyCode::Char(character) = code
         && key.control
@@ -248,6 +255,48 @@ mod tests {
             alt,
             control,
         }
+    }
+
+    #[test]
+    fn shift_enter_only_disambiguates_while_requested() {
+        let mut term = crate::Terminal::new(Size::default());
+        let enter = |shift| Input::Key(key("enter", shift, false, false));
+        assert_eq!(term.input(enter(true)), b"\r");
+        // Codex pushes flags 1, 2 and 4, then probes for protocol support.
+        term.advance_in(b"\x1b[>", "/tmp".as_ref());
+        assert!(term.advance_in(b"7u\x1b[?u", "/tmp".as_ref()).is_empty());
+        assert_eq!(term.input(enter(true)), b"\x1b[13;2u");
+        assert_eq!(term.input(enter(false)), b"\r");
+        assert_eq!(
+            term.input(Input::Key(key("c", false, false, true))),
+            b"\x03"
+        );
+        term.advance(b"\x1b[>6u");
+        assert_eq!(term.input(enter(true)), b"\r");
+        term.advance(b"\x1b[<u");
+        assert_eq!(term.input(enter(true)), b"\x1b[13;2u");
+        term.advance(b"\x1b[<u");
+        assert_eq!(term.input(enter(true)), b"\r");
+    }
+
+    #[test]
+    fn keyboard_modes_follow_screen_switches_and_reset() {
+        let mut term = crate::Terminal::new(Size::default());
+        let enter = || Input::Key(key("enter", true, false, false));
+        term.advance(b"\x1b[>1u\x1b[?1049h");
+        assert_eq!(term.input(enter()), b"\r");
+        term.advance(b"\x1b[>7u\x1b[=1;3u");
+        assert_eq!(term.input(enter()), b"\r");
+        term.advance(b"\x1b[=1;2u");
+        assert_eq!(term.input(enter()), b"\x1b[13;2u");
+        term.advance(b"\x1b[=2u");
+        assert_eq!(term.input(enter()), b"\r");
+        term.advance(b"\x1b[?1049l");
+        assert_eq!(term.input(enter()), b"\x1b[13;2u");
+        term.advance(b"\x1b[<65535u");
+        assert_eq!(term.input(enter()), b"\r");
+        term.advance(b"\x1b[>1u\x1bc");
+        assert_eq!(term.input(enter()), b"\r");
     }
 
     #[test]

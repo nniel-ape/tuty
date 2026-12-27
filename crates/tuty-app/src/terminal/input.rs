@@ -366,7 +366,10 @@ mod workflows {
             let view = cx.new(|cx| running_view(connection, id, window, cx));
             Root::new(view, window, cx)
         });
-        cx.simulate_keystrokes(window.into(), "shift-tab tab f5 f6 f7");
+        cx.simulate_keystrokes(
+            window.into(),
+            "shift-tab tab shift-enter enter cmd-shift-enter f5 f6 f7",
+        );
         let keys: Vec<_> = requests
             .try_iter()
             .filter_map(|command| match command {
@@ -385,6 +388,8 @@ mod workflows {
             [
                 ("tab".to_owned(), true),
                 ("tab".to_owned(), false),
+                ("enter".to_owned(), true),
+                ("enter".to_owned(), false),
                 ("f5".into(), false),
                 ("f6".into(), false),
                 ("f7".into(), false)

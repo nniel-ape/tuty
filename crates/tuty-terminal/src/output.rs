@@ -1,26 +1,52 @@
-//! Carry the working directory on ordinary text, through scrollback and reflow.
+//! Track keyboard requests and tag text with its output directory at dispatch.
 //! The VTE parser can defer commands until the end of a synchronized update.
-//! Retag the cursor when it actually changes, never by scanning PTY bytes.
 use super::Events;
 use alacritty_terminal::{
-    term::{Term, cell::Hyperlink},
-    vte::ansi::{self, Handler},
+    term::{Term, TermMode, cell::Hyperlink},
+    vte::ansi::{self, Handler, KeyboardModes, KeyboardModesApplyBehavior},
 };
 
 // An ESC byte terminates an OSC sequence and cannot occur in an OSC 8 ID.
 pub(super) const RELATIVE_ID: &str = "\x1btuty-relative:";
 pub(super) const DIRECTORY_ID: &str = "\x1btuty-directory";
 
+// Only Shift+Enter uses Kitty disambiguation. Leave report_keyboard_mode
+// unanswered until the full protocol is supported. Each screen keeps the
+// last 64 flags in a bit stack with the current flag in the low bit.
+#[derive(Default)]
+pub(super) struct Keyboard([u64; 2]);
+
+impl Keyboard {
+    pub fn input_mode(&self, mut mode: TermMode) -> TermMode {
+        let stack = self.0[usize::from(mode.contains(TermMode::ALT_SCREEN))];
+        mode.set(TermMode::DISAMBIGUATE_ESC_CODES, stack & 1 != 0);
+        mode
+    }
+}
+
 pub(super) struct Output<'a> {
     term: &'a mut Term<Events>,
+    keyboard: &'a mut Keyboard,
     directory: Option<&'a str>,
 }
 
 impl<'a> Output<'a> {
-    pub fn new(term: &'a mut Term<Events>, directory: Option<&'a str>) -> Self {
-        let mut output = Self { term, directory };
+    pub fn new(
+        term: &'a mut Term<Events>,
+        keyboard: &'a mut Keyboard,
+        directory: Option<&'a str>,
+    ) -> Self {
+        let mut output = Self {
+            term,
+            keyboard,
+            directory,
+        };
         output.tag();
         output
+    }
+
+    fn keyboard_stack(&mut self) -> &mut u64 {
+        &mut self.keyboard.0[usize::from(self.term.mode().contains(TermMode::ALT_SCREEN))]
     }
 
     fn tag(&mut self) {
@@ -37,8 +63,8 @@ impl<'a> Output<'a> {
     }
 }
 
-// Handler's defaults are no-ops. Forward the complete VTE surface to Alacritty
-// except for commands that can replace the cursor template or its hyperlink.
+// Forward all VTE commands except keyboard modes and commands that can
+// replace the cursor template or its hyperlink. Handler defaults are no-ops.
 macro_rules! forward {
     ($($method:ident($($arg:ident: $ty:ty),*);)*) => {
         $(fn $method(&mut self, $($arg: $ty),*) {
@@ -54,8 +80,29 @@ impl Handler for Output<'_> {
     }
 
     fn reset_state(&mut self) {
+        *self.keyboard = Keyboard::default();
         self.term.reset_state();
         self.tag();
+    }
+
+    fn push_keyboard_mode(&mut self, mode: KeyboardModes) {
+        let stack = self.keyboard_stack();
+        *stack = (*stack << 1) | u64::from(mode.contains(KeyboardModes::DISAMBIGUATE_ESC_CODES));
+    }
+
+    fn pop_keyboard_modes(&mut self, count: u16) {
+        let stack = self.keyboard_stack();
+        *stack = stack.checked_shr(count.into()).unwrap_or_default();
+    }
+
+    fn set_keyboard_mode(&mut self, mode: KeyboardModes, behavior: KeyboardModesApplyBehavior) {
+        let stack = self.keyboard_stack();
+        let flag = u64::from(mode.contains(KeyboardModes::DISAMBIGUATE_ESC_CODES));
+        match behavior {
+            KeyboardModesApplyBehavior::Replace => *stack = (*stack & !1) | flag,
+            KeyboardModesApplyBehavior::Union => *stack |= flag,
+            KeyboardModesApplyBehavior::Difference => *stack &= !flag,
+        }
     }
 
     fn set_private_mode(&mut self, mode: ansi::PrivateMode) {
@@ -142,10 +189,6 @@ impl Handler for Output<'_> {
         text_area_size_pixels();
         text_area_size_chars();
         set_mouse_cursor_icon(icon: ansi::cursor_icon::CursorIcon);
-        report_keyboard_mode();
-        push_keyboard_mode(mode: ansi::KeyboardModes);
-        pop_keyboard_modes(count: u16);
-        set_keyboard_mode(mode: ansi::KeyboardModes, behavior: ansi::KeyboardModesApplyBehavior);
         set_modify_other_keys(mode: ansi::ModifyOtherKeys);
         report_modify_other_keys();
         set_scp(path: ansi::ScpCharPath, mode: ansi::ScpUpdateMode);

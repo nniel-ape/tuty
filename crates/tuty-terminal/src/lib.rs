@@ -44,6 +44,7 @@ impl Dimensions for Geometry {
 pub struct Terminal {
     term: Term<Events>,
     parser: Processor,
+    keyboard: output::Keyboard,
     progress: progress::Tracker,
     view_palette: Option<TerminalPalette>,
     events: Events,
@@ -66,6 +67,7 @@ impl Terminal {
         Self {
             term,
             parser: Processor::new(),
+            keyboard: Default::default(),
             progress: Default::default(),
             view_palette: None,
             events,
@@ -128,20 +130,19 @@ impl Terminal {
     /// hyperlink attribute. Real OSC 8 links always take precedence and the
     /// private tag is never exposed to the client as a URI.
     pub fn advance_in(&mut self, bytes: &[u8], directory: &std::path::Path) -> Vec<u8> {
-        let mut output = output::Output::new(&mut self.term, directory.to_str());
-        self.progress.feed(bytes);
-        self.parser.advance(&mut output, bytes);
-        self.finish_output()
+        self.parse_output(bytes, directory.to_str())
     }
 
     /// Parse output and return replies which must be written even without a GUI.
     pub fn advance(&mut self, bytes: &[u8]) -> Vec<u8> {
-        self.progress.feed(bytes);
-        self.parser.advance(&mut self.term, bytes);
-        self.finish_output()
+        self.parse_output(bytes, None)
     }
 
-    fn finish_output(&mut self) -> Vec<u8> {
+    fn parse_output(&mut self, bytes: &[u8], directory: Option<&str>) -> Vec<u8> {
+        let mut output = output::Output::new(&mut self.term, &mut self.keyboard, directory);
+        self.progress.feed(bytes);
+        self.parser.advance(&mut output, bytes);
+
         self.changed();
         let mut replies = Vec::new();
         let events = std::mem::take(&mut *self.events.0.lock().unwrap_or_else(|e| e.into_inner()));
@@ -512,7 +513,11 @@ impl Terminal {
             .contains(Flags::WRAPLINE)
     }
     pub fn input(&self, input: Input) -> Vec<u8> {
-        input::encode(input, *self.term.mode(), &self.size)
+        input::encode(
+            input,
+            self.keyboard.input_mode(*self.term.mode()),
+            &self.size,
+        )
     }
     fn color(&self, color: Color) -> Rgb {
         match color {

@@ -55,7 +55,7 @@ The helper tracks OSC 7501 status and verifies OSC 7577 resume reports against a
 
 Each helper owns one instance of [alacritty_terminal](https://github.com/alacritty/alacritty/tree/master/alacritty_terminal). Keep engine-specific grid, parser and event types inside the terminal module. Expose Tuty-owned screen data, input, resize and terminal events. GPUI draws the cells. Handle terminal protocol replies in the session helper so programs can run unattended.
 
-The terminal adapter uses `terminput` for xterm input encoding and applies Alacritty’s negotiated input modes before writing to the PTY. Kitty keyboard negotiation is deferred.
+The terminal adapter uses `terminput` for xterm input encoding and applies Alacritty’s negotiated input modes before writing to the PTY. When a program requests Kitty keyboard disambiguation (flag 1), the adapter sends `CSI 13;2u` for Shift+Enter. In Codex this inserts a newline while Enter submits the message. The helper tracks the flag separately on the normal and alternate screens. It leaves keyboard queries unanswered because it only implements this one key combination. Without the flag, Shift+Enter keeps the usual Enter behavior.
 
 The workspace grants the same exclusive controlling attachment to either the GUI or a public client. The GUI opens two private Unix streams directly to the selected helper. One carries ordered JSON input batches, resize and palette commands with acknowledgements. A wakeup socket interrupts the PTY wait. Only an explicit queue rejection permits a bounded retry. The other stream carries absolute scroll offsets and display frames. A blocked display writer holds no emulator lock and cannot delay input acknowledgements.
 
