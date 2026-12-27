@@ -34,18 +34,26 @@ impl Mailboxes {
     }
 
     pub(crate) fn read(&self, session: SessionId) -> MessageBatch {
+        self.peek(session, BATCH_SIZE)
+    }
+
+    pub(crate) fn read_all(&self, session: SessionId) -> MessageBatch {
+        self.peek(session, MAX_MESSAGES)
+    }
+
+    fn peek(&self, session: SessionId, limit: usize) -> MessageBatch {
         let inbox = self.0.get(&session);
         let batch = inbox
             .into_iter()
             .flat_map(|inbox| &inbox.messages)
-            .take(BATCH_SIZE);
+            .take(limit);
         MessageBatch {
             queued_at: batch
                 .clone()
                 .map(|(message, time)| (message.id, *time))
                 .collect(),
             messages: batch.map(|(message, _)| message.clone()).collect(),
-            remaining: inbox.map_or(0, |inbox| inbox.messages.len().saturating_sub(BATCH_SIZE)),
+            remaining: inbox.map_or(0, |inbox| inbox.messages.len().saturating_sub(limit)),
             acked: None,
         }
     }
@@ -94,6 +102,43 @@ impl Mailboxes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_peek_fits_one_frame_and_preserves_the_default_batch() {
+        let mut mailboxes = Mailboxes::default();
+        let session = SessionId::new();
+        let mut ids = Vec::new();
+        for _ in 0..MAX_MESSAGES {
+            let id = MessageId::new();
+            ids.push(id);
+            mailboxes
+                .enqueue(Message {
+                    id,
+                    from: Some(SessionId::new()),
+                    to: session,
+                    // A control byte expands to six bytes in the JSON frame.
+                    body: "\0".repeat(MAX_PENDING_BYTES / MAX_MESSAGES),
+                })
+                .unwrap();
+        }
+        let snapshot = mailboxes.read_all(session);
+        assert_eq!(snapshot.remaining, 0);
+        assert_eq!(snapshot.acked, None);
+        assert_eq!(snapshot.queued_at.len(), MAX_MESSAGES);
+        assert!(
+            snapshot
+                .messages
+                .iter()
+                .map(|m| m.id)
+                .eq(ids.iter().copied())
+        );
+        let bytes = serde_json::to_vec(&tuty_protocol::Response::Messages(snapshot)).unwrap();
+        assert!(bytes.len() <= tuty_protocol::MAX_RESPONSE_FRAME);
+        let batch = mailboxes.take(session);
+        assert_eq!(batch.acked.unwrap(), &ids[..32]);
+        assert_eq!(batch.remaining, MAX_MESSAGES - 32);
+        assert_eq!(mailboxes.pending(session), Some(MAX_MESSAGES - 32));
+    }
 
     #[test]
     fn reading_preserves_fifo_and_acknowledging_releases_capacity() {

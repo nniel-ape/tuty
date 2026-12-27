@@ -221,6 +221,7 @@ impl Mailbox {
             Content::Inbox(_) => Request::ReadMessages {
                 id: self.owner,
                 acknowledge: false,
+                all: false,
             },
         };
         self.exchange(request, window, cx);

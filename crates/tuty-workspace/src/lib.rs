@@ -1906,11 +1906,16 @@ impl Connection {
                     let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                     Response::MessageDelivery(registry.send_message(&layout, from, target, body)?)
                 }
-                Request::ReadMessages { id, acknowledge } => {
+                Request::ReadMessages { id, acknowledge, all } => {
+                    if acknowledge && all {
+                        return Err(invalid("a full mailbox peek cannot acknowledge messages"));
+                    }
                     let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
                     registry.live_session(id).map_err(message_error)?;
                     let batch = if acknowledge {
                         registry.mailboxes.take(id)
+                    } else if all {
+                        registry.mailboxes.read_all(id)
                     } else {
                         registry.mailboxes.read(id)
                     };
@@ -1918,6 +1923,14 @@ impl Connection {
                         registry.automation.activity_revision += 1;
                     }
                     Response::Messages(batch)
+                }
+                Request::MailboxStatus { id } => {
+                    let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+                    registry.live_session(id).map_err(message_error)?;
+                    Response::MailboxStatus(tuty_protocol::MailboxStatus {
+                        claimed: registry.mailbox_readers.contains_key(&id),
+                        pending: registry.mailboxes.pending(id).unwrap_or_default(),
+                    })
                 }
                 Request::ClaimMailbox { id } => {
                     if self.mailbox.is_some_and(|mailbox| mailbox != id) {

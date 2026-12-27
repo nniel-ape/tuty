@@ -19,7 +19,8 @@ use tokio::{
 };
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message as Frame};
 use tuty_protocol::{
-    ErrorCode, Message, MessageBatch, MessageId, Request, Response, SessionId, VERSION,
+    ErrorCode, MailboxStatus, Message, MessageBatch, MessageId, Request, Response, SessionId,
+    VERSION,
 };
 use uuid::Uuid;
 
@@ -36,7 +37,7 @@ async fn reply(stream: &mut UnixStream, response: Response) {
     stream.write_all(&bytes).await.unwrap();
 }
 
-async fn claim(control: &UnixListener, server: Uuid, inbox: SessionId) -> UnixStream {
+async fn handshake(control: &UnixListener, server: Uuid) -> UnixStream {
     let mut stream = control.accept().await.unwrap().0;
     assert!(matches!(
         request(&mut stream).await,
@@ -50,18 +51,32 @@ async fn claim(control: &UnixListener, server: Uuid, inbox: SessionId) -> UnixSt
         },
     )
     .await;
+    stream
+}
+
+async fn claim(control: &UnixListener, server: Uuid, inbox: SessionId) -> UnixStream {
+    let mut stream = handshake(control, server).await;
     assert!(matches!(request(&mut stream).await, Request::ClaimMailbox { id } if id == inbox));
     stream
 }
 
 async fn read(stream: &mut UnixStream, inbox: SessionId) {
     assert!(
-        matches!(request(stream).await, Request::ReadMessages { id, acknowledge: false } if id == inbox)
+        matches!(request(stream).await, Request::ReadMessages { id, acknowledge: false, all: true } if id == inbox)
     );
 }
 
 async fn batch(stream: &mut UnixStream, inbox: SessionId, ids: &[MessageId]) {
     read(stream, inbox).await;
+    send_batch(stream, inbox, ids, 0).await;
+}
+
+async fn send_batch(
+    stream: &mut UnixStream,
+    inbox: SessionId,
+    ids: &[MessageId],
+    remaining: usize,
+) {
     reply(
         stream,
         Response::Messages(MessageBatch {
@@ -74,6 +89,7 @@ async fn batch(stream: &mut UnixStream, inbox: SessionId, ids: &[MessageId]) {
                     body: "test".into(),
                 })
                 .collect(),
+            remaining,
             ..Default::default()
         }),
     )
@@ -84,6 +100,84 @@ async fn ack(stream: &mut UnixStream, inbox: SessionId, letter: MessageId) {
     assert!(
         matches!(request(stream).await, Request::AcknowledgeMessages { id, messages } if id == inbox && messages == [letter])
     );
+}
+
+#[tokio::test]
+async fn recovery_holds_a_claim_even_after_an_unclaimed_status() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("control");
+    let control = UnixListener::bind(&socket).unwrap();
+    let server = Uuid::new_v4();
+    let inbox = SessionId::new();
+    let letter = MessageId::new();
+    let cli = |action: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tuty"))
+            .env_clear()
+            .arg("--socket")
+            .arg(&socket)
+            .args(["--json", "msg", action, "--as", &inbox.to_string()])
+            .args(args)
+            .kill_on_drop(true)
+            .output()
+    };
+    timeout(Duration::from_secs(5), async {
+        let status = tokio::spawn(cli("status", &[]));
+        let mut stream = handshake(&control, server).await;
+        assert!(matches!(request(&mut stream).await, Request::MailboxStatus { id } if id == inbox));
+        reply(
+            &mut stream,
+            Response::MailboxStatus(MailboxStatus {
+                claimed: false,
+                pending: 33,
+            }),
+        )
+        .await;
+        let output = status.await.unwrap().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({"claimed":false,"pending":33})
+        );
+
+        let peek = tokio::spawn(cli("read", &["--all"]));
+        let mut stream = handshake(&control, server).await;
+        read(&mut stream, inbox).await;
+        send_batch(&mut stream, inbox, &[letter], 0).await;
+        assert!(peek.await.unwrap().unwrap().status.success());
+
+        let partial = tokio::spawn(cli("read", &["--all"]));
+        let mut stream = handshake(&control, server).await;
+        read(&mut stream, inbox).await;
+        send_batch(&mut stream, inbox, &[letter], 1).await;
+        let output = partial.await.unwrap().unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+
+        let conflict = cli("read", &["--all", "--ack"]).await.unwrap();
+        assert_eq!(conflict.status.code(), Some(2));
+
+        // A listener can arrive between status and recovery. No ack may be
+        // sent after a refused claim, even with an older service.
+        let guarded = || tokio::spawn(cli("ack", &["--if-unclaimed", &letter.to_string()]));
+        let busy = guarded();
+        let mut stream = claim(&control, server, inbox).await;
+        reply(
+            &mut stream,
+            Response::error(ErrorCode::Busy, "already claimed"),
+        )
+        .await;
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        assert!(!busy.await.unwrap().unwrap().status.success());
+
+        let recovered = guarded();
+        let mut stream = claim(&control, server, inbox).await;
+        reply(&mut stream, Response::Ok).await;
+        ack(&mut stream, inbox, letter).await;
+        reply(&mut stream, Response::AcknowledgedMessages(vec![letter])).await;
+        assert!(recovered.await.unwrap().unwrap().status.success());
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
 }
 
 type Socket = WebSocketStream<UnixStream>;
@@ -161,23 +255,40 @@ async fn exercise(control: UnixListener, codex: UnixListener, inbox: SessionId) 
     let accepted = MessageId::new();
     let mut stream = claim(&control, server, inbox).await;
     reply(&mut stream, Response::Ok).await;
-    batch(&mut stream, inbox, &[uncertain, accepted]).await;
+    // Fill the default window, lose the receipt for #33 too, and ensure
+    // neither the next poll nor an ack retry resubmits an uncertain ID.
+    let mut ids = vec![uncertain];
+    for _ in 2..=33 {
+        let id = MessageId::new();
+        ids.push(id);
+        batch(&mut stream, inbox, &ids).await;
+        submit(&codex, thread, id, false).await;
+    }
+    ids.push(accepted);
+    batch(&mut stream, inbox, &ids).await;
     submit(&codex, thread, accepted, true).await;
     ack(&mut stream, inbox, accepted).await;
     drop(stream);
     let mut stream = claim(&control, server, inbox).await;
     reply(&mut stream, Response::Ok).await;
-    batch(&mut stream, inbox, &[uncertain, accepted]).await;
+    batch(&mut stream, inbox, &ids).await;
     ack(&mut stream, inbox, accepted).await;
     drop(stream);
 
-    let fresh = MessageId::new();
+    // A previous v11 service ignores the new field. Its first 32 must
+    // still flow, exposing #33 as acknowledgements release capacity.
     let mut stream = claim(&control, Uuid::new_v4(), inbox).await;
     reply(&mut stream, Response::Ok).await;
-    batch(&mut stream, inbox, &[fresh]).await;
-    submit(&codex, thread, fresh, true).await;
-    ack(&mut stream, inbox, fresh).await;
-    reply(&mut stream, Response::AcknowledgedMessages(vec![fresh])).await;
+    let fresh: Vec<_> = (0..33).map(|_| MessageId::new()).collect();
+    for (index, &id) in fresh.iter().enumerate() {
+        read(&mut stream, inbox).await;
+        let pending = &fresh[index..];
+        let count = pending.len().min(32);
+        send_batch(&mut stream, inbox, &pending[..count], pending.len() - count).await;
+        submit(&codex, thread, id, true).await;
+        ack(&mut stream, inbox, id).await;
+        reply(&mut stream, Response::AcknowledgedMessages(vec![id])).await;
+    }
     read(&mut stream, inbox).await;
     stream // Deliberately stall the last read during shutdown.
 }
@@ -231,7 +342,7 @@ exec /bin/sleep 30
         let codex = UnixListener::bind(endpoint).unwrap();
         exercise(control, codex, inbox).await
     });
-    let outcome = timeout(Duration::from_secs(8), fixture).await;
+    let outcome = timeout(Duration::from_secs(15), fixture).await;
     drop(lifetime);
     let status = timeout(Duration::from_secs(2), supervisor.wait())
         .await

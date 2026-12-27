@@ -100,8 +100,9 @@ msg send --to ID TEXT|--stdin
 msg send --peer TEXT
 msg send --workspace ID TEXT
 msg send --all [--workspace ID] TEXT
-msg read [--wait --timeout SECONDS] [--ack]
-msg ack MESSAGE_ID...
+msg status [--as ID]
+msg read [--as ID] [--wait --timeout SECONDS] [--ack | --all]
+msg ack [--as ID] [--if-unclaimed] MESSAGE_ID...
 msg listen [--once] [--handler-timeout SECONDS] -- HANDLER ARG...
 agent codex [--codex PATH] [--model NAME] [--effort LEVEL] [--read-only]
 agent claude [--executable PATH] [-- ARGS...]
@@ -111,7 +112,7 @@ agent pi [--executable PATH] [-- ARGS...]
 
 All adapters accept `--peer SESSION` and `--instructions TEXT` before any argv separator. Launch them in interactive PTYs. Claude requires trusted hooks, OpenCode delivers when idle, Pi uses a follow-up queue. See [Codex coordination](agents.md).
 
-CLI mail defaults to TUTY_SESSION_ID. Inside Codex supply `--as ID` on send, read, ack and listen using your verified session ID. A listener receives one JSON letter on stdin per invocation and acknowledges on success. Use a single consumer. A peek returns up to 32 letters. Atomic read with ack removes them before output and risks loss. Use broadcasts only when requested. All includes detached sessions. Bodies are limited to 64 KiB.
+CLI mail defaults to TUTY_SESSION_ID. Inside Codex supply `--as ID` on send, status, read, ack and listen using your verified session ID. A listener receives one JSON letter on stdin per invocation and acknowledges on success. Use a single consumer. Status reports only `claimed` and `pending`. A peek returns up to 32 letters by default. Use `read --all` only when authorized to inspect the entire mailbox (up to 256 letters and 1 MiB of bodies). It fails on an incomplete snapshot. Atomic `read --ack` removes the first batch before output and risks loss. For [manual recovery](troubleshooting.md), `ack --if-unclaimed` guards exact IDs against a concurrent listener. Use broadcasts only when requested. All includes detached sessions. Bodies are limited to 64 KiB.
 
 ## Automation
 

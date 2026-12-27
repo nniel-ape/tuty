@@ -61,10 +61,18 @@ pub(super) enum MessageOperation {
         #[arg(long)]
         stdin: bool,
     },
-    /// Peek at queued messages. Use ack after the recipient has accepted them.
+    /// Show listener ownership and pending count without reading message bodies.
+    Status {
+        #[arg(long = "as")]
+        id: Option<SessionId>,
+    },
+    /// Peek at the oldest 32 messages. Use ack after the recipient has accepted them.
     Read {
         #[arg(long = "as")]
         id: Option<SessionId>,
+        /// Peek at the entire mailbox (up to 256 messages).
+        #[arg(long, conflicts_with = "ack")]
+        all: bool,
         /// Remove exactly the returned messages before printing them.
         #[arg(long)]
         ack: bool,
@@ -87,9 +95,13 @@ pub(super) enum MessageOperation {
         #[arg(required = true, last = true, num_args = 1..)]
         handler: Vec<OsString>,
     },
+    /// Remove only the specified message IDs.
     Ack {
         #[arg(long = "as")]
         id: Option<SessionId>,
+        /// Refuse if a listener owns the mailbox.
+        #[arg(long)]
+        if_unclaimed: bool,
         #[arg(required = true)]
         messages: Vec<MessageId>,
     },
@@ -188,9 +200,23 @@ pub(super) fn messages(
                 bail!("one or more recipients rejected the message");
             }
         }
-        MessageOperation::Read { id, ack, wait, .. } => {
+        MessageOperation::Status { id } => {
             let id = session_id(id)?;
-            let batch = read_messages(&mut client, id, ack, wait)?;
+            let Response::MailboxStatus(status) = client.request(Request::MailboxStatus { id })?
+            else {
+                bail!("expected mailbox status");
+            };
+            if json {
+                output_json(&status)?;
+            } else {
+                println!("claimed={} pending={}", status.claimed, status.pending);
+            }
+        }
+        MessageOperation::Read {
+            id, ack, all, wait, ..
+        } => {
+            let id = session_id(id)?;
+            let batch = read_messages(&mut client, id, ack, all, wait)?;
             if ack {
                 let ids = batch.messages.iter().map(|message| message.id);
                 anyhow::ensure!(
@@ -231,8 +257,19 @@ pub(super) fn messages(
                 Duration::from_secs(u64::from(handler_timeout)),
             )?;
         }
-        MessageOperation::Ack { id, messages } => {
+        MessageOperation::Ack {
+            id,
+            messages,
+            if_unclaimed,
+        } => {
             let id = session_id(id)?;
+            // Hold the exclusive claim through the ack on this same connection.
+            // Older services would silently ignore an extra field on an ack.
+            if if_unclaimed
+                && !matches!(client.request(Request::ClaimMailbox { id })?, Response::Ok)
+            {
+                bail!("expected a mailbox claim");
+            }
             let Response::AcknowledgedMessages(removed) =
                 client.request(Request::AcknowledgeMessages { id, messages })?
             else {
@@ -254,14 +291,21 @@ fn read_messages(
     client: &mut Client,
     id: SessionId,
     acknowledge: bool,
+    all: bool,
     wait: bool,
 ) -> Result<MessageBatch> {
     loop {
-        let Response::Messages(batch) =
-            client.request(Request::ReadMessages { id, acknowledge })?
+        let Response::Messages(batch) = client.request(Request::ReadMessages {
+            id,
+            acknowledge,
+            all,
+        })?
         else {
             bail!("expected mailbox contents");
         };
+        if all && batch.remaining > 0 {
+            bail!("the running Tuty service returned only part of the mailbox");
+        }
         if !wait || !batch.messages.is_empty() {
             return Ok(batch);
         }

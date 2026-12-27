@@ -99,7 +99,15 @@ tuty session wait --until 'Running tests' --timeout 30
 tuty session wait --id <session-id> --exit --json
 ```
 
-Messages queue even when the recipient has yet to connect a reader. Reading leaves the oldest 32 messages pending. Acknowledge only after the recipient accepts the message. An adapter can wait in `msg read` or use the `message` event to wake up. The event carries the message ID and sender and recipient IDs. The message body is available through the mailbox.
+Messages queue even when the recipient has yet to connect a reader. By default, `msg read` returns the oldest 32 messages and leaves the queue intact. The JSON `remaining` count covers later messages. Acknowledge only after the recipient accepts the message. An adapter can wait in `msg read` or use the `message` event to wake up. The event carries the message ID and sender and recipient IDs. The message body is available through the mailbox.
+
+### Mailbox recovery
+
+Use the verified session ID on the same socket. Start with `tuty --json msg status --as "$session"`. The service returns only `{"claimed":false,"pending":33}` for an unclaimed mailbox with 33 pending letters. This snapshot acquires no claim. A listener can connect immediately afterward.
+
+When authorized to inspect the contents, `tuty --json msg read --as "$session" --all` peeks at all pending messages in FIFO order, bounded by 256 messages and 1 MiB of bodies. It cannot be combined with `--ack`. Older services can return only the first 32. The CLI fails if an explicit full read would be incomplete.
+
+For manual recovery, confirm each accepted ID against the recipient's original conversation. Leave uncertain and unrelated letters pending. With the listener absent, run `tuty --json msg ack --as "$session" --if-unclaimed "$message_id"` for the verified ID or supply several exact IDs. The CLI takes the existing exclusive mailbox claim and holds it through acknowledgement on the same connection. If another listener owns it, the command fails without removing anything. The result lists only removed IDs. An ordinary `msg ack` does not check listener ownership.
 
 ### Agent adapters
 
@@ -177,7 +185,9 @@ For a supported active turn the adapter calls `turn/steer` with that exact turn 
 
 The adapter acknowledges a matching queue receipt or a recorded user message with that ID in the selected turn. Codex can discard an accepted steer if the turn is cancelled before the next model request. The listener submits letters in order and tracks up to eight steers independently. Additional letters use the native queue when those slots are busy. Even a long model request can receive several letters at its next input boundary.
 
-The listener checks new items in that turn until Codex records the message or the turn ends. Each RPC has a ten-second deadline. A healthy model request or tool can take as long as needed between receipts. Stopping the listener cancels its checks. An interruption without a receipt, a failed check or an uncertain submission leaves the letter pending. The listener reports the message ID, skips it on subsequent reads and continues processing other letters in the mailbox batch. Resolve outstanding letters before they fill the 32-message read window. Check the original conversation before any manual retry. A missing acknowledgement alone cannot tell you whether Codex received the letter.
+The listener checks new items in that turn until Codex records the message or the turn ends. Each RPC has a ten-second deadline. A healthy model request or tool can take as long as needed between receipts. Stopping the listener cancels its checks. An interruption without a receipt, a failed check or an uncertain submission leaves the letter pending. The listener reports the message ID and skips it on subsequent reads. Managed Codex requests a complete bounded snapshot, so even 32 unresolved IDs leave newer letters visible. A lost acknowledgement can be retried beyond the first 32 without resubmitting the letter. Pending messages still consume capacity. A missing acknowledgement alone cannot tell you whether Codex received the letter.
+
+Older workspace services ignore the full-read flag and keep delivering ordinary batches. They lack `msg status`. Older running supervisors also retain the 32-message window. To see past 32 unresolved IDs automatically, both the service and supervisor need the new behavior. See [mailbox recovery](#mailbox-recovery) for manual checks. Quitting the service discards pending mail.
 
 #### Scripted layouts
 

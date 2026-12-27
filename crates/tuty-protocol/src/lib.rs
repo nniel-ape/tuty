@@ -45,9 +45,9 @@ mod automation;
 mod workspace;
 pub use automation::{
     Activity, ActivityUpdate, AgentSource, AgentState, AgentStatus, ClearReason, CommandList,
-    Event, EventBatch, EventKind, EventTarget, HookInfo, HookList, HookRuntime, Message,
-    MessageBatch, MessageDelivery, MessageTarget, Progress, ProgressSnapshot, ProgressSource,
-    UserCommand,
+    Event, EventBatch, EventKind, EventTarget, HookInfo, HookList, HookRuntime, MailboxStatus,
+    Message, MessageBatch, MessageDelivery, MessageTarget, Progress, ProgressSnapshot,
+    ProgressSource, UserCommand,
 };
 pub use workspace::{
     AuxiliaryKey, AuxiliaryTerminal, CLOSE_GRACE, CloseTarget, Extension, Launch, LaunchInfo,
@@ -539,6 +539,12 @@ pub enum Request {
         id: SessionId,
         #[serde(default)]
         acknowledge: bool,
+        /// Peek at the entire bounded queue. Mutually exclusive with acknowledge.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
+    MailboxStatus {
+        id: SessionId,
     },
     ClaimMailbox {
         id: SessionId,
@@ -622,6 +628,7 @@ pub enum Response {
         activity: Option<String>,
     },
     MessageDelivery(MessageDelivery),
+    MailboxStatus(MailboxStatus),
     Messages(MessageBatch),
     AcknowledgedMessages(Vec<MessageId>),
     Commands(CommandList),

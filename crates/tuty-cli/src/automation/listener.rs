@@ -255,6 +255,9 @@ async fn listen(
                 Request::ReadMessages {
                     id,
                     acknowledge: false,
+                    // Include receipts and uncertain submissions beyond the
+                    // first 32. Older services still return their usual FIFO batch.
+                    all: managed,
                 },
             ) {
                 Ok(Response::Messages(batch)) => batch,

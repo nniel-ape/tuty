@@ -180,6 +180,13 @@ pub struct Message {
     pub body: String,
 }
 
+/// Listener ownership and queue depth from the same registry snapshot.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MailboxStatus {
+    pub claimed: bool,
+    pub pending: usize,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct MessageBatch {
     pub messages: Vec<Message>,
