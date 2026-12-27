@@ -11,11 +11,10 @@ This build uses a fresh workspace profile at `~/Library/Application Support/Tuty
 With full Xcode and its Metal Toolchain installed:
 
 ```sh
-make app
-open target/Tuty.app
+make install
 ```
 
-Open **Tuty.app** from Finder. On first launch, Tuty opens a shell in your home directory. Use **⌘T** to add a terminal tab, **⌘O** to open a workspace, **⌘D** to split the active tab, **⌃⌘S** to toggle the sidebar and **⇧⌘P** to find commands and tabs across projects.
+`make install` builds the release app, installs it at `/Applications/Tuty.app` and opens it. You can reopen **Tuty.app** from Finder. On first launch, Tuty opens a shell in your home directory. Use **⌘T** to add a terminal tab, **⌘O** to open a workspace, **⌘D** to split the active tab, **⌃⌘S** to toggle the sidebar and **⇧⌘P** to find commands and tabs across projects.
 
 Use **⌥⌘E** to open the [editor](docs/extensions.md#editor), **⌘P** to find a file or **⇧⌘F** to search project text. Command-click a path such as `src/main.rs:18:4` in a workspace terminal to open that location. Open [Git](docs/extensions.md#git) with **⌥⌘G** to review staged and unstaged changes. Command-click a diff line to jump back into Editor. Invoke the active fullscreen tool again or use its return button to go back to the terminal.
 
@@ -24,10 +23,10 @@ Closing a tab stops its sessions. Tuty asks first if work may be running. Closin
 The app and CLI use `~/Library/Application Support/Tuty/local-v2/control.sock` by default.
 
 ```sh
-target/release/tuty tree --json
-target/release/tuty session list
-target/release/tuty open --session <id>
-target/release/tuty session terminate <id>
+/Applications/Tuty.app/Contents/MacOS/tuty tree --json
+/Applications/Tuty.app/Contents/MacOS/tuty session list
+/Applications/Tuty.app/Contents/MacOS/tuty open --session <id>
+/Applications/Tuty.app/Contents/MacOS/tuty session terminate <id>
 ```
 
 See [automation](docs/automation.md) for headless workflows and [verification](docs/terminal-prototype.md) for the native and load checks.
@@ -37,6 +36,8 @@ See [automation](docs/automation.md) for headless workflows and [verification](d
 Run `make` from the repository root to list the targets. `make build` builds debug binaries in `target/debug/` with the default Cargo configuration. `make app` builds release binaries and packages them into the macOS app.
 
 Use `make up` to build the release app and restart the GUI for `TUTY_SOCKET` or the default profile. It starts the app if needed. The workspace API briefly disconnects while terminal sessions keep running. Resolve any unsaved editor prompts in Tuty. If you cancel quit, the command times out without forcing the app to close.
+
+Run `make install` again to update the app in Applications. It uses the same socket, settings and config as `make up` and opens the installed bundle after the update. A canceled quit leaves the existing installation in place. The command needs permission to write to `/Applications` and replace the existing bundle. Keep any custom Cargo target directory separate from the installed bundle.
 
 Run `make fmt` to apply formatting or `make verify` to check formatting, compile all workspace targets, run tests and run Clippy with warnings denied. The individual checks are available as `make fmt-check`, `make check`, `make test` and `make lint`.
 

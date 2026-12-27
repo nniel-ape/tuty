@@ -2,10 +2,34 @@
 set -eu
 
 cd "$(dirname "$0")/.."
+target_dir=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+python3 - "$target_dir" <<'PYCODE'
+from pathlib import Path
+import sys
+
+target = Path(sys.argv[1]).resolve()
+installed = Path("/Applications/Tuty.app")
+
+
+def same_directory(path, other):
+    try:
+        return path.samefile(other)
+    except FileNotFoundError:
+        return False
+
+
+if same_directory(target, installed.parent) or any(
+    same_directory(path, installed)
+    or (path.name.casefold() == installed.name.casefold()
+        and same_directory(path.parent, installed.parent))
+    for path in (target, *target.parents)
+):
+    sys.exit("Cargo target directory overlaps /Applications/Tuty.app. "
+             "Choose a separate CARGO_TARGET_DIR and retry.")
+PYCODE
 artifacts=$(mktemp)
 trap 'rm -f "$artifacts"' EXIT
 cargo build --workspace --release --locked --message-format=json-render-diagnostics > "$artifacts"
-target_dir=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 bundle="$target_dir/Tuty.app"
 python3 - "$artifacts" "$bundle" "$PWD/scripts/Tuty-Info.plist" <<'PYCODE'
 import json

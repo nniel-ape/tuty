@@ -1,10 +1,11 @@
-.PHONY: help build app up test-interactive fmt fmt-check check test lint verify verify-ui verify-integration verify-load verify-all verify-driver
+.PHONY: help build app up install test-interactive fmt fmt-check check test lint verify verify-ui verify-integration verify-load verify-all verify-driver
 
 help:
 	@printf '%s\n' \
 		'make build      Build the workspace in debug mode' \
 		'make app        Build and package Tuty.app in release mode' \
 		'make up         Build and restart the Tuty GUI, keeping terminals alive' \
+		'make install    Build and install /Applications/Tuty.app, then restart its GUI' \
 		'make test-interactive  Run optimized terminal input checks with the UI driver' \
 		'make fmt        Format Rust code' \
 		'make fmt-check  Check formatting' \
@@ -25,6 +26,9 @@ app:
 
 up: app
 	python3 scripts/restart-app.py
+
+install: app
+	python3 scripts/restart-app.py --install
 
 # The driver and its reflection macros require assertions even with optimization.
 test-interactive:
