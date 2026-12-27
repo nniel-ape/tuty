@@ -13,16 +13,18 @@ use uuid::Uuid;
 
 const MAX_CONFIRMATIONS: usize = 8;
 
-pub(in crate::agent) fn listen(
+pub(super) fn listen(
     socket: &Path,
+    inbox: SessionId,
     endpoint: &Path,
     thread: Uuid,
     peer: Option<SessionId>,
-) -> Result<()> {
-    let inbox = crate::session_id(None)?;
+) -> crate::automation::NativeListener {
+    let endpoint = endpoint.to_owned();
     let mut submitted = HashSet::new();
+    let mut delay = Duration::ZERO;
     let mut confirmations = JoinSet::<(MessageId, Result<()>)>::new();
-    crate::automation::run_native(socket, inbox, async |batch| {
+    crate::automation::run_native(socket, inbox, async move |batch| {
         // IDs remain here even on uncertain outcomes. Never replay a mutation.
         submitted.retain(|id| batch.iter().any(|m| m.id == *id));
         while let Some(done) = confirmations.try_join_next() {
@@ -40,9 +42,20 @@ pub(in crate::agent) fn listen(
         };
         ensure!(message.to == inbox, "mail belongs to another Tuty session");
         let id = message.id;
+        let Ok((rpc, target)) = prepare(&endpoint, thread, steer).await else {
+            // No mutation yet. Re-read the inbox after backing off so that a
+            // removed letter cannot be submitted from this stale batch.
+            if delay.is_zero() {
+                eprintln!("Tuty mail {id} waiting for the Codex app server.");
+            }
+            delay = (delay * 2).clamp(Duration::from_millis(100), Duration::from_secs(2));
+            sleep(delay).await;
+            return Ok(None);
+        };
+        delay = Duration::ZERO;
         submitted.insert(id);
         let body = prompt(message, peer);
-        match handoff(endpoint, thread, &id.to_string(), &body, steer).await {
+        match handoff(rpc, target, thread, &id.to_string(), &body).await {
             Ok(None) => return Ok(Some(id)),
             Ok(Some((mut rpc, mut target))) => {
                 // JoinSet cancels observers when the listener stops. Only RPCs
@@ -82,15 +95,9 @@ fn prompt(message: &Message, peer: Option<SessionId>) -> String {
     }
 }
 
-async fn handoff(
-    endpoint: &Path,
-    thread: Uuid,
-    id: &str,
-    prompt: &str,
-    steer: bool,
-) -> Result<Option<(Rpc, Target)>> {
-    // All operations in this block are read-only. A transport failure here
-    // permits one fresh connection for the queue. Never replay a mutation.
+// Everything before handoff is read-only. A failed probe permits a fresh
+// connection for the queue, or a later retry if Codex is unavailable.
+async fn prepare(endpoint: &Path, thread: Uuid, steer: bool) -> Result<(Rpc, Option<Target>)> {
     let probe = async {
         let mut rpc = Rpc::connect(endpoint).await?;
         let target = if steer {
@@ -103,10 +110,19 @@ async fn handoff(
         };
         Ok::<_, anyhow::Error>((rpc, target))
     };
-    let (mut rpc, target) = match timeout(RPC_TIMEOUT, probe).await {
-        Ok(Ok(pair)) => pair,
-        _ => (timeout(RPC_TIMEOUT, Rpc::connect(endpoint)).await??, None),
-    };
+    match timeout(RPC_TIMEOUT, probe).await {
+        Ok(Ok(pair)) => Ok(pair),
+        _ => Ok((timeout(RPC_TIMEOUT, Rpc::connect(endpoint)).await??, None)),
+    }
+}
+
+async fn handoff(
+    mut rpc: Rpc,
+    target: Option<Target>,
+    thread: Uuid,
+    id: &str,
+    prompt: &str,
+) -> Result<Option<(Rpc, Target)>> {
     let params = || {
         json!({
             "threadId": thread,
@@ -375,8 +391,8 @@ mod tests {
         let endpoint = directory.path().join("codex.sock");
         let listener = UnixListener::bind(&endpoint).unwrap();
         let adapter = async {
-            let result = match handoff(&endpoint, Uuid::nil(), "letter", "Peer: hello", true).await
-            {
+            let (rpc, target) = prepare(&endpoint, Uuid::nil(), true).await.unwrap();
+            let result = match handoff(rpc, target, Uuid::nil(), "letter", "Peer: hello").await {
                 Ok(Some((mut rpc, mut target))) => target.confirm(&mut rpc, "letter").await,
                 Ok(None) => Ok(()),
                 Err(e) => Err(e),

@@ -458,7 +458,7 @@ fn main() -> Result<()> {
         }
         Operation::Session { command } => session::run(&mut client, command, json)?,
         Operation::Recent { command } => session::recent(&mut client, command, json)?,
-        Operation::Msg { command } => automation::messages(&mut client, &socket, command, json)?,
+        Operation::Msg { command } => automation::messages(client, &socket, command, json)?,
         Operation::Commands | Operation::ReloadConfig => {
             let request = if matches!(command, Operation::ReloadConfig) {
                 Request::ReloadConfig

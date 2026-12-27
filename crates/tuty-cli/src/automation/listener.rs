@@ -24,11 +24,30 @@ use tuty_protocol::{Message, MessageId, Request, Response, SessionId};
 type Disconnect = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
 
 struct StopState {
-    requested: watch::Receiver<bool>,
+    requested: watch::Sender<bool>,
     in_request: Mutex<Option<Disconnect>>,
 }
 
 impl StopState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            requested: watch::channel(false).0,
+            in_request: Mutex::new(None),
+        })
+    }
+
+    fn stop(&self) {
+        let in_request = {
+            let mut active = self.in_request.lock().unwrap_or_else(|e| e.into_inner());
+            self.requested.send_replace(true);
+            active.take()
+        };
+        // Keep the mailbox claimed during adapter cancellation and cleanup.
+        if let Some(disconnect) = in_request {
+            let _ = disconnect();
+        }
+    }
+
     fn request(&self, client: &mut Client, request: Request) -> Result<Response> {
         self.interruptible(Box::new(client.shutdown_handle()?), || {
             client.request(request)
@@ -53,14 +72,14 @@ impl StopState {
     async fn wait(&self) {
         let _ = self
             .requested
-            .clone()
+            .subscribe()
             .wait_for(|requested| *requested)
             .await;
     }
 }
 
 pub(super) fn run(
-    client: &mut Client,
+    client: Client,
     socket: &Path,
     id: SessionId,
     handler: &[OsString],
@@ -97,25 +116,63 @@ pub(super) fn run(
     })
 }
 
-// A native adapter can submit more than one letter before it has a receipt.
-// Keep the exclusive claim, restart handling and acknowledgement in one place.
+pub(crate) struct NativeListener {
+    stopping: Arc<StopState>,
+    task: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl NativeListener {
+    pub(crate) async fn wait(&mut self) -> Result<()> {
+        (&mut self.task).await?
+    }
+
+    pub(crate) async fn stop(mut self) {
+        self.stopping.stop();
+        let _ = self.wait().await;
+    }
+}
+
+impl Drop for NativeListener {
+    fn drop(&mut self) {
+        self.stopping.stop();
+    }
+}
+
+// Drive blocking control requests off the supervisor's runtime thread.
+// The supervisor can interrupt even a stalled handshake through StopState.
 pub(crate) fn run_native(
     socket: &Path,
     id: SessionId,
-    mut poll: impl AsyncFnMut(&[Message]) -> Result<Option<MessageId>>,
-) -> Result<()> {
-    let mut client = Client::connect(socket)?;
-    run_with(&mut client, socket, id, false, async |batch, stopping| {
-        tokio::select! {
-            biased;
-            _ = stopping.wait() => Ok(None),
-            received = poll(batch) => received,
-        }
-    })
+    mut poll: impl AsyncFnMut(&[Message]) -> Result<Option<MessageId>> + Send + 'static,
+) -> NativeListener {
+    let stopping = StopState::new();
+    let worker = stopping.clone();
+    let socket = socket.to_owned();
+    let task = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(listen(
+            Source::Managed,
+            &socket,
+            id,
+            async |batch, stopping| {
+                tokio::select! {
+                    biased;
+                    _ = stopping.wait() => Ok(None),
+                    received = poll(batch) => received,
+                }
+            },
+            &worker,
+        ))
+    });
+    NativeListener { stopping, task }
+}
+
+enum Source {
+    Adapter { client: Client, once: bool },
+    Managed,
 }
 
 fn run_with(
-    client: &mut Client,
+    client: Client,
     socket: &Path,
     id: SessionId,
     once: bool,
@@ -129,11 +186,7 @@ fn run_with(
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
         let mut hangup = signal(SignalKind::hangup())?;
-        let (stop, requested) = watch::channel(false);
-        let stopping = Arc::new(StopState {
-            requested,
-            in_request: Mutex::new(None),
-        });
+        let stopping = StopState::new();
         let stopping_for_signals = stopping.clone();
         // The worker can disconnect the socket while the calling thread waits on a blocking RPC.
         let signals = tokio::spawn(async move {
@@ -142,20 +195,16 @@ fn run_with(
                 _ = terminate.recv() => (),
                 _ = hangup.recv() => (),
             }
-            let in_request = {
-                let mut in_request = stopping_for_signals
-                    .in_request
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                stop.send_replace(true);
-                in_request.take()
-            };
-            // Keep the mailbox claimed during adapter cancellation and cleanup.
-            if let Some(disconnect) = in_request {
-                let _ = disconnect();
-            }
+            stopping_for_signals.stop();
         });
-        let result = listen(client, socket, id, handler, once, &stopping).await;
+        let result = listen(
+            Source::Adapter { client, once },
+            socket,
+            id,
+            handler,
+            &stopping,
+        )
+        .await;
         signals.abort();
         if *stopping.requested.borrow() {
             Ok(())
@@ -165,68 +214,93 @@ fn run_with(
     })
 }
 
+const INITIAL_DELAY: Duration = Duration::from_millis(100);
+
 async fn listen(
-    client: &mut Client,
+    source: Source,
     socket: &Path,
     id: SessionId,
     mut handler: impl AsyncFnMut(&[Message], &StopState) -> Result<Option<MessageId>>,
-    once: bool,
     stopping: &StopState,
 ) -> Result<()> {
-    if let Err(error) = claim(client, id, stopping) {
-        reconnect(client, socket, id, stopping, error).await?;
-    }
+    let managed = matches!(source, Source::Managed);
+    let once = matches!(source, Source::Adapter { once: true, .. });
+    let mut initial = match source {
+        Source::Adapter { client, .. } => Some(client),
+        Source::Managed => None,
+    };
     let mut accepted_id = None;
+    let mut delay = INITIAL_DELAY;
     loop {
-        let batch = match stopping.request(
-            client,
-            Request::ReadMessages {
-                id,
-                acknowledge: false,
+        let connected = match initial.take() {
+            Some(client) => Ok(client),
+            None => tokio::select! {
+                _ = stopping.wait() => return Ok(()),
+                result = connect(socket, stopping) => result,
             },
-        ) {
-            Ok(Response::Messages(batch)) => batch,
-            Ok(_) => bail!("expected mailbox contents"),
+        };
+        let mut client = match connected.and_then(|mut client| {
+            claim(&mut client, id, stopping)?;
+            Ok(client)
+        }) {
+            Ok(client) => client,
             Err(error) => {
-                reconnect(client, socket, id, stopping, error).await?;
+                backoff(stopping, managed, &mut delay, error).await?;
                 continue;
             }
         };
-        // A lost acknowledgement may have succeeded. Retry it only for the
-        // same message still present on the same workspace service.
-        let pending = accepted_id.take();
-        let retry = pending.and_then(|(server, letter)| {
-            (server == client.server && batch.messages.iter().any(|m| m.id == letter))
-                .then_some(letter)
-        });
-        if once && pending.is_some() && retry.is_none() {
-            return Ok(());
-        }
-        if *stopping.requested.borrow() {
-            return Ok(());
-        }
-        let receipt = match retry {
-            Some(letter) => Some(letter),
-            None => handler(&batch.messages, stopping).await?,
-        };
-        let Some(letter) = receipt else {
-            tokio::select! {
-                _ = stopping.wait() => return Ok(()),
-                _ = sleep(Duration::from_millis(100)) => continue,
+        let error = loop {
+            let batch = match stopping.request(
+                &mut client,
+                Request::ReadMessages {
+                    id,
+                    acknowledge: false,
+                },
+            ) {
+                Ok(Response::Messages(batch)) => batch,
+                Ok(_) => bail!("expected mailbox contents"),
+                Err(error) => break error,
+            };
+            // A lost acknowledgement may have succeeded. Retry it only for the
+            // same message still present on the same workspace service.
+            let pending = accepted_id.take();
+            let retry = pending.and_then(|(server, letter)| {
+                (server == client.server && batch.messages.iter().any(|m| m.id == letter))
+                    .then_some(letter)
+            });
+            if once && pending.is_some() && retry.is_none() {
+                return Ok(());
             }
+            if *stopping.requested.borrow() {
+                return Ok(());
+            }
+            let receipt = match retry {
+                Some(letter) => Some(letter),
+                None => handler(&batch.messages, stopping).await?,
+            };
+            let Some(letter) = receipt else {
+                delay = INITIAL_DELAY;
+                tokio::select! {
+                    _ = stopping.wait() => return Ok(()),
+                    _ = sleep(Duration::from_millis(100)) => continue,
+                }
+            };
+            ensure!(
+                batch.messages.iter().any(|m| m.id == letter),
+                "unexpected mailbox receipt"
+            );
+            if let Err(error) = acknowledge(&mut client, id, letter, stopping) {
+                accepted_id = Some((client.server, letter));
+                break error;
+            }
+            if once {
+                return Ok(());
+            }
+            delay = INITIAL_DELAY;
         };
-        ensure!(
-            batch.messages.iter().any(|m| m.id == letter),
-            "unexpected mailbox receipt"
-        );
-        if let Err(error) = acknowledge(client, id, letter, stopping) {
-            accepted_id = Some((client.server, letter));
-            reconnect(client, socket, id, stopping, error).await?;
-            continue;
-        }
-        if once {
-            return Ok(());
-        }
+        // A timed-out socket can still own the exclusive claim.
+        drop(client);
+        backoff(stopping, managed, &mut delay, error).await?;
     }
 }
 
@@ -268,59 +342,58 @@ fn claim(client: &mut Client, id: SessionId, stopping: &StopState) -> Result<()>
     Ok(())
 }
 
-async fn reconnect(
-    client: &mut Client,
-    socket: &Path,
-    id: SessionId,
-    stopping: &StopState,
-    mut error: anyhow::Error,
-) -> Result<()> {
+async fn connect(socket: &Path, stopping: &StopState) -> Result<Client> {
+    let stream = tokio::net::UnixStream::connect(socket).await?.into_std()?;
+    stream.set_nonblocking(false)?;
+    let cancel = stream.try_clone()?;
+    stopping.interruptible(
+        Box::new(move || cancel.shutdown(std::net::Shutdown::Both)),
+        || Client::from_socket(stream),
+    )
+}
+
+fn recoverable(error: &anyhow::Error, managed: bool) -> bool {
     use std::io::ErrorKind;
-    let mut delay = Duration::from_millis(100);
-    loop {
-        if !tuty_client::app_absent(&error)
-            && !error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                matches!(
-                    e.kind(),
-                    ErrorKind::BrokenPipe
-                        | ErrorKind::ConnectionReset
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::UnexpectedEof
-                        | ErrorKind::NotConnected
-                )
-            })
-        {
-            return Err(error);
-        }
-        tokio::select! {
-            _ = stopping.wait() => return Err(error),
-            _ = sleep(delay) => (),
-        }
-        delay = (delay * 2).min(Duration::from_secs(2));
-        let stream = tokio::select! {
-            _ = stopping.wait() => return Err(error),
-            result = tokio::net::UnixStream::connect(socket) => match result {
-                Ok(stream) => stream.into_std()?,
-                Err(e) => { error = e.into(); continue; }
-            },
-        };
-        stream.set_nonblocking(false)?;
-        let cancel = stream.try_clone()?;
-        let connected = stopping.interruptible(
-            Box::new(move || cancel.shutdown(std::net::Shutdown::Both)),
-            || Client::from_socket(stream),
-        );
-        match connected.and_then(|mut next| {
-            claim(&mut next, id, stopping)?;
-            Ok(next)
-        }) {
-            Ok(next) => {
-                *client = next;
-                return Ok(());
-            }
-            Err(e) => error = e,
-        }
+    use tuty_protocol::ErrorCode;
+    if let Some(remote) = error.downcast_ref::<tuty_client::RemoteError>() {
+        return managed
+            && matches!(
+                remote.code,
+                ErrorCode::Busy | ErrorCode::SessionUnavailable | ErrorCode::UnknownSession
+            );
     }
+    tuty_client::app_absent(error)
+        || error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::NotConnected
+            ) || managed
+                && matches!(
+                    e.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                )
+        })
+}
+
+async fn backoff(
+    stopping: &StopState,
+    managed: bool,
+    delay: &mut Duration,
+    error: anyhow::Error,
+) -> Result<()> {
+    if !recoverable(&error, managed) {
+        return Err(error);
+    }
+    tokio::select! {
+        _ = stopping.wait() => return Err(error),
+        _ = sleep(*delay) => (),
+    }
+    *delay = (*delay * 2).min(Duration::from_secs(2));
+    Ok(())
 }
 
 async fn handoff(
@@ -357,4 +430,39 @@ async fn finish_handoff(bytes: &[u8], child: &mut Child) -> Result<()> {
     let status = child.wait().await?;
     ensure!(status.success(), "adapter exited with {status}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+    use tuty_protocol::ErrorCode;
+
+    #[test]
+    fn managed_recovery_distinguishes_sleep_from_terminal_failures() {
+        for kind in [
+            ErrorKind::WouldBlock,
+            ErrorKind::TimedOut,
+            ErrorKind::Interrupted,
+        ] {
+            let error = anyhow::Error::from(Error::from(kind)).context("read mailbox");
+            assert!(recoverable(&error, true));
+        }
+        for (code, retry) in [
+            (ErrorCode::Busy, true),
+            (ErrorCode::SessionUnavailable, true),
+            (ErrorCode::UnknownSession, true),
+            (ErrorCode::Exited, false),
+            (ErrorCode::IncompatibleVersion, false),
+            (ErrorCode::InvalidRequest, false),
+        ] {
+            let error = tuty_client::RemoteError {
+                code,
+                message: String::new(),
+            }
+            .into();
+            assert_eq!(recoverable(&error, true), retry);
+            assert!(!recoverable(&error, false));
+        }
+    }
 }

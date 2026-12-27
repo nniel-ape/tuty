@@ -3,7 +3,6 @@ mod delivery;
 mod status;
 use super::Options;
 use anyhow::{Context, Result, bail, ensure};
-pub(super) use delivery::listen;
 use futures_util::{SinkExt, StreamExt};
 use nix::{
     sys::signal::{Signal, kill, killpg},
@@ -280,21 +279,9 @@ async fn serve_inbox(
             status = server.wait() => bail!("Codex app server stopped: {}", status?),
         };
     };
-    let tuty = std::env::current_exe()?;
-    let mut listener = Command::new(&tuty)
-        .arg("--socket")
-        .arg(tuty_socket)
-        .env("TUTY_SESSION_ID", inbox.to_string())
-        .args(["agent", "codex-inbox", "--endpoint"])
-        .arg(endpoint)
-        .args(["--thread", &thread.to_string()])
-        .args(peer.into_iter().map(|id| format!("--peer={id}")))
-        .process_group(0)
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()
-        .context("start the Codex mailbox listener")?;
+    // Keep the receiver and its submission ledger in this supervisor even
+    // when an update replaces the CLI on disk during a conversation.
+    let mut listener = delivery::listen(tuty_socket, inbox, endpoint, thread, peer);
     // The registration connection is now free to observe broadcasts. Mail
     // delivery uses its own short-lived RPCs and never waits on status.
     let mut listening = true;
@@ -311,16 +298,16 @@ async fn serve_inbox(
             status = server.wait() => break status.map_err(Into::into).and_then(|status| bail!("Codex app server stopped: {status}")),
             _ = observe.as_mut(), if observing => observing = false,
             status = listener.wait(), if listening => {
-                // A service restart doesn't own the agent's lifetime.
                 listening = false;
-                match status {
-                    Ok(status) => eprintln!("Tuty mailbox listener exited with {status}."),
-                    Err(error) => eprintln!("Tuty mailbox listener failed: {error}"),
+                if let Err(error) = status {
+                    eprintln!("Tuty mailbox disabled: {error:#}");
                 }
             }
         }
     };
-    stop(&mut listener, true).await;
+    if listening {
+        listener.stop().await;
+    }
     result
 }
 

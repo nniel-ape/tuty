@@ -1,5 +1,5 @@
 mod listener;
-pub(crate) use listener::run_native;
+pub(crate) use listener::{NativeListener, run_native};
 
 use super::{environment_id, output_json, session_id};
 use anyhow::{Context, Result, bail};
@@ -139,7 +139,7 @@ pub(super) fn hooks(client: &mut Client, command: HookOperation, json: bool) -> 
 }
 
 pub(super) fn messages(
-    client: &mut Client,
+    mut client: Client,
     socket: &Path,
     action: MessageOperation,
     json: bool,
@@ -190,7 +190,7 @@ pub(super) fn messages(
         }
         MessageOperation::Read { id, ack, wait, .. } => {
             let id = session_id(id)?;
-            let batch = read_messages(client, id, ack, wait)?;
+            let batch = read_messages(&mut client, id, ack, wait)?;
             if ack {
                 let ids = batch.messages.iter().map(|message| message.id);
                 anyhow::ensure!(

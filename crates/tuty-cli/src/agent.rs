@@ -8,7 +8,6 @@ use clap::{Args, Subcommand};
 use std::path::{Path, PathBuf};
 
 use tuty_protocol::SessionId;
-use uuid::Uuid;
 
 #[derive(Subcommand)]
 pub(super) enum Operation {
@@ -31,15 +30,6 @@ pub(super) enum Operation {
         codex: PathBuf,
         #[command(flatten)]
         options: Options,
-    },
-    #[command(hide = true)]
-    CodexInbox {
-        #[arg(long)]
-        endpoint: PathBuf,
-        #[arg(long)]
-        thread: Uuid,
-        #[arg(long)]
-        peer: Option<SessionId>,
     },
     #[command(hide = true)]
     MailTool {
@@ -96,11 +86,6 @@ pub(super) fn run(operation: Operation, socket: &Path) -> Result<()> {
         Operation::CodexServer { codex, options } => {
             runtime.block_on(codex::serve(&codex, socket, &options))
         }
-        Operation::CodexInbox {
-            endpoint,
-            thread,
-            peer,
-        } => codex::listen(socket, &endpoint, thread, peer),
         Operation::MailTool { session, peer } => mail_tool::serve(socket, session, peer),
         Operation::Claude(args) => external::run("claude", args, socket),
         Operation::Opencode(args) => external::run("opencode", args, socket),
