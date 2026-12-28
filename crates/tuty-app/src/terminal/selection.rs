@@ -2,7 +2,7 @@
 use tuty_session::Frame as Screen;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Unit {
+pub(super) enum Unit {
     Cell,
     Word,
     Url,
@@ -36,7 +36,7 @@ impl Anchor {
     }
 }
 
-fn bounds(screen: &Screen, index: usize, unit: Unit) -> (usize, usize) {
+pub(super) fn bounds(screen: &Screen, index: usize, unit: Unit) -> (usize, usize) {
     let cells = &screen.cells;
     let columns = usize::from(screen.size.columns);
     let mut first = index;
@@ -79,104 +79,6 @@ fn bounds(screen: &Screen, index: usize, unit: Unit) -> (usize, usize) {
         }
     }
     (first, last)
-}
-
-/// Link hit testing uses the emulator's cells, so soft wraps and double-width
-/// glyphs have the same coordinates here as they do during selection.
-pub(super) fn link(
-    screen: &Screen,
-    index: usize,
-) -> Option<(std::ops::Range<usize>, tuty_editor::Link)> {
-    if let Some(target) = screen
-        .links
-        .iter()
-        .find(|l| (l.start..l.end).contains(&index))
-    {
-        let mut link = tuty_editor::Link::parse(&target.uri)?;
-        if let tuty_editor::Link::File(file) = &mut link {
-            file.location.directory = screen
-                .directories
-                .iter()
-                .rev()
-                .find(|row| row.start <= target.start)
-                .map(|row| row.directory.clone());
-        }
-        return Some((target.start..target.end, link));
-    }
-    let (start, end) = bounds(screen, index, Unit::Line);
-    let mut quote = None;
-    let mut quoted = None;
-    for (offset, cell) in screen.cells.range(start..=end).enumerate() {
-        let i = start + offset;
-        let c = cell.text.as_str();
-        if matches!(c, "\"" | "'" | "\u{60}") {
-            match quote {
-                Some((delimiter, left)) if delimiter == c => {
-                    if left < index && index < i {
-                        quoted = Some((left + 1, i - 1));
-                        break;
-                    }
-                    quote = None;
-                }
-                None => quote = Some((c, i)),
-                _ => {}
-            }
-        }
-    }
-    let (first, mut last) = quoted.unwrap_or_else(|| {
-        // Query strings use '=' even though a shell assignment separates words.
-        let (left, right) = bounds(screen, index, Unit::Url);
-        if right - left < 8192 {
-            let whole = text(screen, (left, right));
-            if let Some((path, _)) = whole.split_once(['?', '#'])
-                && !path.contains('=')
-                && path.contains(['.', '/'])
-            {
-                return (left, right);
-            }
-            for start in left..=index {
-                if (start == left || screen.cells[start - 1].text == "=")
-                    && matches!(screen.cells[start].text.as_str(), "h" | "f")
-                {
-                    let prefix = text(screen, (start, right.min(start + 7)));
-                    if ["https://", "http://", "file://"]
-                        .iter()
-                        .any(|s| prefix.starts_with(s))
-                    {
-                        return (start, right);
-                    }
-                }
-            }
-        }
-        bounds(screen, index, Unit::Word)
-    });
-    if quoted.is_none() {
-        while last > first && matches!(screen.cells[last].text.as_str(), "." | ":" | "!" | "?") {
-            last -= 1;
-        }
-    }
-    if last - first > 8192 || index > last {
-        return None;
-    }
-    let token = text(screen, (first, last));
-    if !token.contains(['.', '/', ':'])
-        && !matches!(
-            token.as_str(),
-            "Makefile" | "Dockerfile" | "README" | "LICENSE" | "AGENTS"
-        )
-    {
-        return None;
-    }
-    let mut target = tuty_editor::Link::parse(&token)?;
-    if let tuty_editor::Link::File(file) = &mut target {
-        file.location.directory = screen
-            .directories
-            .iter()
-            .rev()
-            .find(|row| row.start <= first)
-            .map(|row| row.directory.clone());
-    }
-    Some((first..last + 1, target))
 }
 
 pub(super) fn screen_text(screen: &Screen) -> Option<(usize, usize)> {
@@ -253,56 +155,6 @@ mod tests {
     use super::*;
     use tuty_protocol::{Size, Status};
     use tuty_terminal::Terminal;
-
-    #[test]
-    fn click_maps_wrapped_wide_paths_quoted_spaces_and_explicit_links() {
-        let mut term = Terminal::new(Size {
-            columns: 12,
-            rows: 6,
-            ..Size::default()
-        });
-        term.advance(
-            "  src/界.rs:42:9:\r\n\"a test.md\"\r\n\x1b]8;;https://example.com\x07docs\x1b]8;;\x07"
-                .as_bytes(),
-        );
-        let screen = Screen::from(term.screen(0, Status::Running));
-        let file = |index| {
-            let Some((_, tuty_editor::Link::File(file))) = link(&screen, index) else {
-                panic!()
-            };
-            file.location
-        };
-        assert_eq!(file(7).path.to_str(), Some("src/界.rs"));
-        assert_eq!(file(14).position, Some((42, 9)));
-        assert_eq!(file(27).path.to_str(), Some("a test.md"));
-        assert!(matches!(
-            link(&screen, 36),
-            Some((_, tuty_editor::Link::Web(_)))
-        ));
-        assert!(link(&screen, 0).is_none());
-    }
-
-    #[test]
-    fn unquoted_web_links_keep_query_parameters_across_soft_wraps() {
-        let url = "https://example.org/search?q=rust&lang=en";
-        let mut term = Terminal::new(Size {
-            columns: 20,
-            rows: 7,
-            ..Size::default()
-        });
-        term.advance(format!("URL: {url}.\r\nurl={url}").as_bytes());
-        let screen = Screen::from(term.screen(0, Status::Running));
-        for start in [5, 64] {
-            for index in start..start + url.len() {
-                let Some((range, tuty_editor::Link::Web(found))) = link(&screen, index) else {
-                    panic!("no URL at cell {index}")
-                };
-                assert_eq!(found, url);
-                assert_eq!(range, start..start + url.len());
-            }
-        }
-        assert!(link(&screen, 63).is_none());
-    }
 
     #[test]
     fn word_and_line_follow_soft_wraps_and_wide_cells_in_both_directions() {

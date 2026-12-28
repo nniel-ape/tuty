@@ -3,6 +3,7 @@ pub(super) mod colors;
 mod input;
 pub(super) use input::bind_input;
 mod find;
+mod links;
 pub(crate) mod paste;
 mod selection;
 use crate::settings::{self, Cursor};
@@ -739,13 +740,13 @@ impl TerminalView {
             self.mouse(event.position, 2, true, modifiers, cx);
         }
     }
-    fn link_at(&self, point: Point<Pixels>) -> Option<(Range<usize>, tuty_editor::Link)> {
+    fn link_at(&self, point: Point<Pixels>) -> Option<links::Hit> {
         let screen = self.visible_screen()?;
         if !self.bounds.contains(&point) {
             return None;
         }
         let (col, row) = self.position(point);
-        let hit = selection::link(screen, row * usize::from(screen.size.columns) + col)?;
+        let hit = links::at(screen, row * usize::from(screen.size.columns) + col)?;
         (self.embedded || matches!(hit.1, tuty_editor::Link::Web(_))).then_some(hit)
     }
 
@@ -1080,7 +1081,9 @@ impl TerminalView {
                 } else {
                     self.cell_width
                 };
-                let link = hovered.as_ref().is_some_and(|range| range.contains(&index));
+                let link = hovered
+                    .as_ref()
+                    .is_some_and(|spans| spans.iter().any(|span| span.contains(&index)));
                 if cell.underline || link {
                     window.paint_quad(fill(
                         Bounds::new(point(x, y + self.cell_height - px(2.)), size(width, px(1.))),
