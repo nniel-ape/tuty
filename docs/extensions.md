@@ -57,6 +57,8 @@ Tabs with the same filename show the parent path needed to tell them apart. Drag
 
 Workspace terminals recognize local paths, line and column suffixes, GitHub line anchors and OSC 8 links. Command-click opens web links and local HTML files (`.html` and `.htm`) in the default browser. Local HTML links retain queries and fragments, for example `page.html?lang=en#intro`. Quote plain paths with spaces or use a percent-encoded local `file://` URL. In plain text a literal filename such as `page.html#intro` takes precedence in the same directory. In file URLs encode filename characters `#` and `?` as `%23` and `%3F`.
 
+Hold Command over a wrapped link to underline its visible fragments. Click any underlined fragment to open the full target. This includes indented continuations that Codex prints for long paths.
+
 Command-clicking Markdown files (`.md`, `.markdown`, `.mdown`) opens the native Editor preview of the current buffer, including unsaved edits. Use **⇧⌘M** to edit it. Heading fragments open the preview without jumping to the heading. Explicit source locations such as `page.html:42:3` and `notes.md#L42` open the editor at the requested position. Other files retain their usual editor behavior.
 
 In a [Layout](workspace.md#layouts), Markdown opens in the clicked terminal’s workspace. Select the Layout in the sidebar or with Control-Tab to return to its terminals.
