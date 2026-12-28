@@ -23,6 +23,12 @@ def main():
     page.write_text("<h1 id='intro'>Fixture</h1>")
     plain = project / "page.html"
     plain.write_text("<p id='section'>Fixture</p>")
+    reports = project / "reports"
+    reports.mkdir()
+    wrapped = reports / "rendered report.html"
+    wrapped.write_text("<p id='intro'>Wrapped fixture</p>")
+    wrapped_notes = reports / "report notes.markdown"
+    wrapped_notes.write_text("# Report notes\nSecond line\n")
     socket = root / "control.sock"
     server = AppProcess(socket)
     wire = window = None
@@ -57,17 +63,27 @@ def main():
             command("frame 3")
             command(f"screenshot {root / name}.png")
 
-        def click(name, target, osc=False):
+        def click(name, target, osc=False, row=0, hover=False):
             if shown("return-to-workspace"):
                 command("click id:return-to-workspace")
             until(lambda: shown("terminal") and not shown("switching-terminal"))
             text = f"\033]8;;{target}\007Open link\033]8;;\007" if osc else target
             (project / "fixture").write_text(f"\033[2J\033[H{text}\r\nready-{name}\r\n")
-            window.type("cat fixture && touch ready-" + name)
-            until(lambda: (project / ("ready-" + name)).exists())
+            marker = project / ("ready-" + name)
+            window.type("cat fixture && stty size > " + marker.name)
+            dimensions = until(lambda: marker.read_text().split() if marker.exists() else None)
             command("wait 150")
             bounds = shown("terminal")[0]["bounds"]
-            command(f"click {round(bounds['x'] + 38)} {round(bounds['y'] + 16)} mods=cmd")
+            x = bounds["x"] + 38
+            cell_height = (bounds["height"] - 16) / int(dimensions[0])
+            y = bounds["y"] + 16 + row * cell_height
+            position = f"{round(x)} {round(y)}"
+            if hover:
+                shot("wrapped-before-hover")
+                command(f"down {position} middle mods=cmd")
+                shot("wrapped-hover")
+                command(f"up {position} middle")
+            command(f"click {position} mods=cmd")
 
         for name, target, expected, osc in [
             ("fragment", "page.html#section", plain.resolve().as_uri() + "#section", False),
@@ -80,6 +96,55 @@ def main():
             assert not shown("project-editor")
             print(name, expected, flush=True)
             shot(name)
+
+        for row in (0, 1):
+            suffix = f"?mode=row{row}#intro"
+            target = f"• \033[1mreports/\033[0m\r\n  \033[1mrendered report.html{suffix}\033[0m"
+            click(f"wrapped-{row}", target, row=row, hover=row == 1)
+            expected = wrapped.resolve().as_uri() + suffix
+            until(lambda: any(e["label"] == expected for e in shown("workspace-status")))
+            assert not shown("project-editor")
+            print(f"Wrapped fragment {row}", expected, flush=True)
+
+        nested_report = reports / "output" / "browser" / "terminal-links" / "wrapped-report.html"
+        nested_report.parent.mkdir(parents=True)
+        nested_report.write_text("<p id='intro'>Unstyled wrapped fixture</p>")
+        click(
+            "unstyled-multiline",
+            "• The HTML report is available at ./reports/\r\n"
+            "  output/browser/terminal-links/\r\n"
+            "  wrapped-report.html?mode=all#intro as\r\n"
+            "  requested.",
+            row=2,
+        )
+        expected = nested_report.resolve().as_uri() + "?mode=all#intro"
+        until(lambda: any(e["label"] == expected for e in shown("workspace-status")))
+        click(
+            "unstyled-two-fragments",
+            "• ./reports/output/browser/\r\n"
+            "  terminal-links/wrapped-report.html?mode=two#intro as",
+            row=1,
+        )
+        expected = nested_report.resolve().as_uri() + "?mode=two#intro"
+        until(lambda: any(e["label"] == expected for e in shown("workspace-status")))
+        click("independent-html", "• A short directory reports/\r\n  page.html?q=separate is independent", row=1)
+        expected = plain.resolve().as_uri() + "?q=separate"
+        until(lambda: any(e["label"] == expected for e in shown("workspace-status")))
+        print("Unstyled two- and three-fragment paths and independent HTML links passed.", flush=True)
+
+        def wrapped_markdown(suffix):
+            return f"• \033[1mreports/\033[0m\r\n  \033[1mreport notes.markdown{suffix}\033[0m"
+
+        click("wrapped-preview", wrapped_markdown("#report-notes"), row=1)
+        until(preview)
+        shot("wrapped-preview")
+        click("wrapped-source", wrapped_markdown(":2:3"))
+        until(lambda: editing("Second line") and not preview())
+        command("type delay=2 Jump")
+        until(lambda: editing("SeJumpcond line"))
+        assert wrapped_notes.read_text() == "# Report notes\nSecond line\n"
+        shot("wrapped-source")
+        print("Wrapped Markdown preview and source column passed.", flush=True)
 
         click("preview", "notes.markdown#project-notes")
         until(preview)
